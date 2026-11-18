@@ -503,6 +503,8 @@ class Event:
     kind: str                     # "reasoning" | "content" | "tool_call"
     text: str = ""
     call: ToolCall | None = None
+    source_offset: int | None = None
+    logprob: dict | None = None
 
 
 THINK_END = "</think>"
@@ -766,6 +768,7 @@ class OutputParser:
         self.state = "reasoning" if thinking else "content"
         self.buf = ""
         self.lead = False
+        self.source_end = None       # absolute source position, enabled for token scores
         self.rtail = ""              # last reasoning character sent
         self.schemas = {t.get("name"): t for t in tools or []}
         # A call the model writes in code style (`tools.write`, `functions.write`, `default_api.write`) is the
@@ -959,7 +962,13 @@ class OutputParser:
                 start = text.find(tag[0], start + 1)
         return best
 
+    def _content(self, text: str, prefix: int = 0) -> Event:
+        offset = self.source_end - len(self.buf) - prefix if self.source_end is not None else None
+        return Event("content", text, source_offset=offset)
+
     def feed(self, delta: str, *, final: bool = False) -> list[Event]:
+        if self.source_end is not None:
+            self.source_end += len(delta)
         self.buf += delta
         out: list[Event] = []
         while True:
@@ -1000,7 +1009,7 @@ class OutputParser:
                     while j > 0 and self.buf[j - 1] == "\n":
                         j -= 1
                     if j > 0:
-                        out.append(Event("content", self._track(self.buf[:j])))
+                        out.append(self._content(self._track(self.buf[:j])))
                         self.buf = self.buf[j:]
                     return out
                 # an opener inside a code fence or inline code is a quoted example: text, decided by the text before it
@@ -1009,11 +1018,11 @@ class OutputParser:
                 in_code = self._in_code()
                 self.fence, self.line, self.ticks = snap
                 if in_code:
-                    out.append(Event("content", self._track(self.buf[:i + len(CALL_START)])))
+                    out.append(self._content(self._track(self.buf[:i + len(CALL_START)])))
                     self.buf = self.buf[i + len(CALL_START):]
                     continue
                 if i and self.buf[:i].strip():
-                    out.append(Event("content", self._track(self.buf[:i].rstrip("\n"))))
+                    out.append(self._content(self._track(self.buf[:i].rstrip("\n"))))
                 self.buf = self.buf[i + len(CALL_START):]
                 self.state = "call"
             else:
@@ -1054,6 +1063,7 @@ class OutputParser:
         if self.buf:
             kind = {"reasoning": "reasoning", "content": "content"}.get(self.state, "content")
             text = self.buf if self.state != "call" else CALL_START + self.buf
-            out.append(Event(kind, text))
+            prefix = len(CALL_START) if self.state == "call" else 0
+            out.append(self._content(text, prefix) if kind == "content" else Event(kind, text))
             self.buf = ""
         return out

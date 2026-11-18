@@ -19,6 +19,7 @@ from serve.api.anthropic import anthropic_collect, anthropic_events
 from serve.engine.errors import ClientGone, EngineDied, EngineError, EngineStarting, EngineStuck, GpuBusy, ModelBusy
 from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, checked as checked_bias
+from serve.api.logprobs import check_engine as check_logprobs_engine, requested as requested_logprobs
 from serve.config import checked_sampling
 from serve.frontend import anthropic_to_messages, forced_call, openai_to_messages
 from serve.api.openai import openai_chunks, openai_collect
@@ -616,11 +617,16 @@ def make_handler(target: Service | Router):
         def _openai(self, req):
             messages, tools, kw = openai_to_messages(req)
             tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)   # a bad choice is a 400 before streaming
-            check_format(req.get("response_format"))
+            want_logprobs = requested_logprobs(req)
+            if check_format(req.get("response_format")) and want_logprobs:
+                raise ValueError("token logprobs with structured response_format are not supported")
             self.svc.require_grammar(req.get("response_format"))
             checked_sampling(req)                             # a sampling value out of range is a 400 likewise
-            self._take_turn(bool(req.get("stream")))
+            # A queued SSE heartbeat commits the status before worker capability can be checked.
+            self._take_turn(bool(req.get("stream")) and not want_logprobs)
             self.svc.load()
+            if want_logprobs:
+                check_logprobs_engine(self.svc.engine)
             req[BIAS_KEY] = checked_bias(req, self.svc.engine)     # a bad logit_bias is a 400 before streaming
             req[GRAMMAR_KEY] = self.svc.grammar_for(tools, req.get("tool_choice"), req.get("tools"),
                                                req.get("response_format"))
@@ -628,7 +634,8 @@ def make_handler(target: Service | Router):
             self.svc.reasoning_budget(req)                         # a bad value is a 400 before streaming
             stop_strings(req)                                 # likewise a bad stop
             ids, thinking, max_new = self.svc.prepare(messages, tools, kw, max_new, force=force,
-                                                 image_access=self._image_access())
+                                                 image_access=self._image_access(),
+                                                 continue_assistant=want_logprobs)
             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
             cancel = self._client_cancel()
             chunks = primed(openai_chunks(self.svc, req, ids, thinking, tools, max_new, cancel, force=force), ids)

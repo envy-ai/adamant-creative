@@ -11,7 +11,7 @@ from serve.util.text import IM_END
 
 class Engine(Protocol):
     max_context: int
-    def generate(self, ids: list[int], max_new: int, sampling: dict, cancel: threading.Event) -> Iterator[int]: ...
+    def generate(self, ids: list[int], max_new: int, sampling: dict, cancel: threading.Event) -> Iterator[int | dict | None]: ...
 
 
 class MockEngine:

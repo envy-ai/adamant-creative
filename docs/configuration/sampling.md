@@ -20,6 +20,26 @@ default, then the engine's. `/props` reports what is in effect. An out-of-range 
 Also read: `max_tokens` / `max_completion_tokens` (`0` or `-1` = the rest of the context), `stop`, `logit_bias`, `reasoning_effort`,
 `enable_thinking`, `reasoning_budget_tokens` (`0` = no thinking budget). Anthropic's `thinking.budget_tokens` is the same budget.
 
+## Generated-token log probabilities
+
+On `/v1/chat/completions`, set `"logprobs": true` to get a score for each sampled token that can be
+aligned to visible text. Set `"top_logprobs": 0` through `20` to request alternatives, with a default
+of zero. Scores are natural-log probabilities from the full model vocabulary before logit bias,
+penalties, temperature and sampling filters. The engine scores speculative tokens from the verifier
+row used at their position.
+
+Both JSON and SSE return visible records under `choices[0].logprobs.content`, with `id`, `token`,
+`bytes`, `logprob` and `top_logprobs`. SSE text without a one-to-one sampled token has no score
+record. JSON uses null IDs and scores for such spans so the records still reconstruct the text.
+Visible alternatives include only standalone UTF-8 text usable as a continuation. A final `logprobs.terminal` record gives the ending reason. For `eos_token` it includes the actual
+`sample` and `stop_token_ids`. EOS alternatives retain their raw bytes and use null text when those
+bytes cannot be decoded on their own. A final assistant text message becomes the exact prefix of
+the answer, and the scores cover the generated continuation.
+
+Log probabilities require serial decoding and are unavailable with continuous batching, pipelined
+layer splits or a structured `response_format`. In the worker protocol, `GEN`, `GENT` and `GENI`
+accept `logprobs=K` and use `TL <id> <logprob> [<alternative_id>:<logprob> ...]` per generated token.
+
 ## Thinking
 
 - **Budget:** with `answer-room` on and a cap of at least 1,024 tokens, thinking is limited to the cap minus `min(max(512, cap // 4), cap // 2)`.

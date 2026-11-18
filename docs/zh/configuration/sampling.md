@@ -21,6 +21,22 @@
 `reasoning_effort`、`enable_thinking`、`reasoning_budget_tokens`（`0` 表示不限思考预算）。Anthropic 的
 `thinking.budget_tokens` 是同一个预算。
 
+## 生成 token 的对数概率
+
+在 `/v1/chat/completions` 中设置 `"logprobs": true`，即可获取能够与可见文本对齐的采样 token 的分数。
+`"top_logprobs"` 可设为 `0` 到 `20`，用于指定候选项数量，默认为零。分数是在应用 logit 偏置、惩罚、
+温度和采样筛选之前，对模型完整词表计算的自然对数概率。推测解码的 token 使用对应位置的验证器输出行计算分数。
+
+JSON 和 SSE 均在 `choices[0].logprobs.content` 中返回可见记录，包含 `id`、`token`、`bytes`、`logprob`
+和 `top_logprobs`。SSE 中无法与采样 token 一一对应的文本没有分数记录。JSON 对这类文本片段使用空的 ID 和
+分数，从而仍可用记录还原原文。可见的候选项仅包含可独立解码、可用于继续生成的 UTF-8 文本。最终的 `logprobs.terminal` 记录给出结束原因。若原因为 `eos_token`，
+其中包含实际的 `sample` 和 `stop_token_ids`。EOS 的候选项保留原始字节，无法独立解码的字节使用空文本。
+最后一条助手文本消息会原样作为回答前缀，分数涵盖后续生成的内容。
+
+对数概率要求串行解码。使用连续批处理、流水线式层切分或结构化 `response_format` 时不可用。在工作进程协议中，
+`GEN`、`GENT` 和 `GENI` 接受 `logprobs=K`，并为每个生成 token 输出
+`TL <id> <logprob> [<alternative_id>:<logprob> ...]`。
+
 ## 思考
 
 - **预算：** 开启 `answer-room` 且上限至少 1,024 token 时，思考被限制在上限减去 `min(max(512, cap // 4), cap // 2)`。

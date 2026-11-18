@@ -7,12 +7,13 @@ import ctypes
 import subprocess
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Iterator
 
-from serve.engine.errors import EngineDied, EngineSilent, EngineStartError, EngineStarting, EngineStuck, GpuBusy, ModelBusy
+from serve.engine.errors import EngineDied, EngineError, EngineSilent, EngineStartError, EngineStarting, EngineStuck, GpuBusy, ModelBusy
 from serve.engine.mock import Engine
-from serve.frontend import ChatTemplate, Event, images_of, mark_think_literals, unmark_think_literals
+from serve.frontend import CALL_START, ChatTemplate, Event, images_of, mark_think_literals, unmark_think_literals
 from serve.util.logbuf import LogBuffer
 from serve.security import LOOPBACK_NAMES
 from serve.models import Dialect, dialect_for
@@ -21,6 +22,7 @@ from serve.util.text import Detokenizer, StopMatcher, control_literals, stop_str
 from serve.engine.image_source import USAGE as IMAGE_USAGE, ImageRefused, ImageSources
 from serve.engine.vision import IMAGE_WAITING_BYTES, Vision
 from serve.api.grammar import grammar_spec, unenforced
+from serve.api.logprobs import VisibleLogprobs
 from serve.config import GRAMMAR_DEFAULT
 
 
@@ -731,40 +733,49 @@ class Service:
         tail = "" if off else self.dialect.effort_turn.format(EFFORT_TEXT.get(effort, EFFORT_TEXT["medium"]))
         return history + tail + full[len(mine):]
 
-    def render_text(self, messages, tools, kwargs) -> tuple[str, list]:
+    def render_text(self, messages, tools, kwargs, continue_assistant=False) -> tuple[str, list]:
         """The rendered prompt and the character spans in it where special-token text stays plain text: think tags
         and control-token text inside messages are text; only the template's own are special."""
         marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
-        prompt = self.render_prompt(marked, marked_tools, kwargs)
+        if (continue_assistant and marked and marked[-1].get("role") == "assistant"
+                and isinstance(marked[-1].get("content"), str) and marked[-1]["content"]):
+            final = marked[-1]
+            if final.get("tool_calls") or final.get("reasoning_content"):
+                raise ValueError("token-logprob assistant continuation needs a final assistant text message")
+            prompt = self.render_prompt(marked[:-1], marked_tools, kwargs) + final["content"]
+        else:
+            prompt = self.render_prompt(marked, marked_tools, kwargs)
         if not changed:
             return prompt, []
         return unmark_think_literals(prompt, self.literals)
 
-    def encode_prompt(self, messages, tools, kwargs) -> list[int]:
+    def encode_prompt(self, messages, tools, kwargs, continue_assistant=False) -> list[int]:
         """The rendered, tokenized prompt (see render_text)."""
-        prompt, plain = self.render_text(messages, tools, kwargs)
+        prompt, plain = self.render_text(messages, tools, kwargs, continue_assistant)
         if not plain:
             return self.tok.encode(prompt, parse_special=True)
         return self.tok.encode(prompt, parse_special=True, plain=plain)
 
-    def prepare(self, messages, tools, kwargs, max_new=None, force=None, image_access=None):
+    def prepare(self, messages, tools, kwargs, max_new=None, force=None, image_access=None, *, continue_assistant=False):
         """Return (ids, thinking, max_new); an unset or non-positive max_new means the rest of the context.
-        `force` (frontend.forced_call): the opening of the call the reply must make.  Without thinking it ends the
-        prompt; with thinking, run() writes it once the thinking is over.  `image_access`: what this request's
+        `force` (frontend.forced_call): the opening of the call the reply must make. Without thinking it ends the
+        prompt; with thinking, run() writes it once the thinking is over. `continue_assistant` treats final assistant
+        text as an open turn. `image_access`: what this request's
         connection may name as an image; without one, the remote policy."""
         self.embeddings.path = None
         try:
-            return self._prepare(messages, tools, kwargs, max_new, force, image_access or self.image_sources)
+            return self._prepare(messages, tools, kwargs, max_new, force, image_access or self.image_sources,
+                                 continue_assistant)
         except BaseException:
             if self.embeddings.path:
                 Path(self.embeddings.path).unlink(missing_ok=True)
                 self.embeddings.path = None
             raise
 
-    def _prepare_text(self, messages, tools, kwargs, max_new, force):
+    def _prepare_text(self, messages, tools, kwargs, max_new, force, continue_assistant):
         """The text path: the engine tokenizes, so the server sends the rendered prompt as it is and settles the
         answer cap with the engine (clip: cut to the room the context leaves)."""
-        text, plain = self.render_text(messages, tools, kwargs)
+        text, plain = self.render_text(messages, tools, kwargs, continue_assistant)
         tail = force if force and kwargs.get("enable_thinking", True) is False else ""
         ctx = self.engine.max_context
         if ctx <= 0:
@@ -789,13 +800,13 @@ class Service:
         if not all(images):
             _refuse_images(IMAGE_USAGE)
 
-    def _prepare(self, messages, tools, kwargs, max_new, force, image_access):
+    def _prepare(self, messages, tools, kwargs, max_new, force, image_access, continue_assistant):
         images = images_of(messages)
         if images:
             self._check_images(messages, images)
         elif getattr(self.engine, "takes_text", False) and not getattr(self.engine, "batch", 0):
-            return self._prepare_text(messages, tools, kwargs, max_new, force)
-        ids = self.encode_prompt(messages, tools, kwargs)
+            return self._prepare_text(messages, tools, kwargs, max_new, force, continue_assistant)
+        ids = self.encode_prompt(messages, tools, kwargs, continue_assistant)
         if force and kwargs.get("enable_thinking", True) is False:
             ids = ids + self.tok.encode(self.dialect.nothink_lead + force, parse_special=True)
         if images:
@@ -941,7 +952,7 @@ class Service:
                 print(line, flush=True)
         return now
 
-    def run(self, ids, thinking, tools, max_new, sampling, cancel, force=None) -> Iterator[tuple[str, object]]:
+    def run(self, ids, thinking, tools, max_new, sampling, cancel, force=None, *, scored=False) -> Iterator[tuple[str, object]]:
         """Yield ("event", Event) as text arrives, ("ping", None) as heartbeat, then ("done", {...}).
         `force`: the opening of the call the reply must make (see prepare)."""
         budget = self.reasoning_budget(sampling) if thinking else None
@@ -952,32 +963,64 @@ class Service:
             sampling = {**self.sampling_defaults, **req_values}
         parser = self.dialect.parser(thinking, tools, stream_tools=True)
         detok, n, finish = Detokenizer(self.tok), 0, "length"
+        aligner = VisibleLogprobs(self.tok) if scored else None
+        terminal_sample = None
+        if aligner is not None:
+            parser.source_end = 0
+        elif (sampling or {}).get("logprobs") is True:
+            sampling = {k: v for k, v in sampling.items() if k != "logprobs"}
         thinking_n = 0                                 # tokens written while thinking
         stop_list = stop_strings(sampling)
         stops = StopMatcher(stop_list) if stop_list else None
+        held_offset = None
+
+        def flush_stop():
+            return Event("content", stops.flush(), source_offset=held_offset)
 
         def cut(evs):
             """The events with the answer text cut at a stop string."""
             if stops is None:
                 return evs
+            nonlocal held_offset
             out = []
             for ev in evs:
                 if stops.hit is not None:
                     break                               # nothing after the stop string
                 if ev.kind == "content":
-                    text = stops.push(ev.text or "")
+                    start = held_offset if stops.held else ev.source_offset
+                    text = stops.push(ev.text)
                     if text:
-                        out.append(Event("content", text))
+                        out.append(replace(ev, text=text, source_offset=start))
+                    if start is not None and stops.held:
+                        held_offset = start + len(text)
                     continue
-                held = stops.flush()                    # a stop string does not span a tool call or thinking
-                if held:
-                    out.append(Event("content", held))
+                if stops.held:                         # a stop string does not span a tool call or thinking
+                    out.append(flush_stop())
                 out.append(ev)
             return out
+
+        def events(evs):
+            for ev in evs:
+                if aligner is None:
+                    yield "event", ev
+                else:
+                    for segment in aligner.annotate(ev):
+                        yield "event", segment
+            if aligner is not None:
+                pending = parser.source_end - len(parser.buf)
+                if parser.state == "call":
+                    pending -= len(CALL_START)
+                if stops is not None and stops.held:
+                    pending = min(pending, held_offset)
+                aligner.discard_before(pending)
+
         one_call = self.dialect.forced_call_ends_reply and bool(force) and force.rstrip().endswith(">")     # a named choice: the reply is that one call
         opening = []                                    # without thinking the prompt ends with the forced opening:
         if force and not thinking:                      # the parser reads it as if the model had written it
-            opening, force = parser.feed(self.dialect.nothink_lead + force), None
+            forced_opening = self.dialect.nothink_lead + force
+            if aligner is not None:
+                aligner.push(None, forced_opening)
+            opening, force = parser.feed(forced_opening), None
         tail = ""                                       # the last characters written (the newlines before a call)
         reused0 = None                                  # reused prefix of the request's first engine run
         timings, before = None, None                    # this request's timings; the engine's `last` before it
@@ -1023,7 +1066,8 @@ class Service:
                         self.status["queued"] -= 1
                         self.waiting.pop(id(wait_key), None)
                     yield "done", {"finish": "cancel", "completion_tokens": 0, "reused": 0, "timings": None,
-                                   "reasoning_tokens": 0}
+                                   "reasoning_tokens": 0,
+                                   **({"terminal_logprobs": {"reason": "cancel"}} if scored else {})}
                     return
             with turn:
                 try:
@@ -1045,13 +1089,17 @@ class Service:
                         self.last_request_at = time.time()
                         rate.clear()                    # drop the previous request's samples
                     before = getattr(self.engine, "last", None)
+                    stop_ids = self.stop_ids
+                    if scored and hasattr(self.engine, "eos_ids"):
+                        stop_ids = stop_ids | self.engine.eos_ids()
                     last_print = time.time()
                     prompt, thought = ids, 0            # reasoning tokens so far
                     closed_early = False                # the thinking was already closed once
                     run_id, run_n = None, 0             # the token the thinking is repeating, and how often in a row
-                    for ev in opening:
-                        yield "event", ev
+                    yield from events(opening)
                     while True:
+                        terminal_sample = None
+                        leg_last = getattr(self.engine, "last", None) if scored else None
                         if isinstance(ids, PromptText) and ids.max_new:
                             max_new = ids.max_new       # settled by the engine at PT (a clipped cap)
                         gen = self.engine.generate(prompt, max_new - n, sampling, cancel, embeddings=emb) if emb \
@@ -1078,8 +1126,19 @@ class Service:
                                     last_out = time.monotonic()
                                     yield "ping", None
                                     continue
+                                sample = t if isinstance(t, dict) else None
+                                if aligner is not None:
+                                    if sample is None:
+                                        raise EngineError("the engine omitted requested token logprobs")
+                                    if len(sample["top"]) != sampling.get("top_logprobs", 0):
+                                        raise EngineError("the engine returned the wrong number of top token logprobs")
+                                    t = sample["id"]
+                                elif sample is not None:
+                                    raise EngineError("the engine returned unsolicited token logprobs")
                                 n += 1
-                                if t in self.stop_ids:
+                                if t in stop_ids:
+                                    if aligner is not None:
+                                        terminal_sample = aligner.terminal(sample, stop_ids)
                                     if (parser.state == "reasoning" and not closed_early and not parser.buf
                                             and not detok.pending()):
                                         n -= 1              # the end token is not part of the reply
@@ -1097,6 +1156,8 @@ class Service:
                                     run_n = 0
                                 thinking_n += parser.state == "reasoning"
                                 piece = detok.push(t)
+                                if aligner is not None:
+                                    aligner.push(sample, piece)
                                 tail = (tail + piece)[-2:]
                                 evs = cut(parser.feed(piece))
                                 self._note(n, evs, st, rate)
@@ -1107,8 +1168,7 @@ class Service:
                                         with self.status_lock:
                                             st["reused"] = min(int(run_last["reused"]), len(ids))
                                 last_print = self._progress(last_print, st=st)
-                                for ev in evs:
-                                    yield "event", ev
+                                yield from events(evs)
                                 if evs:
                                     last_out = time.monotonic()
                                 elif time.monotonic() - last_out >= KEEPALIVE_S:
@@ -1160,6 +1220,9 @@ class Service:
                                 and run_last.get("reused") is not None:
                             reused0 = min(int(run_last["reused"]), len(ids))    # later passes extend this reply
                         if not (wrap or opens or ended_thinking) or cancel.is_set():
+                            if (scored and finish == "length" and isinstance(run_last, dict)
+                                    and run_last is not leg_last and run_last.get("finish") == "cancel"):
+                                finish = "cancel"
                             break
                         # budget reached or turn ended in thinking: close it and continue; the next prompt extends this
                         # one, so the engine keeps its prefix
@@ -1193,10 +1256,12 @@ class Service:
                             n += 1
                             raw_ids.append(t)
                             thinking_n += parser.state == "reasoning"
-                            evs = cut(parser.feed(detok.push(t)))
+                            piece = detok.push(t)
+                            if aligner is not None:
+                                aligner.push(None, piece)
+                            evs = cut(parser.feed(piece))
                             self._note(n, evs, st, rate)
-                            for ev in evs:
-                                yield "event", ev
+                            yield from events(evs)
                         if stops is not None and stops.hit is not None:
                             finish = "stop"
                             break
@@ -1274,14 +1339,21 @@ class Service:
         finally:
             if emb:
                 Path(emb).unlink(missing_ok=True)
-        for ev in cut(parser.finish()):
-            yield "event", ev
+        yield from events(cut(parser.finish()))
         if stops is not None and stops.hit is None and stops.held:
-            yield "event", Event("content", stops.flush())     # the held tail was not a stop string
+            yield from events([flush_stop()])
         done = {"finish": finish, "completion_tokens": n, "reused": (timings or {}).get("cache_n", 0),
                 "timings": timings, "reasoning_tokens": thinking_n}
         if stops is not None and stops.hit is not None:
             done["stop_sequence"] = stops.hit
+        if scored:
+            if cancel.is_set() or finish == "cancel":
+                terminal_sample = {"reason": "cancel"}
+            elif stops is not None and stops.hit is not None:
+                terminal_sample = {"reason": "stop_sequence"}
+            elif terminal_sample is None:
+                terminal_sample = {"reason": "token_limit" if finish == "length" else "unknown"}
+            done["terminal_logprobs"] = terminal_sample
         yield "done", done
 
 

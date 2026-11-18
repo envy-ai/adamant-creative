@@ -13,15 +13,20 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
     cid, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
     model = svc.model
 
-    def chunk(delta, finish=None):
+    scored = req.get("logprobs") is True
+
+    def chunk(delta, finish=None, scores=None):
+        choice = {"index": 0, "delta": delta, "finish_reason": finish}
+        if scores is not None:
+            choice["logprobs"] = scores
         return {"id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
-                "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+                "choices": [choice]}
 
     yield chunk({"role": "assistant", "content": ""})
     calls = 0
     streamed = {}                                  # tool call id -> index, for calls sent piece by piece
     finished = set()                               # ... and the ones whose final tool_call came
-    for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel, force=force):
+    for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel, force=force, scored=scored):
         if kind == "ping":
             yield None
         elif kind == "event":
@@ -29,7 +34,10 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
             if ev.kind == "reasoning" and ev.text:
                 yield chunk({"reasoning_content": ev.text})
             elif ev.kind == "content" and ev.text:
-                yield chunk({"content": ev.text})
+                record = ev.logprob
+                scores = ({"content": [record]} if record is not None
+                          and (record["id"] is not None or not req.get("stream")) else None)
+                yield chunk({"content": ev.text}, scores=scores)
             elif ev.kind == "tool_start":
                 streamed[ev.call.id] = calls
                 calls += 1
@@ -48,7 +56,8 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
             # a call whose final tool_call never came was cut off: not "tool_calls"
             whole = calls and streamed.keys() <= finished
             finish = "tool_calls" if whole and x["finish"] == "stop" else {"cancel": "stop"}.get(x["finish"], x["finish"])
-            last = chunk({}, finish)
+            scores = {"content": [], "terminal": x["terminal_logprobs"]} if scored else None
+            last = chunk({}, finish, scores)
             last["usage"] = {"prompt_tokens": len(ids), "completion_tokens": x["completion_tokens"],
                              "total_tokens": len(ids) + x["completion_tokens"],
                              # prompt tokens served from the conversation cache
@@ -68,10 +77,16 @@ def _is_json(text: str) -> bool:
 
 def openai_collect(chunks) -> dict:
     content, reasoning, by_index, last = [], [], {}, None
+    records, terminal = [], None
     for c in chunks:
         if c is None:                              # a heartbeat
             continue
-        d = c["choices"][0]["delta"]
+        choice = c["choices"][0]
+        d = choice["delta"]
+        if scores := choice.get("logprobs"):
+            records.extend(scores["content"])
+            if "terminal" in scores:
+                terminal = scores["terminal"]
         content.append(d.get("content") or "")
         reasoning.append(d.get("reasoning_content") or "")
         for tc in d.get("tool_calls") or []:       # streamed calls arrive in pieces: merge them by index
@@ -93,6 +108,8 @@ def openai_collect(chunks) -> dict:
     out = {"id": last["id"], "object": "chat.completion", "created": last["created"], "model": last["model"],
            "choices": [{"index": 0, "message": msg, "finish_reason": last["choices"][0]["finish_reason"]}],
            "usage": last["usage"]}
+    if records or terminal is not None:
+        out["choices"][0]["logprobs"] = {"content": records, "terminal": terminal}
     if last.get("timings"):
         out["timings"] = last["timings"]
     return out

@@ -32,6 +32,7 @@ from pathlib import Path
 
 from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY, engine_key as grammar_key
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, engine_key as bias_key
+from serve.api.logprobs import parse_sample
 from serve.engine import lifeline, suspend
 from serve.engine.flags import flag_value
 from serve.engine.errors import EngineDied, EngineError, EngineSilent, EngineStartError, EngineStuck
@@ -106,7 +107,7 @@ def relay_auto_flags(line: str) -> bool:
 
 # First words of the stdout lines the server reads (or knowingly ignores); any other line is the engine talking to
 # its log, such as a device-side trap message.
-PROTOCOL_LINES = (AUTO_FLAGS, "INFO ", "READY", "T ", "PP ", "PL ", "PT ", "RESUME ", "REUSED ", "DONE", "ERR", "BADM ",
+PROTOCOL_LINES = (AUTO_FLAGS, "INFO ", "READY", "T ", "TL ", "PP ", "PL ", "PT ", "RESUME ", "REUSED ", "DONE", "ERR", "BADM ",
                   "BT ", "BDONE ", "YIELDED ", "VRAM ", "ENC ")
 
 
@@ -152,7 +153,7 @@ def _number(v) -> bool:
 FATAL_PREFIXES = ("ERR verify: timed out at layer ", "ERR verify batch: timed out at layer ",
                   "ERR verify: an earlier window never finished", "ERR verify batch: an earlier window never finished")
 # Engine ERR texts that are the request's fault (a 400); any other ERR of a request is an engine failure (a 500).
-REQUEST_ERRS = ("prompt (", "bad request:", "sampling ", "logit_bias:", "grammar:", "ppl:",
+REQUEST_ERRS = ("prompt (", "bad request:", "sampling ", "logit_bias:", "logprobs:", "grammar:", "ppl:",
                 "a token id is outside the vocabulary", "this engine was started without --vision",
                 "the prompt cannot end in an image")
 
@@ -689,6 +690,8 @@ class ProcessEngine:
             keys += " relax=0"
         elif _number(rd):
             keys += f" relax={float(rd)!r}"
+        if sampling.get("logprobs") is True:
+            keys += f" logprobs={sampling.get('top_logprobs', 0)}"
         return keys + ProcessEngine.projection_key(sampling) + bias_key(sampling.get(BIAS_KEY)) \
             + grammar_key(sampling.get(GRAMMAR_KEY))
 
@@ -1274,7 +1277,7 @@ class ProcessEngine:
         return min(free, key=lambda b: (bool(self.slot_held[b]), self.slot_used[b]))
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
-        """Yield token ids, and None as a 10 s heartbeat while the engine is quiet. An early-leaving consumer or
+        """Yield token IDs or scored samples, and None as a 10 s heartbeat. An early-leaving consumer or
         `cancel` makes the engine STOP."""
         if not self.alive():
             raise EngineDied("the engine is unavailable; this request was not sent")
@@ -1333,11 +1336,11 @@ class ProcessEngine:
                     raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})")
                 heard = time.monotonic()                  # any line counts as output
                 beat = heard
-                if line.startswith("T "):
+                if line.startswith(("T ", "TL ")):
                     allow = silence
                     if cancel.is_set():
                         return
-                    yield int(line[2:])
+                    yield parse_sample(line) if line.startswith("TL ") else int(line[2:])
                 elif line.startswith("PT ") and text is not None:   # the engine tokenized the text
                     f = line.split()
                     if len(f) >= 3 and f[1].isdigit() and f[2].lstrip("-").isdigit():
