@@ -62,6 +62,15 @@ int main() {
         const size_t b = eviction_victim(stamps.data(), stamps.size(), 4);
         check(a == 1 && b == 1, "ties among equally stale leaves: the earlier index, deterministically");
     }
+    {
+        const std::vector<uint64_t> stamps = {1, 2, 9, 3, 4};
+        check(eviction_victim(stamps.data(), stamps.size(), 4, 1) == 3,
+              "a pin protects the oldest leaf and the newest stamp is protected away from the end");
+        check(eviction_victim(stamps.data(), stamps.size(), 4, 3) == 1,
+              "replacing the pin keeps the older root and leaves the oldest eligible leaf");
+        check(eviction_victim(stamps.data(), stamps.size(), 4, 0) == 1,
+              "pinning the root does not protect an additional leaf");
+    }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
 }

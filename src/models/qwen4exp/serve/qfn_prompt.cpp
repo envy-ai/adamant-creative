@@ -72,7 +72,7 @@ void QfnRequest::limit_parts() {
     // are read into the row cache beside it
     {
         int64_t first_to = 0;
-        for (const int64_t to : {root_at, turn_at, n - 1})
+        for (const int64_t to : prompt_cuts())
             if (to > read_from) { first_to = to; break; }
         runtime_.sp.set_ple_warm(ids.data(), read_from, first_to, n - 1);
     }
@@ -80,12 +80,15 @@ void QfnRequest::limit_parts() {
 
 Flow QfnRequest::read_to(int64_t to) {
     const auto source_at = [&](int64_t t) {
-        return t == root_at ? ConvCheckpoint::kRoot : ConvCheckpoint::kTurnEnd;
+        if (t == root_at) return ConvCheckpoint::kRoot;
+        return t == turn_at ? ConvCheckpoint::kTurnEnd : ConvCheckpoint::kPeriodic;
     };
+    const bool pin = to == pin_at;
+    const bool checkpoint = to == turn_at || to == root_at || pin;
     runtime_.err.clear();
     const bool win = windows_ok(at, to);
     int64_t rto = to;
-    if (win && to == n - 1 && to != turn_at && to != root_at && ppl == nullptr && gguard == nullptr) {
+    if (win && to == n - 1 && !checkpoint && ppl == nullptr && gguard == nullptr) {
         const int64_t p0 = at + (int64_t) runtime_.S * ((to - at) / runtime_.S);
         if (!runtime_.mtp_on || n - p0 <= runtime_.S_mtp) { rto = p0; fold_p0 = p0; }
     }
@@ -108,8 +111,8 @@ Flow QfnRequest::read_to(int64_t to) {
     };
     if (win && !ov_window()) { std::printf("ERR %s\n", runtime_.err.c_str()); return Flow::error; }
     runtime_.ov_post_done = false;
-    runtime_.ov_post = [&, to]() -> bool {
-        if ((to == turn_at || to == root_at) && !runtime_.checkpoint_at(to, nullptr, false, source_at(to))) return false;
+    runtime_.ov_post = [&, to, checkpoint, pin]() -> bool {
+        if (checkpoint && !runtime_.checkpoint_at(to, nullptr, false, source_at(to), pin)) return false;
         // the lent slots get their experts back here, beside the windows; the table follows on the main thread
         for (PfPart& p : runtime_.pf_parts) {
             if (p.lent.empty()) continue;
@@ -120,7 +123,7 @@ Flow QfnRequest::read_to(int64_t to) {
         ov_copied = true;
         return true;
     };
-    runtime_.pp_part_ckpt = (to == turn_at || to == root_at) ? to : -1;
+    runtime_.pp_part_ckpt = checkpoint ? to : -1;
     bool split_ran = true;
     bool sp_ok = win ? (rto <= at || read_windows(at, rto, runtime_.err))
                : split_c > 0 ? read_split(at, to, split, split_ran, runtime_.err)
@@ -150,7 +153,8 @@ Flow QfnRequest::read_to(int64_t to) {
     at = to;
     resumed_chunk = 0;   // the later parts are planned as the read they continue planned them
     runtime_.ov_post = nullptr;
-    if ((to == turn_at || to == root_at) && !runtime_.ov_post_done && !runtime_.checkpoint_at(to, nullptr, !in_slot && !runtime_.batch_on(), source_at(to))) {
+    const bool defer = !pin && !in_slot && !runtime_.batch_on();
+    if (checkpoint && !runtime_.ov_post_done && !runtime_.checkpoint_at(to, nullptr, defer, source_at(to), pin)) {
         std::printf("ERR saving a conversation checkpoint failed%s\n", runtime_.ckpt_why.c_str());
         return Flow::error;
     }

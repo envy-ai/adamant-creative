@@ -12,6 +12,37 @@ bool Request::starts_with(const std::vector<int32_t>& pre, const std::vector<Img
     return runtime_.imgs_below(runtime_.req_imgs, L) == pre_imgs;
 }
 
+Flow Request::park_outgoing() {
+    if (from_live && !incoming && slot_source < 0) return Flow::proceed;
+    const int64_t kept = incoming || slot_source >= 0 ? 0 : resume;
+    const auto pin = std::find_if(runtime_.checks.begin(), runtime_.checks.end(), [](const ConvCheckpoint& c) {
+        return c.pinned;
+    });
+    if (pin != runtime_.checks.end()) {
+        const int64_t pinned = (int64_t) pin->ids.size();
+        if (kept == pinned && req_pin == pinned) return Flow::proceed;
+        // After a stopped read the pin's cells are valid, but the live recurrent state can be partial.
+        if (kept < pinned && !runtime_.live_ok && runtime_.conversations->enabled()) {
+            if (!checkpoint_mount(*pin)) {
+                std::printf("ERR restoring a conversation checkpoint failed\n");
+                return Flow::error;
+            }
+            runtime_.live = pin->ids;
+            runtime_.live_imgs = pin->imgs;
+            runtime_.live_ok = true;
+            runtime_.checks.erase(std::remove_if(runtime_.checks.begin(), runtime_.checks.end(), [&](const ConvCheckpoint& c) {
+                return (int64_t) c.ids.size() > pinned;
+            }), runtime_.checks.end());
+            runtime_.conversations->limit_reuse(pinned);
+        }
+    }
+    if (!runtime_.park_current(incoming ? incoming->bytes() : 0, kept)) {
+        std::printf("ERR %s\n", runtime_.err.c_str());
+        return Flow::error;
+    }
+    return Flow::proceed;
+}
+
 Flow Request::restore() {
     runtime_.cur = ids;
     // The conversation cache's keys are int32: one narrow view per request, so a parked entry or a checkpoint
@@ -220,12 +251,14 @@ Flow Request::restore() {
     validate_incoming();
     // Preserve the outgoing branch before any checkpoint rewind, reset,
     // or incoming restore overwrites the positional state it requires.
-    if (const Flow flow = make_room(); flow != Flow::proceed) return flow;
-    if ((!from_live || incoming || slot_source >= 0) &&
-        !runtime_.park_current(incoming ? incoming->bytes() : 0, incoming || slot_source >= 0 ? 0 : resume)) {
-        std::printf("ERR %s\n", runtime_.err.c_str());
-        return Flow::error;
+    if (const Flow flow = make_room(); flow != Flow::proceed) {
+        if (flow == Flow::next && incoming && incoming->pinned()) {
+            if (incoming->from_slot) runtime_.conversations->put_slot(std::move(*incoming), runtime_.bs.size());
+            else (void) runtime_.conversations->put(std::move(*incoming));
+        }
+        return flow;
     }
+    if (const Flow flow = park_outgoing(); flow != Flow::proceed) return flow;
     if (slot_source >= 0) {
         const auto t0 = Clock::now();
         if (!runtime_.copy_from_slot(slot_source, slot_ck, runtime_.err)) {

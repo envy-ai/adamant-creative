@@ -91,6 +91,7 @@ public:
     virtual void after_input_start() {}
     virtual void print_info() = 0;   // the INFO line
     virtual bool supports_logprobs() const { return false; }
+    virtual bool supports_prefix_pin() const { return false; }
     virtual void at_exit() {}
     /// The pack's tokenizer rule, set before the input starts.
     basalt::model::ModelAdapter::PreTokenizer pre_{};
@@ -143,6 +144,12 @@ public:
     bool live_ok{};
     std::vector<ConvCheckpoint> checks{};
     uint64_t check_clock{};
+    void pin_checkpoint(ConvCheckpoint& checkpoint) {
+        if (checkpoint.pinned) return;
+        for (ConvCheckpoint& c : checks) c.pinned = false;
+        conversations->clear_pin();
+        checkpoint.pinned = true;
+    }
     bool cvec_cached{};
     std::optional<basalt::core::ConversationCache> conversations;
     // the disk tier under it (--conversation-cache-dir): what leaves the session or the RAM cache is written there,

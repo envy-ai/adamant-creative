@@ -65,6 +65,8 @@ Rounding moves with the chunking: `--prefill auto` reads at most 16,384 tokens p
 rounding follows the chunk boundaries. Prompts above the cap read a first chunk of 16,384 tokens. A read beside decoding slots takes
 the chunk its RAM-backed loan allows (capped at 1,216 slots only without RAM copies), so the same prompt's K/V can differ in the last
 bits from a read that runs alone. The CPU computes a fixed 0.6 of streamed prompt experts.
+An opt-in [prefix pin](../running.md#pinning-a-shared-prompt-prefix) adds a read boundary. It can change chunking
+and whether a short part uses decode windows, with the corresponding rounding differences.
 Split reads across cards match a main-card read: KLD mean 0.0008 (65,535 tokens) and 0.0005 (122,879), top-1 64 of 64 in both.
 
 Measured prefill numbers (NVIDIA-checkpoint NVFP4 pack, 400 W + 180 W, T 3, int8 KV, 100-chunk gate unless noted):

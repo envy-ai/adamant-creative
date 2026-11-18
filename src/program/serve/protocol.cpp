@@ -257,6 +257,7 @@ int Runtime::init_protocol() {
 int Runtime::announce() {
     print_info();
     std::printf("INFO logprobs=%d\n", supports_logprobs() ? 1 : 0);
+    std::printf("INFO prefix_pin=%d\n", supports_prefix_pin() ? 1 : 0);
     {
         std::string ends;
         for (const int64_t id : o.eos_ids) ends += (ends.empty() ? "" : ",") + std::to_string((long long) id);

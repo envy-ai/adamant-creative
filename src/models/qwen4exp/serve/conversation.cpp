@@ -197,6 +197,9 @@ bool QfnRuntime::park_current(size_t held, int64_t kept) {
             basalt::log::info("basalt serve", "conversation cache: skip parking (physical RAM floor after capture, or telemetry unavailable)");
             return true;
         }
+        // A rewind that keeps the pin in the active chain parks an ordinary copy of its outgoing branch.
+        for (ConvCheckpoint& c : image.checkpoints)
+            if ((int64_t) c.ids.size() <= kept) c.pinned = false;
         const size_t snapshot_bytes = image.bytes();
         const bool stored = to_disk ? disk.put(std::move(image), kDiskQueueCap)
                                     : conversations->put(std::move(image), held);
@@ -226,7 +229,8 @@ bool QfnRuntime::gpu_sync_ok() {
 
 // a checkpoint of the state after `cur[0, L)`, taken for `source`; false only when the copy itself failed.  `parts`: the stages'
 // states saved at L (a split's mid-prompt checkpoint); without, they are read now (everything is at L)
-bool QfnRuntime::checkpoint_at(int64_t L, std::vector<ConvCheckpoint>* parts, bool defer, ConvCheckpoint::Source source) {
+bool QfnRuntime::checkpoint_at(int64_t L, std::vector<ConvCheckpoint>* parts, bool defer,
+                               ConvCheckpoint::Source source, bool pin) {
     ckpt_why.clear();
     ckd_finish();
     if (o.prompt_cache <= 0 || L < 1) return true;
@@ -234,6 +238,7 @@ bool QfnRuntime::checkpoint_at(int64_t L, std::vector<ConvCheckpoint>* parts, bo
         if ((int64_t) c.ids.size() == L) {   // a turn end or the root outranks a stride that landed on it
             c.used = ++check_clock;
             if (source > c.source) c.source = source;
+            if (pin) pin_checkpoint(c);
             return true;
         }
     ConvCheckpoint c;
@@ -264,12 +269,18 @@ bool QfnRuntime::checkpoint_at(int64_t L, std::vector<ConvCheckpoint>* parts, bo
     }
     c.used = ++check_clock;
     checks.push_back(std::move(c));
+    if (pin) pin_checkpoint(checks.back());
     while ((int) checks.size() > o.prompt_cache) {
         std::vector<uint64_t> stamps;
         stamps.reserve(checks.size());
-        for (const ConvCheckpoint& k : checks) stamps.push_back(k.used);
-        const size_t victim = basalt::program::conv_cache::eviction_victim(stamps.data(), stamps.size(),
-                                                                           o.prompt_cache);
+        size_t pinned = SIZE_MAX, root = 0;
+        for (const ConvCheckpoint& k : checks) {
+            if (k.pinned) pinned = stamps.size();
+            if (k.source == ConvCheckpoint::kRoot) root = stamps.size();
+            stamps.push_back(k.used);
+        }
+        const size_t victim = basalt::program::conv_cache::eviction_victim(stamps.data(), stamps.size(), o.prompt_cache,
+                                                                           pinned, pinned < stamps.size() ? root : 0);
         if (checks[victim].state_a.data() == ckd.pending()) ckd_finish();
         checks.erase(checks.begin() + (std::ptrdiff_t) victim);
     }

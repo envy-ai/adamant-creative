@@ -3,6 +3,8 @@
 #include "../cli/tokens.hpp"
 #include "basalt/kernels/logprobs.hpp"
 
+#include <charconv>
+
 namespace basalt::program::serve {
 
 Flow Request::parse() {
@@ -55,6 +57,13 @@ Flow Request::parse() {
             if (key == "logit_bias") { req_bias_text = tok.substr(eq + 1); req_bias_present = true; }
             else if (key == "grammar") req_grammar_text = tok.substr(eq + 1);
             else if (key == "gprompt") req_gprompt = std::atoll(tok.c_str() + eq + 1);
+            else if (key == "pin") {
+                const char* value = tok.data() + eq + 1;
+                const char* end = tok.data() + tok.size();
+                int64_t tokens = 0;
+                const auto [last, ec] = std::from_chars(value, end, tokens);
+                req_pin = ec == std::errc{} && last == end && tokens > 0 ? tokens : -1;
+            }
             else if (key == "cvec") req_cvec = std::atoi(tok.c_str() + eq + 1);
             else if (key == "temperature") req_temperature = fv;
             else if (key == "top_p") req_top_p = fv;
@@ -155,6 +164,26 @@ Flow Request::parse() {
         return Flow::next;
     }
     n = (int64_t) ids.size();
+    if (req_pin < 0) {
+        std::printf("ERR pin: expected a positive integer\n");
+        return Flow::next;
+    }
+    if (req_pin > 0) {
+        if (geni || runtime_.o.batch > 0 || req_ppl >= 0) {
+            std::printf("ERR pin: unsupported for image requests, continuous batching or ppl\n");
+            return Flow::next;
+        }
+        if (runtime_.o.prompt_cache < 3) {
+            basalt::log::warn("basalt serve", "pin=%lld ignored: requires --prompt-cache 3 or more", (long long) req_pin);
+            req_pin = 0;
+        } else if (!runtime_.supports_prefix_pin()) {
+            std::printf("ERR pin: unsupported in this worker mode\n");
+            return Flow::next;
+        } else if (req_pin >= n - 1) {
+            basalt::log::warn("basalt serve", "pin=%lld ignored: prompt has %lld tokens", (long long) req_pin, (long long) n);
+            req_pin = 0;
+        }
+    }
 
     if (!req_grammar_text.empty() && runtime_.grammar_vocab) {
         std::string gerr;

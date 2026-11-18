@@ -31,13 +31,23 @@ namespace basalt::program::conv_cache {
 
 /// The index in `stamps` of the chain item to drop once the chain holds more than `cap` items.  `stamps`
 /// are the items' last-use stamps; the caller owns the chain and erases the returned index.  Pure and
-/// deterministic so conv_cache_test.cpp can walk the scenarios by hand.
-inline size_t eviction_victim(const uint64_t* stamps, size_t n, int64_t cap) {
-    if (cap < 2 || n < 2) return 0;   // no room for root and leaf: the pin is off, the oldest leaves
-    size_t v = 1;                     // the root (0) is pinned; least recent use among the rest
-    for (size_t i = 2; i < n; ++i)
-        if (stamps[i] < stamps[v]) v = i;
-    return v;
+/// deterministic so conv_cache_test.cpp can walk the scenarios by hand. An explicit pin stays alongside the root
+/// and the newest checkpoint when the budget can keep all three.
+inline size_t eviction_victim(const uint64_t* stamps, size_t n, int64_t cap,
+                              size_t pin = SIZE_MAX, size_t root = 0) {
+    if (cap < 2 || n < 2) return 0;
+    size_t newest = n;
+    if (cap >= 3 && pin < n) {
+        newest = 0;
+        for (size_t i = 1; i < n; ++i)
+            if (stamps[i] > stamps[newest]) newest = i;
+    } else {
+        pin = n;
+    }
+    size_t victim = n;
+    for (size_t i = 0; i < n; ++i)
+        if (i != root && i != pin && i != newest && (victim == n || stamps[i] < stamps[victim])) victim = i;
+    return victim;
 }
 
 }  // namespace basalt::program::conv_cache

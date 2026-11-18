@@ -38,6 +38,7 @@ protected:
     int req_ppl{};
     int req_ppl_t{};
     int req_clip{};
+    int64_t req_pin{};
     std::vector<float> req_bias{};
     std::string emb_path{};
     std::vector<int64_t> ids{};
@@ -108,17 +109,20 @@ protected:
     int yielded_slot{};
     int64_t turn_at{};
     int64_t root_at{};
+    int64_t pin_at = -1;
     int64_t at{};
     int64_t fold_p0{};
     double prompt_ms{};
     bool starts_with(const std::vector<int32_t>& pre, const std::vector<ImgKey>& pre_imgs);
     Flow restore();
+    Flow park_outgoing();
     Flow parse();
     Flow prepare_prompt();
     virtual Flow prepare_image() = 0;
     /// `ppl=K`: opens chunk K of the gate's base, with at most `most_rows` scored per window.
     Flow begin_quality_gate(const std::string& base, const std::string& out, int most_rows);
     Flow read_prompt();
+    std::array<int64_t, 4> prompt_cuts() const;
     virtual Flow decode() = 0;
     Flow complete();
     template <class B> Flow decode_loop(B& b);

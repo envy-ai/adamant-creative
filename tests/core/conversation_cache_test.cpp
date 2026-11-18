@@ -278,6 +278,45 @@ int main() {
         check(!disabled.put(image({1,2,3})) && !no_slots.put(image({1,2,3})), "disabled cache stores nothing");
         check(disabled.best(a,{},true).tokens == 0, "disabled cache has no matches");
     }
+    {
+        ConversationCheckpoint pin;
+        pin.ids = {1, 2, 3};
+        pin.pinned = true;
+        SavedConversation pinned = image({1, 2, 3, 4});
+        pinned.checkpoints.push_back(pin);
+        ConversationCache cache(1 << 20, 2);
+        check(cache.put(std::move(pinned)) && cache.put(image({9, 8, 7})), "park pinned and ordinary entries");
+        check(cache.drop_superseded({1, 2, 3, 5}, {}, {pin}, true) == 0,
+              "superseding a parked branch keeps its pinned checkpoint");
+        check(cache.best(std::vector<int32_t>{1, 2, 3, 5, 6}, {}, true).tokens == 3,
+              "a changed suffix matches the parked pinned prefix");
+        check(cache.put(image({5, 6, 7})), "park under slot pressure");
+        check(cache.best(std::vector<int32_t>{1, 2, 3, 10}, {}, true).tokens == 3 &&
+              cache.best(std::vector<int32_t>{9, 8, 7, 10}, {}, true).tokens == 0,
+              "slot pressure evicts the ordinary entry and keeps the pin");
+        cache.clear_pin();
+        check(cache.drop_superseded({1, 2, 3, 5}, {}, {pin}, true) == 1,
+              "clearing the pin permits the parked branch to be superseded");
+    }
+    {
+        ConversationCheckpoint root, pin;
+        root.ids = {1, 2};
+        pin.ids = {1, 2, 3};
+        pin.pinned = true;
+        SavedConversation parked = image({1, 2, 3, 4});
+        parked.checkpoints = {root, pin};
+        ConversationCache cache(1 << 20, 1);
+        check(cache.put(std::move(parked)), "park a pinned entry in one slot");
+        check(cache.best(std::vector<int32_t>{1, 2, 9, 10}, {}, true).tokens == 0,
+              "a shallower match cannot take away a parked pin");
+        check(!cache.put(image({8, 9, 10})) && cache.size() == 1,
+              "a full one-slot cache refuses an entry instead of evicting the pin");
+        check(cache.best(std::vector<int32_t>{1, 2, 3, 9}, {}, true).tokens == 3,
+              "the pin still matches after a refused admission");
+        cache.clear_pin();
+        check(cache.put(image({8, 9, 10})) && cache.size() == 1,
+              "a cleared pin allows admission and eviction");
+    }
     {   // an idle slot's conversation: outside the byte budget, at most `keep` of them, the longest parked leaving
         ConversationCache off(0, 4);
         off.put_slot(image({1, 2, 3}), 2);

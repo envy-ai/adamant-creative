@@ -120,6 +120,7 @@ struct ConversationCheckpoint {
     /// What took the checkpoint: the end of a prompt, a fixed stride inside a long one, or the end of the system prompt.
     enum Source : uint8_t { kTurnEnd = 0, kPeriodic = 1, kRoot = 2 };
     Source source = kTurnEnd;
+    bool pinned = false;
     std::vector<int32_t> ids;
     std::vector<ConversationImageKey> imgs;
     /// The model's running state, its parts as the model names them.
@@ -228,6 +229,11 @@ struct SavedConversation {
     std::vector<ConversationCheckpoint> checkpoints;
     std::vector<ConversationKv> kv; // main layers followed by the draft layer
     bool cvec = true;
+    bool pinned() const {
+        return std::any_of(checkpoints.begin(), checkpoints.end(), [](const ConversationCheckpoint& c) {
+            return c.pinned;
+        });
+    }
     /// an idle batch slot's conversation moved out of VRAM (ConversationCache::put_slot): outside the byte budget
     bool from_slot = false;
     // with a layer split, the later stages' own images, one per stage, in stage order
@@ -291,6 +297,10 @@ public:
     size_t slot_size() const { return slot_count_; }
     size_t slot_bytes() const { return slot_bytes_; }
     size_t evictions() const { return evictions_; }
+    void clear_pin() {
+        for (auto& e : entries_)
+            for (auto& c : e.checkpoints) c.pinned = false;
+    }
 
     // Retain only the restored K/V buffers, not duplicate running checkpoints.
     // This optimization never evicts a parked conversation to make itself fit.
@@ -332,6 +342,10 @@ public:
         for (size_t i = entries_.size(); i-- > 0;) {
             const auto& e = entries_[i];
             if (e.cvec != cvec) continue;
+            // A shallower match would take the donor and discard its pin on rewind.
+            if (std::any_of(e.checkpoints.begin(), e.checkpoints.end(), [&](const ConversationCheckpoint& c) {
+                    return c.pinned && conversation_prefix(c, prompt, images) == 0;
+                })) continue;
             auto consider = [&](const ConversationCheckpoint& c, bool live) {
                 const int64_t n = conversation_prefix(c, prompt, images);
                 if (n > best.tokens) best = {i, n, live};
@@ -354,9 +368,13 @@ public:
     // The idle slots' conversations are outside the budget: they stay.
     bool make_room(size_t incoming, size_t held = 0) {
         if (!enabled() || held > budget_ || incoming > budget_ - held) return false;
+        const auto pinned = std::find_if(entries_.begin(), entries_.end(), [](const SavedConversation& e) {
+            return !e.from_slot && e.pinned();
+        });
+        if (pinned != entries_.end() && (slots_ == 1 || pinned->bytes() > budget_ - held - incoming)) return false;
         if (budgeted_bytes() > budget_ - held - incoming) reuse_ = {};
         while (entries_.size() - slot_count_ >= slots_ || bytes_ - slot_bytes_ > budget_ - held - incoming)
-            if (!evict_oldest(false)) break;
+            if (!evict_oldest(false)) return false;
         return true;
     }
 
@@ -400,7 +418,7 @@ public:
             const ConversationCheckpoint* deepest = nullptr;
             for (const auto& c : e.checkpoints)
                 if (!deepest || c.ids.size() > deepest->ids.size()) deepest = &c;
-            if (e.cvec == cvec && deepest && !deepest->ids.empty() && held(*deepest)) {
+            if (e.cvec == cvec && deepest && !deepest->ids.empty() && held(*deepest) && !e.pinned()) {
                 SavedConversation gone = std::move(entries_[i]);
                 entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
                 forget(gone);
@@ -475,7 +493,7 @@ private:
     // the oldest entry of one kind (an idle slot's or a budgeted one) leaves; false when there is none
     bool evict_oldest(bool from_slot) {
         for (size_t i = 0; i < entries_.size(); ++i) {
-            if (entries_[i].from_slot != from_slot) continue;
+            if (entries_[i].from_slot != from_slot || entries_[i].pinned()) continue;
             SavedConversation gone = std::move(entries_[i]);
             entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
             forget(gone);

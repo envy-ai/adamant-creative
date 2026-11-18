@@ -3,6 +3,12 @@
 
 namespace basalt::program::serve {
 
+std::array<int64_t, 4> Request::prompt_cuts() const {
+    std::array<int64_t, 4> cuts{root_at, turn_at, pin_at, n - 1};
+    if (pin_at > 0) std::sort(cuts.begin(), cuts.end());
+    return cuts;
+}
+
 Flow Request::read_prompt() {
     yielded_at = -1;   // BYIELD: the read stopped here and its slot holds it
     yielded_slot = -1;
@@ -56,13 +62,23 @@ Flow Request::read_prompt() {
                 if (i >= runtime_.o.prompt_cache_root) root_at = i;
                 break;
             }
+    if (req_pin > read_from) {
+        pin_at = req_pin;
+    } else if (req_pin > 0) {
+        const auto c = std::find_if(runtime_.checks.begin(), runtime_.checks.end(), [&](const ConvCheckpoint& ck) {
+            return (int64_t) ck.ids.size() == req_pin;
+        });
+        if (c != runtime_.checks.end()) runtime_.pin_checkpoint(*c);
+        else basalt::log::warn("basalt serve", "pin=%lld ignored: no checkpoint before resume=%lld",
+                               (long long) req_pin, (long long) read_from);
+    }
     limit_parts();
     at = read_from;
     // the last window of the last windowed part carries the last prompt token too: the first generated
     // token is sampled from it, and the draft layer takes its rows like any accepted window
     fold_p0 = n - 1;
     prompt_parts_begin();
-    for (const int64_t to : {root_at, turn_at, n - 1}) {
+    for (const int64_t to : prompt_cuts()) {
         if (to <= at) continue;
         const Flow flow = read_to(to);
         if (flow == Flow::quit) break;   // stopped while reading: the rest of the request runs, and ends as cancelled
