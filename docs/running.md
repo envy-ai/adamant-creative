@@ -73,6 +73,18 @@ RAM, a session, or at exit. Only the system prompt's and the last three turns' s
 they were made with, and checked by hash; a bad file is deleted. The folder is capped by the budget (least recently used first), and a
 write always leaves 4 GiB of the volume free. After a restart, a prompt that starts with a stored conversation reads it back.
 
+## Lending VRAM
+
+For a single-GPU Flash-Next server, `--vram-elastic` allows `POST /v1/vram` to resize the expert cache between
+requests. Send a JSON body such as `{"reserve_mib": 12288}` to target 12 GiB free, or `{"reserve_mib": null}`
+to restore the startup reserve. The response gives the actual free memory in `vram_free_mib`.
+
+Use `--vram-elastic-ssd` to enable resizing with file-backed eviction. It works with the file-mapped expert
+source, including the compact RAM tier used by `--resident-experts`. Existing RAM copies stay available. Experts
+in released slots that have no RAM copy are read from the model file as needed, including when the cache grows
+back. Kept slots that are loaned to prefill still get the RAM copies that the prompt path needs.
+Cold file reads can add latency while VRAM is lent out and during regrowth. The OS can cache the file pages.
+
 ## Sleep: `--idle-sleep`
 
 After the given seconds without requests, the engine frees its VRAM (the driver moves the GPU state to host memory). The process and its

@@ -139,6 +139,22 @@ int run() {
     require(src.homes_take({{0, 2}}, err, none), "take after the reserve is lifted: " + err);
     src.homes_abort();
     require(src.homes_bytes() == before && !src.has_resident(0, 2), "an aborted take left a region or a place");
+
+    // Refill a cache slot from the pack while the other RAM copies stay in place.
+    const auto [home_l, home_e] = keep.front();
+    const uint8_t* home = src.resident_blob(home_l, home_e);
+    const uint8_t* complement = src.resident_blob(0, 63);
+    require(home != nullptr && complement != nullptr, "the RAM copies are missing");
+    require(!src.has_resident(1, held - 1), "the file-backed expert has a RAM copy");
+    const int64_t reads = src.file_reads();
+    const uint8_t* mapped = src.blob(1, held - 1);
+    require(mapped != nullptr && src.equals_file(1, held - 1, mapped) && src.file_reads() == reads + 1,
+            "the file-backed expert did not use the pack");
+    const int32_t slot = cache.slot_of(1, held - 1);
+    require(cache.fill_slot_queued(slot, mapped, err, (int64_t) blob) && cache.sync_queued(err), "pack refill: " + err);
+    require(cache.verify_slot(slot, mapped, err, (int64_t) blob), "pack refill changed the expert: " + err);
+    require(src.homes_bytes() == before && src.resident_blob(home_l, home_e) == home &&
+                src.resident_blob(0, 63) == complement, "reading from the pack moved an existing RAM copy");
     return 0;
 }
 

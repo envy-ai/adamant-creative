@@ -93,6 +93,8 @@ void usage() {
                  "  --vram-elastic       --serve (opt-in): the expert cache in segments (--vram-segment-mib,\n"
                  "                       default 512), so the command `VRAM <reserve_mib>` (the server's POST /v1/vram) can\n"
                  "                       give VRAM back to other programs between requests and take it back later\n"
+                 "  --vram-elastic-ssd   implies --vram-elastic. Released experts without RAM copies use the mapped pack\n"
+                 "                       Requires file-backed experts (e.g. --resident-experts or --mmap-experts)\n"
                  "  --batch N / --slots N  --serve (opt-in): up to N requests decode together in batch slots (2..8),\n"
                  "                       each slot with its own session (VRAM like the main one; with --kv-resident\n"
                  "                       and --kv int8 its K/V streams from RAM like the main one's)\n"

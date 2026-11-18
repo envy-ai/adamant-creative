@@ -111,6 +111,7 @@ bin/basalt serve MODEL.basalt [--python PY] [options]
 | `expert-profile-save-every` | engine | 分钟 | 10（`0` 表示只在退出时） | 仅 Flash-Next。保存周期。 |
 | `resident-cpu-experts` | engine | 开关 | 关闭（`resident-experts` 隐含开启） | 仅 Flash-Next。配合 `mmap-experts`：把常驻 RAM 的专家放在普通 RAM 中。 |
 | `vram-elastic` | engine | 开关 | 关闭 | 仅 Flash-Next。把专家缓存分成段，让 `POST /v1/vram` 能在请求之间出借 VRAM。 |
+| `vram-elastic-ssd` | engine | 开关 | 关闭 | 仅 Flash-Next。启用以文件作为淘汰后备的弹性 VRAM。由 `POST /v1/vram` 移除的专家在没有 RAM 副本时从模型文件读取。需要以文件为后备的专家源。[出借 VRAM](../running.md#出借-vram) |
 | `vram-segment-mib` | engine | MiB，至少 64 | 512 | 仅 Flash-Next。`vram-elastic` 的段大小。 |
 | `expert-cache` | engine | `auto` 或数量 | `auto` | 保留在 VRAM 中的专家块数。`auto` 取权重、会话和保留量之后能装下的部分。 |
 | `ram-reserve-mib` | engine | MiB | 2048 | 留给系统其余部分的空闲 RAM。专家层取引擎自身主机缓冲之上的部分，服务的 RAM 守卫守住它。`0` 不保留任何东西并关闭守卫。[内存下限](../running.md#内存下限) |

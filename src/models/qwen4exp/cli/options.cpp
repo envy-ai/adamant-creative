@@ -44,6 +44,16 @@ std::optional<int> resolve_model_options(Options& o, bool multi_gpu) {
         o.mmap_experts = o.resident_cpu_experts = o.resident_pin = o.resident_soft = true;
         o.resident_headroom = 0;
     }
+    if (o.vram_elastic_ssd) {
+        const char* why = !o.serve || !o.layer_split.empty() || o.peer_device >= 1
+            ? "needs --serve on one GPU with no layer split or peer expert tier"
+            : !o.mmap_experts ? "needs a file-backed expert source (--resident-experts, --resident-budget-gib or --mmap-experts)"
+            : o.vram_segment_mib < 64 ? "needs --vram-segment-mib of at least 64" : nullptr;
+        if (why != nullptr) {
+            basalt::log::error("basalt generate", "--vram-elastic-ssd %s", why);
+            return 2;
+        }
+    }
     if (!o.adapt_every_given && o.serve && !multi_gpu) o.adapt_every = 1;
     if (o.mmap_experts && !o.shared_expert_arena.empty()) {
         basalt::log::error("basalt generate", "--shared-expert-arena backs the resident arena and cannot be used with --mmap-experts");

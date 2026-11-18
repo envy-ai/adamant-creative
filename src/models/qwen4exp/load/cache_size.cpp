@@ -344,6 +344,8 @@ int cache_size(Context& context) {
                                  "page file lets it use more of the free VRAM",
                          o.expert_cache, (double) xcache.bytes() / 1073741824.0, failed);
     }
+    if (o.vram_elastic_ssd && !xcache.segmented())
+        return fatal_start_error("--vram-elastic-ssd needs a segmented expert cache");
     // the slots wholly or partly in the elastic tail: the ones the KV may take back
     const int64_t kv_tail_slots = xcache.valid() && xcache.elastic_bytes() > 0
         ? xcache.full_slots() - xcache.slots_within(xcache.full_bytes() - xcache.elastic_bytes()) : 0;

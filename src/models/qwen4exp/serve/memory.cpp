@@ -34,24 +34,24 @@ void QfnRuntime::relend() {   // the prompt path's loan: the end of the slots le
     p.first_now = -1;   // laid out again at the next loan
 }
 
-// The resident RAM mode holds only the experts no slot holds, so an expert in a slot about to go has no RAM
-// copy: it is copied from its slot into a RAM home first and read from there like the compact copy's.  Refused
-// (nothing copied) when the RAM above the floor cannot take them.  `live`: the slots that stay.
-bool QfnRuntime::home_given_up(int64_t live, const char* why, std::string& e) {
+// Keep RAM backing for the new prompt loan. The SSD mode uses the pack for released slots without a RAM copy.
+bool QfnRuntime::home_given_up(int64_t live, bool spill_to_file, const char* why, std::string& e) {
     if (!src.complement_ready()) return true;
-    // the slots the loan will overwrite keep a RAM copy too, so a prompt never costs a file read
     int64_t from = live;
     if (!pf_parts.empty() && pf_parts[0].first >= 0) {
         int64_t c = 0;
         from = std::min<int64_t>(live, loan_plan(live, c));
     }
+    const int64_t end = spill_to_file ? live : xcache.slots();
     std::vector<std::pair<int32_t, int32_t>> give;
     std::vector<int32_t> slots;
     for (size_t i = 0; i < host_res.size(); ++i) {
+        const int32_t slot = host_res[i];
+        if (slot < from || slot >= end) continue;
         const int64_t layer = (int64_t) i / g.n_expert, ex = (int64_t) i % g.n_expert;
-        if (host_res[i] >= from && !src.has_resident(layer, ex)) {
+        if (!src.has_resident(layer, ex)) {
             give.emplace_back((int32_t) layer, (int32_t) ex);
-            slots.push_back(host_res[i]);
+            slots.push_back(slot);
         }
     }
     if (give.empty()) return true;
@@ -144,7 +144,11 @@ bool QfnRuntime::vram_command(const std::string& cmd, std::string& e, bool for_s
             keep = floor_b;
             note = " (the cache keeps its smallest size: the prompt path's buffers)";
         }
-        if (!home_given_up(xcache.slots_after_shrink(keep), "VRAM", e)) { e = "VRAM: " + e + " (nothing changed)"; return false; }
+        const bool spill_to_file = o.vram_elastic_ssd && !for_sleep;
+        if (!home_given_up(xcache.slots_after_shrink(keep), spill_to_file, "VRAM", e)) {
+            e = "VRAM: " + e + " (nothing changed)";
+            return false;
+        }
         // the homes are committed by now: whatever the shrink left or took is followed from the cache itself
         const bool shrunk = xcache.shrink(keep, e);
         const int64_t live = xcache.slots();
@@ -154,25 +158,28 @@ bool QfnRuntime::vram_command(const std::string& cmd, std::string& e, bool for_s
                 host_res[i] = basalt::core::kNotResident;
             }
         res_upload();
-        if (!shrunk) return false;
-    } else if (mapped < xcache.full_bytes()) {
+        if (!shrunk) {
+            relend();
+            return false;
+        }
+    } else if (mapped < xcache.full_bytes() || !vram_evicted.empty()) {
         std::string gerr;
         if (!xcache.grow(mapped + ((int64_t) free_b - want_free), gerr)) note = " (" + gerr + ")";
         const int64_t live = xcache.slots();
-        std::string ferr;
         std::vector<std::pair<int32_t, int32_t>> keep_out;
+        std::vector<int32_t> next_res = host_res;
         struct Fill { int32_t slot; const uint8_t* b; int64_t bytes; };
         std::vector<Fill> fills;
         for (const auto& [i, slot] : vram_evicted) {
             if (slot >= live) { keep_out.emplace_back(i, slot); continue; }
             const int64_t layer = i / g.n_expert;
             int64_t pick = i;
-            if (host_res[(size_t) i] >= 0) {   // back already (the adaptive tier): the layer's most-routed miss
+            if (next_res[(size_t) i] >= 0) {   // back already (the adaptive tier): the layer's most-routed miss
                 pick = -1;
                 float best = -1.0f;
                 for (int64_t ex = 0; ex < g.n_expert; ++ex) {
                     const size_t j = (size_t) (layer * g.n_expert + ex);
-                    if (host_res[j] >= 0 || (src.complement_ready() && !src.has_resident(layer, ex))) continue;
+                    if (next_res[j] >= 0 || (src.complement_ready() && !src.has_resident(layer, ex))) continue;
                     const float u = drive.d.usage.empty() ? 0.0f : drive.d.usage[j];
                     if (u > best) { best = u; pick = (int64_t) j; }
                 }
@@ -180,29 +187,35 @@ bool QfnRuntime::vram_command(const std::string& cmd, std::string& e, bool for_s
             if (pick < 0) continue;
             const uint8_t* b = srcp->blob(layer, pick % g.n_expert);
             if (b == nullptr) {
-                e = "VRAM: refilling the cache failed: an expert has no RAM copy";
+                e = "VRAM: refilling the cache failed: an expert has no source data";
                 return false;
             }
             fills.push_back({slot, b, (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(layer)});
-            host_res[(size_t) pick] = slot;
+            next_res[(size_t) pick] = slot;
         }
         // after a SLEEP the RAM copy is registered again in address order (WAKE): the copies follow it
         const bool repinning = src.complement_unpinned();
         if (repinning)
             std::sort(fills.begin(), fills.end(),
                       [](const Fill& x, const Fill& y) { return std::less<const uint8_t*>()(x.b, y.b); });
+        std::string fill_error, ferr;
         for (const Fill& f : fills) {
             if (repinning && !src.repin_wait(f.b, (uint64_t) f.bytes)) {
-                e = "VRAM: the RAM copy could not be registered again";
-                return false;
+                fill_error = "the RAM copy could not be registered again";
+                break;
             }
             if (!xcache.fill_slot_queued(f.slot, f.b, ferr, f.bytes)) {
-                e = "VRAM: refilling the cache failed: " + ferr;
-                return false;
+                fill_error = "refilling the cache failed: " + ferr;
+                break;
             }
         }
+        const bool synced = xcache.sync_queued(ferr);
+        if (!fill_error.empty() || !synced) {
+            e = "VRAM: " + (fill_error.empty() ? ferr : fill_error);
+            return false;
+        }
+        std::copy(next_res.begin(), next_res.end(), host_res.begin());
         vram_evicted.swap(keep_out);
-        if (!xcache.sync_queued(ferr)) { e = "VRAM: " + ferr; return false; }
         res_upload();
         relend();
         release_loan_homes("VRAM");
