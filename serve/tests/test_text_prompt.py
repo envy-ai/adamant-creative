@@ -12,6 +12,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from serve.api.prefix import REQUEST_KEY as PREFIX_KEY
 from serve.engine.process import ProcessEngine
 from serve.prompt import PromptText, primed, tokens_known
 from serve.util.text import ByteTokenizer
@@ -22,7 +23,7 @@ def say(text):
     sys.stdout.write(text + "\n")
     sys.stdout.flush()
 info = sys.argv[1] if len(sys.argv) > 1 else "1"
-say("INFO engine=fake" + (" text_prompt=1" if info == "1" else ""))
+say("INFO engine=fake prefix_pin=1" + (" text_prompt=1" if info == "1" else ""))
 say("READY 4096 stop")
 rd = sys.stdin.buffer
 while True:
@@ -79,6 +80,16 @@ class TextPrompt(unittest.TestCase):
         self.assertEqual(raw, f"GENT 100 clip=1 {nbytes} plain={a}:{a + 7}\n".encode() + text.encode() + b"|")
         self.assertEqual((prompt.n, prompt.max_new), (4, 100))
         self.assertTrue(tokens_known(prompt))
+
+    def test_raw_pin_token_count_reaches_gent_without_counting_the_prompt_first(self):
+        prompt = PromptText(ByteTokenizer(), "long document and question")
+        self.assertIsNone(prompt.n)
+        with tempfile.TemporaryDirectory() as d:
+            engine, seen = self.engine(d)
+            list(engine.generate(prompt, 10, {PREFIX_KEY: 3}, threading.Event()))
+            head = seen.read_bytes().split(b"\n", 1)[0]
+        self.assertIn(b" pin=3 ", b" " + head + b" ")
+        self.assertTrue(head.startswith(b"GENT "))
 
     def test_clip_cuts_the_cap_to_the_room_and_the_server_never_sends_ids(self):
         prompt = PromptText(ByteTokenizer(), "a b c", clip=True)

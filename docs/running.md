@@ -47,6 +47,25 @@ read the vision projector inside it.
 The server's address serves a page, updated every second from `/metrics`, `/slots` and `/api/logs`: GPU load, power, VRAM and temperature,
 RAM and disk, decode and prefill rates with 60 s charts, slots, the newest requests, and the console lines.
 
+## Pinning a shared prompt prefix
+
+For text requests to `/v1/chat/completions`, use `strata_prefix` to mark the end of the shared prefix.
+For example, send `"strata_prefix": {"messages": 1}` to pin the first message. Use
+`{"message": 0, "chars": 1200}` to pin through the first 1,200 characters of message 0, or
+`{"tokens": 12345}` to give the boundary in tokens of the formatted prompt.
+
+The engine checkpoints at the boundary and keeps one pin within the existing checkpoint limit.
+A successful new pin replaces the previous one.
+Reuse requires an exact token prefix. When a request resumes from its pin, the engine skips parking
+the outgoing question's suffix. A matching checkpoint can also be reused by subsequent requests
+that omit `strata_prefix`.
+
+Pinning requires serial serving and `--prompt-cache` of at least 3. Invalid fields receive HTTP 400.
+Valid hints that give no usable boundary or are outside the supported mode are logged and ignored.
+An earlier boundary needs an existing checkpoint if the prompt resumes beyond it. A pin can follow
+its conversation into the configured RAM parking cache and is kept there during ordinary eviction.
+Pin protection applies to in-memory conversations in the running engine.
+
 ## Conversations on disk: `--conversation-cache-disk-mib`
 
 Off at 0. With a budget, conversations of at least 8,192 tokens are written to `conversations` in the model's cache folder when they leave

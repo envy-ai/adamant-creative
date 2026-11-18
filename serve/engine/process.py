@@ -33,6 +33,7 @@ from pathlib import Path
 from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY, engine_key as grammar_key
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, engine_key as bias_key
 from serve.api.logprobs import parse_sample
+from serve.api.prefix import REQUEST_KEY as PREFIX_KEY, supported as prefix_supported
 from serve.engine import lifeline, suspend
 from serve.engine.flags import flag_value
 from serve.engine.errors import EngineDied, EngineError, EngineSilent, EngineStartError, EngineStuck
@@ -692,6 +693,9 @@ class ProcessEngine:
             keys += f" relax={float(rd)!r}"
         if sampling.get("logprobs") is True:
             keys += f" logprobs={sampling.get('top_logprobs', 0)}"
+        pin = sampling.get(PREFIX_KEY)
+        if pin is not None:
+            keys += f" pin={pin}"
         return keys + ProcessEngine.projection_key(sampling) + bias_key(sampling.get(BIAS_KEY)) \
             + grammar_key(sampling.get(GRAMMAR_KEY))
 
@@ -1281,6 +1285,9 @@ class ProcessEngine:
         `cancel` makes the engine STOP."""
         if not self.alive():
             raise EngineDied("the engine is unavailable; this request was not sent")
+        if sampling and PREFIX_KEY in sampling and (embeddings or not prefix_supported(self)):
+            sampling = {k: v for k, v in sampling.items() if k is not PREFIX_KEY}
+            print("[server] warning: strata_prefix ignored: engine configuration", flush=True)
         text = ids if isinstance(ids, PromptText) else None
         if text is not None and (getattr(self, "batch", 0) or embeddings or not self.info.get("text_prompt")):
             ids, max_new = text.resolve(int(max_new), self.max_context)    # this engine takes ids

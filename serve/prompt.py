@@ -55,21 +55,26 @@ class PromptText:
         self.tok = tokenizer
         self.text = text            # what the engine tokenizes: the rendered prompt, then `tail`
         self.body = text[:len(text) - len(tail)] if tail else text
-        self.tail = tail            # the forced opening of a call, encoded on its own like the engine does
+        self.tail = tail            # the forced opening of a call, encoded separately for id prompts
         self.plain = list(plain)    # character spans of `body` where special-token text stays text
         self.clip = clip            # max_new is a cap: cut to the room the context leaves
         self.n: int | None = None   # prompt tokens, from the engine's PT line
         self.max_new: int | None = None   # the answer cap the engine settled on
         self._ids: list[int] | None = None
 
+    def tokenize(self, *, joined_tail: bool = False) -> list[int]:
+        """Encode without settling the prompt count. GENT tokenizes the full text in one call."""
+        text = self.text if joined_tail else self.body
+        ids = self.tok.encode(text, parse_special=True, plain=self.plain) if self.plain \
+            else self.tok.encode(text, parse_special=True)
+        if self.tail and not joined_tail:
+            ids = ids + self.tok.encode(self.tail, parse_special=True)
+        return ids
+
     def ids(self) -> list[int]:
         if self._ids is None:
-            ids = self.tok.encode(self.body, parse_special=True, plain=self.plain) if self.plain \
-                else self.tok.encode(self.body, parse_special=True)
-            if self.tail:
-                ids = ids + self.tok.encode(self.tail, parse_special=True)
-            self._ids = ids
-            self.n = len(ids)
+            self._ids = self.tokenize()
+            self.n = len(self._ids)
         return self._ids
 
     def __len__(self) -> int:

@@ -7,9 +7,12 @@ import ctypes
 import subprocess
 import threading
 import time
+import uuid
 from dataclasses import replace
 from pathlib import Path
 from typing import Iterator
+
+from jinja2 import TemplateError
 
 from serve.engine.errors import EngineDied, EngineError, EngineSilent, EngineStartError, EngineStarting, EngineStuck, GpuBusy, ModelBusy
 from serve.engine.mock import Engine
@@ -23,6 +26,7 @@ from serve.engine.image_source import USAGE as IMAGE_USAGE, ImageRefused, ImageS
 from serve.engine.vision import IMAGE_WAITING_BYTES, Vision
 from serve.api.grammar import grammar_spec, unenforced
 from serve.api.logprobs import VisibleLogprobs
+from serve.api.prefix import supported as prefix_supported
 from serve.config import GRAMMAR_DEFAULT
 
 
@@ -715,7 +719,7 @@ class Service:
                 "ram": {"used_gib": scaled(ram.get("ram_used"), 2 ** 30, 1),
                         "total_gib": scaled(ram.get("ram_total"), 2 ** 30, 1)} if ram.get("ram_total") else None}}
 
-    def render_prompt(self, messages, tools, kwargs) -> str:
+    def render_prompt(self, messages, tools, kwargs, *, add_generation_prompt=True) -> str:
         """Render the template. With `effort_end`, a non-default effort is rendered as the default up to the answer
         (same prefix, cache kept) and follows as a short system turn right before it."""
         if kwargs.get("reasoning_effort") not in (None, ""):
@@ -723,9 +727,11 @@ class Service:
         effort = kwargs.get("reasoning_effort")
         off = kwargs.get("enable_thinking") is False
         if not self.effort_end or not self.dialect.effort_turn or (not off and effort in (None, "", "xhigh", "high")):
-            return self.template.render(messages, tools=tools, **kwargs)
+            return self.template.render(messages, tools=tools, add_generation_prompt=add_generation_prompt, **kwargs)
         base = {k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking")}
         history = self.template.render(messages, tools=tools, add_generation_prompt=False, **base)
+        if not add_generation_prompt:
+            return history
         full = self.template.render(messages, tools=tools, add_generation_prompt=True, **kwargs)
         mine = self.template.render(messages, tools=tools, add_generation_prompt=False, **kwargs)
         if not full.startswith(mine):                  # a template that cannot be split: render as asked
@@ -733,7 +739,8 @@ class Service:
         tail = "" if off else self.dialect.effort_turn.format(EFFORT_TEXT.get(effort, EFFORT_TEXT["medium"]))
         return history + tail + full[len(mine):]
 
-    def render_text(self, messages, tools, kwargs, continue_assistant=False) -> tuple[str, list]:
+    def render_text(self, messages, tools, kwargs, continue_assistant=False, *,
+                    add_generation_prompt=True) -> tuple[str, list]:
         """The rendered prompt and the character spans in it where special-token text stays plain text: think tags
         and control-token text inside messages are text; only the template's own are special."""
         marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
@@ -744,7 +751,7 @@ class Service:
                 raise ValueError("token-logprob assistant continuation needs a final assistant text message")
             prompt = self.render_prompt(marked[:-1], marked_tools, kwargs) + final["content"]
         else:
-            prompt = self.render_prompt(marked, marked_tools, kwargs)
+            prompt = self.render_prompt(marked, marked_tools, kwargs, add_generation_prompt=add_generation_prompt)
         if not changed:
             return prompt, []
         return unmark_think_literals(prompt, self.literals)
@@ -755,6 +762,71 @@ class Service:
         if not plain:
             return self.tok.encode(prompt, parse_special=True)
         return self.tok.encode(prompt, parse_special=True, plain=plain)
+
+    def resolve_prefix(self, spec, messages, tools, kwargs, ids, *, continue_assistant=False,
+                       source_order=None) -> int | None:
+        """Find the shared token start of the prepared prompt."""
+        if getattr(self.embeddings, "path", None):
+            print("[server] warning: strata_prefix ignored: image prompt", flush=True)
+            return None
+        if not prefix_supported(self.engine):
+            print("[server] warning: strata_prefix ignored: engine configuration", flush=True)
+            return None
+
+        if "tokens" in spec:
+            n = spec["tokens"]
+            # For GENT, the engine checks the boundary against the actual token count.
+            if isinstance(ids, PromptText) and n < (1 << 63):
+                return n
+        else:
+            head = self._prefix_head(spec, messages, tools, kwargs, continue_assistant, source_order=source_order)
+            if head:
+                if isinstance(ids, PromptText):
+                    ids = ids.tokenize(joined_tail=bool(self.engine.info.get("text_prompt")))
+                n = 0
+                for a, b in zip(head, ids):
+                    if a != b:
+                        break
+                    n += 1
+            else:
+                n = 0
+        if not isinstance(ids, PromptText) and 0 < n < len(ids) - 1:
+            return n
+        print("[server] warning: strata_prefix ignored: no usable prefix", flush=True)
+        return None
+
+    def _prefix_head(self, spec, messages, tools, kwargs, continue_assistant, *, source_order=None) -> list[int]:
+        chars = spec.get("chars")
+        boundary = spec["messages"] if chars is None else spec["message"]
+        if boundary >= len(messages):
+            return []
+        # Tool results can move earlier in the formatted prompt. Stop at the first unshared message.
+        end = boundary if source_order is None else next(i for i, source in enumerate(source_order) if source >= boundary)
+        head = messages[:end]
+        marker = ""
+        open_assistant = False
+        if chars is not None:
+            target = boundary if source_order is None else source_order.index(boundary)
+            content = messages[target].get("content")
+            if not isinstance(content, str) or chars > len(content):
+                return []
+            if end == target:
+                marker = f"\x01{uuid.uuid4().hex}\x01"
+                head.append({**messages[target], "content": content[:chars] + marker})
+                open_assistant = continue_assistant and target == len(messages) - 1
+        if not head:
+            return []
+        try:
+            text, plain = self.render_text(head, tools, kwargs, open_assistant, add_generation_prompt=False)
+        except TemplateError:
+            return []
+        if marker:
+            cut = text.find(marker)
+            if cut < 0:
+                return []
+            text, plain = text[:cut], [(a, min(b, cut)) for a, b in plain if a < cut]
+        return self.tok.encode(text, parse_special=True, plain=plain) if plain \
+            else self.tok.encode(text, parse_special=True)
 
     def prepare(self, messages, tools, kwargs, max_new=None, force=None, image_access=None, *, continue_assistant=False):
         """Return (ids, thinking, max_new); an unset or non-positive max_new means the rest of the context.

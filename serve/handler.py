@@ -20,6 +20,7 @@ from serve.engine.errors import ClientGone, EngineDied, EngineError, EngineStart
 from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, checked as checked_bias
 from serve.api.logprobs import check_engine as check_logprobs_engine, requested as requested_logprobs
+from serve.api.prefix import REQUEST_KEY as PREFIX_KEY, checked as checked_prefix
 from serve.config import checked_sampling
 from serve.frontend import anthropic_to_messages, forced_call, openai_to_messages
 from serve.api.openai import openai_chunks, openai_collect
@@ -615,7 +616,9 @@ def make_handler(target: Service | Router):
                 self._json(404, responses_error_body(text, "invalid_request_error", "model", "model_not_found"))
 
         def _openai(self, req):
-            messages, tools, kw = openai_to_messages(req)
+            prefix = checked_prefix(req.get("strata_prefix"))
+            source_order = [] if prefix is not None and "tokens" not in prefix else None
+            messages, tools, kw = openai_to_messages(req, source_order=source_order)
             tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)   # a bad choice is a 400 before streaming
             want_logprobs = requested_logprobs(req)
             if check_format(req.get("response_format")) and want_logprobs:
@@ -636,6 +639,11 @@ def make_handler(target: Service | Router):
             ids, thinking, max_new = self.svc.prepare(messages, tools, kw, max_new, force=force,
                                                  image_access=self._image_access(),
                                                  continue_assistant=want_logprobs)
+            if prefix is not None:
+                pin = self.svc.resolve_prefix(prefix, messages, tools, kw, ids,
+                                              continue_assistant=want_logprobs, source_order=source_order)
+                if pin is not None:
+                    req[PREFIX_KEY] = pin
             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
             cancel = self._client_cancel()
             chunks = primed(openai_chunks(self.svc, req, ids, thinking, tools, max_new, cancel, force=force), ids)
