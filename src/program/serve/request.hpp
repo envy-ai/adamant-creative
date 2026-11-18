@@ -21,6 +21,7 @@ protected:
     float req_temperature{};
     float req_top_p{};
     int req_top_k{};
+    int req_logprobs{};
     unsigned long long req_seed{};
     bool req_seed_given{};
     float req_min_p{};

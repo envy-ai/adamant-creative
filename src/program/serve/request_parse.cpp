@@ -1,6 +1,7 @@
 // src/program/serve/request_parse.cpp - request parse operations.
 #include "request.hpp"
 #include "../cli/tokens.hpp"
+#include "basalt/kernels/logprobs.hpp"
 
 namespace basalt::program::serve {
 
@@ -22,6 +23,7 @@ Flow Request::parse() {
     req_temperature = 0.0f;
     req_top_p = 1.0f;
     req_top_k = 0;    // absent: no top-k limit (the whole vocabulary)
+    req_logprobs = -1;
     req_seed = 0;
     req_seed_given = false;   // absent: a seed from the clock
     req_min_p = 0.0f;
@@ -57,6 +59,13 @@ Flow Request::parse() {
             else if (key == "temperature") req_temperature = fv;
             else if (key == "top_p") req_top_p = fv;
             else if (key == "top_k") req_top_k = std::atoi(tok.c_str() + eq + 1);
+            else if (key == "logprobs") {
+                const char* value = tok.c_str() + eq + 1;
+                char* tail = nullptr;
+                const long k = std::strtol(value, &tail, 10);
+                req_logprobs = (tail != value && *tail == '\0' && k >= 0 &&
+                                k <= basalt::kernels::kLogprobsMaxTop) ? (int) k : -2;
+            }
             else if (key == "min_p") req_min_p = fv;
             else if (key == "penalty_last_n") req_penalty_last_n = std::atoi(tok.c_str() + eq + 1);
             else if (key == "penalty_repeat") req_penalty_repeat = fv;
@@ -89,6 +98,25 @@ Flow Request::parse() {
     if (bad != nullptr) {
         std::printf("ERR sampling %s\n", bad);
         return Flow::next;
+    }
+
+    if (req_logprobs == -2) {
+        std::printf("ERR logprobs: expected an integer from 0 through %d\n", basalt::kernels::kLogprobsMaxTop);
+        return Flow::next;
+    }
+    if (req_logprobs >= 0) {
+        if (runtime_.o.batch > 0) {
+            std::printf("ERR logprobs: unsupported with continuous batching\n");
+            return Flow::next;
+        }
+        if (!runtime_.supports_logprobs()) {
+            std::printf("ERR logprobs: unsupported in this worker mode\n");
+            return Flow::next;
+        }
+        if (req_ppl >= 0) {
+            std::printf("ERR logprobs: unsupported with ppl\n");
+            return Flow::next;
+        }
     }
 
     if (req_bias_present) {

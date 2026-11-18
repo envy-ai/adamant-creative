@@ -6,6 +6,7 @@
 
 #include "request.hpp"
 #include "reply_rows.hpp"
+#include "basalt/kernels/logprobs.hpp"
 
 namespace basalt::program::serve {
 
@@ -30,6 +31,8 @@ Flow Request::decode_loop(B& b) {
     b.decode_stats_begin();
     if (cancelled) finish = "cancel";
 
+    const bool score_reply = B::kLogprobs && req_logprobs >= 0;
+    std::vector<basalt::kernels::LogprobItem> scores;
     const std::vector<int64_t>& eos_ids = runtime_.o.eos_ids;
     while (!cancelled && produced_n < max_new && (!in_slot || solo_req)) {   // (a batch slot's first token comes from the batch window)
         int T = 1;
@@ -123,6 +126,15 @@ Flow Request::decode_loop(B& b) {
         // the picks this window sends and the rows it keeps: a window that ends the reply keeps no row past its
         // last pick, and that pick is the next token, as at any window's end
         const ReplyRows rr = reply_rows(outv.data(), e0, a, produced_n, max_new, eos_ids, ppl != nullptr);
+        if constexpr (B::kLogprobs) {
+            if (score_reply && rr.emit > 0) {
+                scores.resize((size_t) rr.emit * (req_logprobs + 1));
+                if (!b.score_tokens(e0, rr.emit, outv.data() + e0, scores.data(), runtime_.err)) {
+                    std::printf("ERR %s\n", runtime_.err.c_str());
+                    return Flow::error;
+                }
+            }
+        }
         const int keep = rr.keep;
         // the draft launches first; the commit, the adaptive round and the output go in its shadow
         const bool will_draft = !rr.ends && produced_n + rr.emit < max_new;
@@ -143,7 +155,15 @@ Flow Request::decode_loop(B& b) {
             commit_ok = hold ? true : b.commit(keep, cerr, 1);
             if (!hold) tier.after_commit();
             for (int i = e0; i <= a && produced_n < max_new && !eos; ++i) {
-                std::printf("T %d\n", (int) outv[(size_t) i]);
+                if (score_reply) {
+                    const auto* row = scores.data() + (size_t) (i - e0) * (req_logprobs + 1);
+                    std::printf("TL %d %.9g", (int) row[0].id, (double) row[0].logprob);
+                    for (int k = 1; k <= req_logprobs; ++k)
+                        std::printf(" %d:%.9g", (int) row[k].id, (double) row[k].logprob);
+                    std::printf("\n");
+                } else {
+                    std::printf("T %d\n", (int) outv[(size_t) i]);
+                }
                 basalt::core::progress_beat();
                 ++produced_n;
                 b.on_token(outv[(size_t) i]);

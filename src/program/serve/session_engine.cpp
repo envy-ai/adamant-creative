@@ -337,6 +337,7 @@ public:
     explicit SessionRequest(SessionRuntime& runtime) : Request(runtime), rt_(runtime) {}
 
     static constexpr bool kSpeculates = true;
+    static constexpr bool kLogprobs = false;
     /// No adaptive step: the model's tiers move by themselves.
     struct TierStep {
         explicit TierStep(SessionRequest&) {}

@@ -12,6 +12,7 @@ public:
     explicit QfnRequest(QfnRuntime& runtime) : Request(runtime), runtime_(runtime) {}
 
     static constexpr bool kSpeculates = true;
+    static constexpr bool kLogprobs = true;
     // ---- the window loop's calls; defined in the one file that instantiates it
     Flow decode_begin();
     void seed_tiers();
@@ -60,6 +61,10 @@ public:
         return cv->resample_row(row, pos, bias, tok, e);
     }
     bool copy_logits(int row, float* out) { return cv->copy_logits(row, out); }
+    bool score_tokens(int first, int rows, const int32_t* chosen, basalt::kernels::LogprobItem* out,
+                      std::string& e) {
+        return cv->logprobs(first, rows, chosen, req_logprobs, out, e);
+    }
     bool after_accept(int T, int& a, int e0, bool from_sfx, bool held_run, bool paired, bool& hold);
     void note_draft_probs(bool from_sfx);
     void stamp_before_commit() { basalt::core::decode_events().stamp(9); }

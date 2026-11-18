@@ -10,6 +10,8 @@
 #include "basalt/models/qwen4exp/kernels/q6k_head.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "basalt/kernels/sampler.hpp"
+#include <algorithm>
+#include <cmath>
 #include <exception>
 #include <string>
 #include <vector>
@@ -141,6 +143,63 @@ bool Verifier::copy_logits(int t, float* host) const {
     if (head_screened_ && (!head_exact_again() || cudaStreamSynchronize(cs_) != cudaSuccess)) return false;
     return cudaMemcpy(host, head_logits_ + (size_t) t * (size_t) n_vocab_, (size_t) n_vocab_ * sizeof(float),
                       cudaMemcpyDeviceToHost) == cudaSuccess;
+}
+
+bool Verifier::logprobs(int first, int rows, const int32_t* chosen, int top_k, basalt::kernels::LogprobItem* out,
+                       std::string& err) {
+    using namespace basalt::kernels;
+    if (next_ != nullptr) return next_->logprobs(first, rows, chosen, top_k, out, err);
+    if (!head_logits_ || !chosen || !out || last_batch_ || first < 0 || rows < 1 || first >= last_t_ ||
+        rows > last_t_ - first || top_k < 0 || top_k > kLogprobsMaxTop || top_k > n_vocab_) {
+        err = "verify: invalid logprobs rows, top_k, or head state";
+        return false;
+    }
+    for (int t = 0; t < rows; ++t)
+        if (chosen[t] < 0 || chosen[t] >= n_vocab_) {
+            err = "verify: logprobs selected an invalid token";
+            return false;
+        }
+
+    const int vocab = (int) n_vocab_;
+    const int top_cap = std::min(vocab, kLogprobsMaxTop);
+    const size_t scratch_bytes = logprobs_scratch_bytes(max_t_, vocab, top_cap);
+    if (scratch_bytes == 0) {
+        err = "verify: logprobs vocabulary is outside the supported range";
+        return false;
+    }
+    const OnDevice on_device(device_);
+    const size_t chosen_bytes = (size_t) max_t_ * sizeof(int32_t);
+    const size_t result_capacity = (size_t) max_t_ * (top_cap + 1) * sizeof(LogprobItem);
+    auto failed = [&](const char* step, cudaError_t code) {
+        err = std::string("verify: logprobs ") + step + ": " + cudaGetErrorString(code);
+        return false;
+    };
+    if (!logprobs_buffer_) {
+        const cudaError_t rc = cudaMalloc(&logprobs_buffer_, scratch_bytes + chosen_bytes + result_capacity);
+        if (rc != cudaSuccess) return failed("allocation", rc);
+    }
+    auto* device_chosen = reinterpret_cast<int32_t*>(static_cast<uint8_t*>(logprobs_buffer_) + scratch_bytes);
+    auto* device_out = reinterpret_cast<LogprobItem*>(device_chosen + max_t_);
+
+    // A screened head is sufficient for sampling, but normalization needs every raw logit.
+    if (!exact_head_rows(last_t_, err)) return false;
+    cudaError_t rc = cudaMemcpyAsync(device_chosen, chosen, (size_t) rows * sizeof(int32_t), cudaMemcpyHostToDevice, cs_);
+    if (rc != cudaSuccess) return failed("chosen-token upload", rc);
+    const float* logits = head_logits_ + (size_t) first * vocab;
+    if (!logprobs_extract(logits, rows, vocab, device_chosen, top_k, logprobs_buffer_, device_out, cs_))
+        return failed("kernel launch", cudaGetLastError());
+    const size_t count = (size_t) rows * (top_k + 1);
+    rc = cudaMemcpyAsync(out, device_out, count * sizeof(LogprobItem), cudaMemcpyDeviceToHost, cs_);
+    if (rc != cudaSuccess) return failed("result download", rc);
+    rc = cudaStreamSynchronize(cs_);
+    if (rc != cudaSuccess) return failed("completion", rc);
+    for (size_t i = 0; i < count; ++i) {
+        if (out[i].id < 0 || out[i].id >= vocab || !std::isfinite(out[i].logprob)) {
+            err = "verify: logprobs returned a non-finite or invalid result";
+            return false;
+        }
+    }
+    return true;
 }
 
 }  // namespace basalt::core

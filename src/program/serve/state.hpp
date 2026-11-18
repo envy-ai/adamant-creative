@@ -90,6 +90,7 @@ public:
     virtual int init_after_input() = 0;
     virtual void after_input_start() {}
     virtual void print_info() = 0;   // the INFO line
+    virtual bool supports_logprobs() const { return false; }
     virtual void at_exit() {}
     /// The pack's tokenizer rule, set before the input starts.
     basalt::model::ModelAdapter::PreTokenizer pre_{};

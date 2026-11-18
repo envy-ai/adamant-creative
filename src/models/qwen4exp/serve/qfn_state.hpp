@@ -157,6 +157,7 @@ public:
     int init_after_input() override;
     void after_input_start() override;
     void print_info() override;
+    bool supports_logprobs() const override { return o.batch <= 0 && !pipe_on; }
     void at_exit() override;
     bool windows_in_flight() override;
     bool next_batch_window() override;
