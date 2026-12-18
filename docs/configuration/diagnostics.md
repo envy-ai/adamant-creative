@@ -51,7 +51,8 @@ Binary: **CLI** = `bin/basalt` one-shot (`--tokens IDS`), **serve** = `--serve` 
 
 The per-layer n-gram (PLE) table stays on disk and its rows are read as needed. It is read from the model file unless
 `--ple-gguf` names another GGUF that carries it, and either file may hold the table alone or among other tensors. Rows
-are whichever of `IQ4_NL`, `Q5_0`, `Q8_0` or `BF16` the file has: 90 B, 110 B, 170 B or 320 B each.
+use the file's stored format. Row sizes are 90 B for `IQ4_NL`, 100 B for `Q4_1`, 110 B for `Q5_0`, 170 B for
+`Q8_0` and 320 B for `BF16`.
 
 | Flag | Binary | Value, default | What it does |
 | --- | --- | --- | --- |

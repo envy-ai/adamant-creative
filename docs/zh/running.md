@@ -9,6 +9,36 @@
 页面立刻就绪，模型在它后面加载。加载权重时顶部显示 `Loading` 和进度条上的百分比；在选择器里选一个模型就是加载它。
 `/health` 和 `/metrics` 显示加载状态。启动时加载失败会结束服务器。加载期间请求会等待，失败则得到 503。引擎从可执行文件自身的位置找到安装根目录，因此 `data/` 必须在 `bin/` 旁边（或传入 `--expert-profile`）。
 
+## 文本判定
+
+向 `POST /v1/systemone` 发送请求，包含从 `GET /v1/models` 获取的模型名、文本或 JSON 格式的
+`state`，以及具名问题。Flash-Next 在单槽模式和普通批处理槽位中提供此 API，批处理时可与生成请求同时运行。
+需要调用模型的问题会占用一个槽位来读取提示词并计算分数。流水线验证器和流水线批处理分组模式不支持评分。
+
+```json
+{
+  "model": "my-model",
+  "state": "I was charged twice for the same order.",
+  "questions": {
+    "billing": {"type": "noul", "instructions": "Is this a billing issue?"},
+    "team": {"type": "choice", "criteria": {"payments": "Charges and refunds", "shipping": "Delivery"}},
+    "urgency": {"type": "score", "criteria": ["Can wait", "Needs attention today"]}
+  }
+}
+```
+
+响应中的 `answers` 以问题名为键。`noul` 返回肯定答案的概率。`choice` 返回概率最高的选项、概率分布和置信度。
+`score` 返回从零开始计数的期望等级、概率分布、置信度和评分等级说明。这些概率来自允许的答案 token，尚未校准。
+API 最多接受 16 个问题。每个选择问题支持 1 到 52 个选项，每个评分问题支持 2 到 52 个等级。
+标签区分大小写（先 `A–Z`，再 `a–z`）。如果只有一个选项，直接返回该选项，概率和置信度均为 1，无需调用模型。
+`usage.input_tokens` 是各个已求值提示词的长度之和。`usage.output_tokens` 为零。
+
+将相同请求发送到 `POST /v1/systemone/sequence`，每个选择问题最多可提交 512 个选项。选项不超过 52 个时，
+使用与 `/v1/systemone` 相同的单 token 评分方式。选项更多时，服务器将每个 `choice` 键作为完整的 JSON 字符串，
+将包括结束引号在内的各 token 的条件对数概率相加，再在选项之间归一化。每个共享 token 前缀只求值一次。
+较长的名称可能需要更多模型步骤，联合概率也可能更低。每个请求的所有问题最多可对 512 个序列前缀评分。
+响应与用量字段的格式相同。
+
 ## 并发请求：`--parallel N`
 
 `--parallel N`（1 到 8）在批处理槽位里同时服务 N 个请求。更多请求按到达顺序等待。`--max-context` 是共享的：

@@ -218,6 +218,43 @@ int main() {
         check(same, "add is h + d in every stream (bitwise)");
     }
 
+    int32_t* dmask = nullptr;
+    const int32_t mask = 0b1010;
+    ck(cudaMalloc(&dmask, sizeof(mask)), "allocate row mask");
+    ck(cudaMemcpy(dmask, &mask, sizeof(mask), cudaMemcpyHostToDevice), "upload row mask");
+    k::cvec_set_enabled(false);
+    up(dR, R);
+    k::cvec_apply(dR, kLayer, T, D, dbo, N, dinj, HC, true, nullptr);
+    const auto base = down(dR, R.size());
+    k::cvec_set_enabled(true);
+    up(dR, R);
+    k::cvec_apply(dR, kLayer, T, D, dbo, N, dinj, HC, true, nullptr);
+    const auto steered = down(dR, R.size());
+    up(dR, R);
+    k::cvec_apply(dR, kLayer, T, D, dbo, N, dinj, HC, true, nullptr, dmask);
+    const auto masked = down(dR, R.size());
+    for (int64_t t = 0; t < T; ++t) {
+        const auto& expected = (mask >> t) & 1 ? steered : base;
+        check(std::memcmp(masked.data() + t * D, expected.data() + t * D, (size_t) D * sizeof(float)) == 0,
+              "mixed prompt and decode rows preserve the pending write and steer only selected rows");
+    }
+    cudaEvent_t start = nullptr, end = nullptr;
+    ck(cudaEventCreate(&start), "create start event");
+    ck(cudaEventCreate(&end), "create end event");
+    ck(cudaEventRecord(start), "start mask timing");
+    constexpr int repeats = 512;
+    for (int i = 0; i < repeats; ++i)
+        k::cvec_apply(dR, kLayer, T, D, dbo, N, dinj, HC, true, nullptr, dmask);
+    ck(cudaEventRecord(end), "end mask timing");
+    ck(cudaEventSynchronize(end), "sync mask timing");
+    float ms = 0;
+    ck(cudaEventElapsedTime(&ms, start, end), "mask elapsed time");
+    std::printf("    masked add with pending write: %.3f us per %lld-row layer call\n",
+                (double) ms * 1000 / repeats, (long long) T);
+    ck(cudaEventDestroy(start), "destroy start event");
+    ck(cudaEventDestroy(end), "destroy end event");
+    ck(cudaFree(dmask), "free row mask");
+
     std::printf(g_fail ? "cvec_parity: %d FAILED\n" : "cvec_parity: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

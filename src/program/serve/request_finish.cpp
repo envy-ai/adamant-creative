@@ -98,6 +98,9 @@ Flow Request::complete() {
             sl = BSlot{};
             sl.active = true;
             sl.pen_n = req_sp.penalty_last_n;
+            sl.logprobs = req_logprobs;
+            sl.score_ids = std::move(req_score_ids);
+            sl.score_logprobs = req_score_logprobs;
             slot_init(sl);
             sl.x = x;
             sl.p = p;
@@ -110,14 +113,18 @@ Flow Request::complete() {
                             sl.guard = std::move(gguard);   // the request's grammar, already past the tokens the request decoded here
             // the slot keeps its conversation's longest checkpoint (its next turn) and its shortest (the
             // system prompt, which other requests may share)
-            const ConvCheckpoint *best = nullptr, *root = nullptr;
+            const ConvCheckpoint *best = nullptr, *root = nullptr, *decision_pin = nullptr;
             for (const ConvCheckpoint& c : runtime_.checks)
-                if (c.ids.size() < runtime_.live.size() &&
+                if ((c.ids.size() < runtime_.live.size() ||
+                     (sl.cvec_from >= 0 && c.ids.size() == runtime_.live.size())) &&
                     basalt::core::conversation_ids_equal(c.ids.data(), c.ids.size(), runtime_.live.data())) {
                     if (best == nullptr || c.ids.size() > best->ids.size()) best = &c;
                     if (root == nullptr || c.ids.size() < root->ids.size()) root = &c;
+                    if (req_score_logprobs && (int64_t) c.ids.size() == req_pin) decision_pin = &c;
                 }
             if (root != nullptr && root != best) sl.checks.push_back(*root);
+            if (decision_pin != nullptr && decision_pin != root && decision_pin != best)
+                sl.checks.push_back(*decision_pin);
             if (best != nullptr) sl.checks.push_back(*best);
             basalt::log::info("basalt batch", "slot %d takes %lld tokens (copied in %.1f ms)", runtime_.admit_slot,
                          (long long) runtime_.live.size(), std::chrono::duration<double, std::milli>(Clock::now() - tc0).count());

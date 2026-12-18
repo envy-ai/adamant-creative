@@ -1,6 +1,8 @@
 // src/models/qwen4exp/serve/batch.cpp - batch operations for the persistent engine.
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/protocol.hpp"
+#include "../../../program/serve/decision_scores.hpp"
+#include "../../../program/serve/token_scores.hpp"
 #include "qfn_state.hpp"
 
 namespace basalt::models::qwen4exp::serve {
@@ -56,7 +58,8 @@ bool QfnRuntime::batch_step() {
                             std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count(),
                             (long long) sl.drafts_accepted, (long long) sl.drafts_offered);
                 sl.active = false;
-                sl.cached = o.prompt_cache > 0;   // its sessions hold sl.ids
+                sl.cached = o.prompt_cache > 0;
+                rewind_steered_slot(b);
                 sl.idle_busy = busy_now();
                 sl.guard.reset();
                 kv_wait[(size_t) b] = 1;
@@ -142,7 +145,7 @@ bool QfnRuntime::batch_step() {
         for (int i = 0; i < S && extra > 0; ++i) {
             const int sg = (first + i) % S;
             BSlot& sl = bs[(size_t) rows[sg]];
-            if (sl.script.empty()) continue;
+            if (sl.script.empty() || !sl.score_ids.empty() || sl.logprobs >= 0) continue;
             const int64_t avail = (int64_t) sl.script.size() - sl.produced;
             const int64_t room = slot_cap[(size_t) rows[sg]] - sl.p - 2;
             const int want = (int) std::min<int64_t>({(int64_t) (sl.rng() % (uint64_t) (extra + 1)), avail, room});
@@ -233,6 +236,15 @@ bool QfnRuntime::batch_step() {
         bt_miss0 = drive.d.multi_misses; bt_hits0 = drive.d.cache_hits; bt_pcie0 = drive.d.pcie_experts;
     }
     const Clock::time_point w0 = Clock::now();
+    if (basalt::kernels::cvec().decode_only) {
+        int32_t mask = 0;
+        for (int sg = 0; sg < S; ++sg) {
+            const auto& sl = bs[(size_t) rows[sg]];
+            for (int t = 0; t < lens[sg]; ++t)
+                if (sl.cvec_from >= 0 && pos[sg] + t >= sl.cvec_from) mask |= 1 << (r0s[sg] + t);
+        }
+        ver.set_cvec_rows(mask);
+    }
     if (!ver.run_slot_segs(rows, lens, S, tok, pos, win_pool_fn, win_pool_user, outb, err) || drive.d.failed) {
         std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
         return false;
@@ -240,6 +252,7 @@ bool QfnRuntime::batch_step() {
     const Clock::time_point w1 = Clock::now();
     // per segment: the drafts the picks confirm, then how far the request goes (stop token, limits) within them
     const char* fin_of[MR] = {};
+    std::vector<double> decision_scores[MR];
     auto fin_at = [&](const BSlot& sl, int b, int32_t y, int e) -> const char* {   // how the request ends at pick e
         const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
         return eos ? "stop" : sl.stop ? "cancel" : sl.produced + e + 1 >= sl.max_new ? "length"
@@ -247,6 +260,19 @@ bool QfnRuntime::batch_step() {
     };
     for (int sg = 0; sg < S; ++sg) {
         const BSlot& sl = bs[(size_t) rows[sg]];
+        if (!sl.score_ids.empty()) {
+            n_keep[sg] = 1;
+            fin_of[sg] = sl.stop ? "cancel" : "length";
+            if (!sl.stop) {
+                std::vector<float> logits((size_t) n_vocab);
+                if (!ver.copy_logits(r0s[sg], logits.data()) ||
+                    !score_decision_row(logits, sl.score_ids, sl.score_logprobs, decision_scores[sg])) {
+                    std::printf("ERR reading the batch decision logits failed\n");
+                    return false;
+                }
+            }
+            continue;
+        }
         int k = 1;
         while (k < lens[sg] && outb[r0s[sg] + k - 1] == drafts[sg][(size_t) k - 1]) ++k;
         for (int e = 0; e < k; ++e) {
@@ -280,6 +306,25 @@ bool QfnRuntime::batch_step() {
             for (int e = 0; e < n_keep[sg]; ++e)
                 basalt::log::raw("LH %d %lld %016llx\n", rows[sg], (long long) (bs[(size_t) rows[sg]].p + e),
                              (unsigned long long) row_hash(r0s[sg] + e));
+    // Score adjacent rows in one call when their slots ask for the same number of alternatives.
+    constexpr int score_stride = basalt::kernels::kLogprobsMaxTop + 1;
+    std::array<basalt::kernels::LogprobItem, MR * score_stride> samples;
+    const basalt::kernels::LogprobItem* scored[MR] = {};
+    for (int sg = 0; sg < S;) {
+        const int begin = sg++;
+        const int top = bs[(size_t) rows[begin]].logprobs;
+        if (top < 0) continue;
+        const int first = r0s[begin];
+        int count = n_keep[begin];
+        while (sg < S && r0s[sg] == first + count && bs[(size_t) rows[sg]].logprobs == top)
+            count += n_keep[sg++];
+        auto* dest = samples.data() + first * score_stride;
+        if (!ver.logprobs(first, count, outb + first, top, dest, err)) {
+            std::printf("ERR %s\n", err.c_str());
+            return false;
+        }
+        for (int i = begin; i < sg; ++i) scored[i] = dest + (r0s[i] - first) * (top + 1);
+    }
     // the commit runs beside the drafts when nothing reads the committed state meanwhile
     const bool overlap = real && !bdigest;
     if (!(overlap ? ver.commit_slots_begin(n_keep, err) : ver.commit_slots(n_keep, err))) {
@@ -296,12 +341,26 @@ bool QfnRuntime::batch_step() {
         const int b = rows[sg];
         BSlot& sl = bs[(size_t) b];
         const int k = n_keep[sg];
-        std::string bt = "BT " + std::to_string(b);   // one line per slot and window: every token it kept
+        if (!sl.score_ids.empty()) {
+            sl.ids.push_back(tok[r0s[sg]]);
+            if (!decision_scores[sg].empty()) emit_decision_scores(b, decision_scores[sg]);
+            std::printf("BDONE %d 0 %s %.1f 0 0\n", b, fin_of[sg], msd(sl.t0, Clock::now()));
+            sl.score_ids.clear();
+            sl.active = false;
+            sl.cached = o.prompt_cache > 0;
+            sl.idle_busy = busy_now();
+            continue;
+        }
+        std::string bt;
+        if (scored[sg] == nullptr) bt = "BT " + std::to_string(b);
         for (int e = 0; e < k; ++e) {
             sl.ids.push_back(tok[r0s[sg] + e]);    // the window fed it: the slot's sessions hold it now
-            bt += " " + std::to_string((int) outb[r0s[sg] + e]);
+            if (scored[sg] != nullptr)
+                emit_token_logprobs(b, scored[sg] + e * (sl.logprobs + 1), sl.logprobs);
+            else
+                bt += " " + std::to_string((int) outb[r0s[sg] + e]);
         }
-        basalt::protocol::emit_text(bt + "\n");
+        if (!bt.empty()) basalt::protocol::emit_text(bt + "\n");
         sl.produced += k;
         if (real) {   // the window's verdict on its drafts: the draft-length rule, the lookup history, the policy
             const int a = k - 1, Tw = lens[sg];
@@ -395,6 +454,9 @@ bool QfnRuntime::batch_step() {
         }
         bt_commit += msd(c0, Clock::now());
     }
+    if (basalt::kernels::cvec().decode_only)
+        for (int sg = 0; sg < S; ++sg)
+            if (fin_of[sg] != nullptr) rewind_steered_slot(rows[sg]);
     basalt::core::progress().busy.store(was_busy);
     if (!batch_on() && bt_windows > 0) {
         const double w = (double) bt_windows, wall = msd(bt_start, Clock::now());

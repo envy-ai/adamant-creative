@@ -19,7 +19,7 @@ from serve.util.console import tagged
 MIN_SLOT_CONTEXT = 256          # the least context a slot is given when --max-context is shared
 CONFIG_VERSION = 2                          # the config file's "version"; a file without one is this format's first
 PARALLEL_MAX = 8                            # the engine's batch slots
-CONFIG_PATHS = ("model", "tokenizer", "image-dir")       # relative to the config file
+CONFIG_PATHS = ("model", "tokenizer", "image-dir", "slop-log-dir", "slop-log-rules")
 # a model entry's own, and what it may also inherit from the top-level "engine"; other server options are the server's
 ENTRY_OPTIONS = frozenset({"model", "alias"})
 MODEL_OPTIONS = frozenset({
@@ -121,7 +121,7 @@ def option_words(where: str, key, value, act, here: Path) -> list[str]:
         if isinstance(item, bool) or not isinstance(item, (str, int, float)):
             raise ValueError(f"{where}.{key}: expected a string or number, not {item!r}")
         item = str(item)
-        if name in CONFIG_PATHS and item:
+        if item and (name in CONFIG_PATHS or (name == "chat-template" and where.startswith("models["))):
             item = str((here / os.path.expanduser(item)))
         words += [flag, item]
     return words
@@ -206,7 +206,7 @@ def load_config_file(path: str, ap: argparse.ArgumentParser) -> ConfigFile:
         out = ModelEntry(str(here / os.path.expanduser(entry["model"])), list(shared_argv), list(shared_words))
         for key, value in entry.items():
             name = config_name(key)
-            if name in ENTRY_OPTIONS or name in MODEL_OPTIONS:
+            if name in ENTRY_OPTIONS or name in MODEL_OPTIONS or name == "chat-template":
                 out.argv += option_words(where, key, value, known[name], here)
             elif name in known:
                 raise ValueError(f'{where}.{key}: a server option, set it under "server"')
@@ -485,6 +485,13 @@ def budget_count(text: str) -> int:
     return n
 
 
+def positive_count(text: str) -> int:
+    n = budget_count(text)
+    if not n:
+        raise argparse.ArgumentTypeError("expected a positive integer")
+    return n
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
                                  allow_abbrev=False)
@@ -527,6 +534,18 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--script", action="append",
                     help="the mock engine's answer (default: a short greeting); given more than once, requests get "
                          "them in turn and the last one repeats")
+    ap.add_argument("--session-cache-mib", type=budget_count, default=0,
+                    help="RAM budget for opt-in chat transcripts, 0 disables sessions")
+    ap.add_argument("--session-cache-count", type=positive_count, default=32,
+                    help="maximum retained chat transcripts across models")
+    ap.add_argument("--session-idle-seconds", type=positive_count, default=600,
+                    help="expire inactive chat transcripts after this interval")
+    ap.add_argument("--generation-guard-worker", metavar="FILE",
+                    help="trusted local Node.js generation guard worker for Chat Completions")
+    ap.add_argument("--slop-log-dir", metavar="DIR",
+                    help="allow opt-in Chat Completions slop reports in this server directory")
+    ap.add_argument("--slop-log-rules", metavar="FILE",
+                    help="default JSON prose rules for opt-in slop reports")
     ap.add_argument("--port", type=int, default=8080, help="the TCP port to listen on (default 8080)")
     ap.add_argument("--gpu", help="the GPUs to use, as nvidia-smi numbers them: exactly these, the first is the main "
                                   "card and the engine gives the rest their roles (\"0,1\"); auto = every Ada "

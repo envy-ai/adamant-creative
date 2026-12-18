@@ -250,6 +250,10 @@ int decode(Context& context) {
             // the previous adapt round's copies land first: with a non-blocking query, whether a swapped-in expert ran
             // on the GPU or the CPU (they round differently) would depend on the copy's timing
             apply_pending(true);
+            if (o.cvec_decode_only) {
+                const int prompt_rows = (int) std::clamp<int64_t>(n_prompt - p, 0, T);
+                ver.set_cvec_rows(~((1 << prompt_rows) - 1));
+            }
             if (!ver.run(T, window.data(), p, &drive_pool_multi, &drive, outv.data(), err)) {
                 return fatal_start_error(err);
             }

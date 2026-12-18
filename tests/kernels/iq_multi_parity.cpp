@@ -19,6 +19,7 @@
 //
 // Random bytes are valid codes for every format here (all grid indices are in range); only the fp16 block scales
 // are set, small enough that the grouped path's SwiGLU output keeps a finite fp16 q8_1 scale.
+#include "basalt/artifact/dequant.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -388,6 +389,57 @@ void check_grouped(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::m
     }
 }
 
+void check_q4_k_down(cudaStream_t s, std::mt19937& rng) {
+    constexpr int H = 2048, FF = 512;
+    Grouped g(12, 12, H, FF, {1, 3, 4}, 8, rng);
+    const auto old = g.result(true, s);
+    const auto grouped = g.result(false, s);
+    const bool same = std::memcmp(old.data(), grouped.data(), grouped.size() * sizeof(float)) == 0;
+
+    constexpr int first = 1, width = 3;
+    constexpr size_t activation_bytes = FF / 32 * 36;
+    const size_t plane = ((size_t) g.cap_ent * FF * sizeof(float) + 255) & ~(size_t) 255;
+    std::vector<uint8_t> packed(width * activation_bytes);
+    ck(cudaMemcpy(packed.data(), g.dscr + 3 * plane + first * activation_bytes, packed.size(), cudaMemcpyDeviceToHost),
+       "down activations");
+    const auto activations = dequant_q8_1(packed, width * FF);
+    int32_t destinations[width];
+    ck(cudaMemcpy(destinations, g.ddst + first, sizeof destinations, cudaMemcpyDeviceToHost), "destinations");
+    std::vector<uint8_t> weights(H * g.L.d_row);
+    ck(cudaMemcpy(weights.data(), g.blobs[1] + g.L.down_off, weights.size(), cudaMemcpyDeviceToHost), "down weights");
+    double max_abs = 0.0, squared_error = 0.0, squared_ref = 0.0;
+    for (int row = 0; row < H; ++row) {
+        float decoded[FF];
+        for (int i = 0; i < FF; i += 256)
+            basalt::dequantize_q4_K(weights.data() + row * g.L.d_row + (i / 256) * 144, decoded + i);
+        for (int e = 0; e < width; ++e) {
+            double ref = 0.0;
+            for (int i = 0; i < FF; ++i) ref += decoded[i] * activations[e * FF + i];
+            const double error = grouped[(size_t) destinations[e] * H + row] - ref;
+            max_abs = std::max(max_abs, std::abs(error));
+            squared_error += error * error;
+            squared_ref += ref * ref;
+        }
+    }
+
+    int32_t token;
+    ck(cudaMemcpy(&token, g.dtok + first + 1, sizeof token, cudaMemcpyDeviceToHost), "token");
+    ck(cudaMemcpy(g.dtok, &token, sizeof token, cudaMemcpyHostToDevice), "one token");
+    ck(cudaMemcpy(g.ddst, destinations + 1, sizeof destinations[0], cudaMemcpyHostToDevice), "one destination");
+    const unsigned long long blob = (unsigned long long) g.blobs[1];
+    ck(cudaMemcpy(g.dptr, &blob, sizeof blob, cudaMemcpyHostToDevice), "one blob");
+    const int32_t one_group = 1, starts[] = {0, 1};
+    ck(cudaMemcpy(g.dn, &one_group, sizeof one_group, cudaMemcpyHostToDevice), "one group");
+    ck(cudaMemcpy(g.dstart, starts, sizeof starts, cudaMemcpyHostToDevice), "one entry");
+    const auto alone = g.result(false, s);
+    const size_t at = (size_t) destinations[1] * H;
+    const bool same_alone = std::memcmp(alone.data() + at, grouped.data() + at, H * sizeof(float)) == 0;
+    const double rel_rms = std::sqrt(squared_error / squared_ref);
+    std::printf("Q4_K down %d x %d: old %s, token alone %s, CPU max abs %.3g rel RMS %.3g\n",
+                H, FF, same ? "bitwise equal" : "differs", same_alone ? "bitwise equal" : "differs", max_abs, rel_rms);
+    g_fail += !(same && same_alone && rel_rms < 1e-6);
+}
+
 // ------------------------------------------------------------------------------------------------ --bench
 float time_ms(cudaStream_t s, int it, const auto& fn) {
     cudaEvent_t e0, e1;
@@ -459,11 +511,13 @@ void bench(cudaStream_t s, std::mt19937& rng) {
     // the verify window's shape: 2560 x 640 experts, 16 groups of m entries each
     // (GB/s: the 16 experts' bytes once per call, at the new kernel's time)
     for (auto [gu, dt] : {std::pair<int, int>{16, 42}, {17, 42}, {18, 42}, {21, 42}, {22, 42}, {29, 42}, {40, 40},
-                          {12, 7}, {12, 8}, {13, 8}, {8, 8}, {21, 8}, {23, 8}}) {   // NVFP4, Q4_K_XL, Q8_0, i-quant pairs
-        std::printf("%-8s/%-5s grouped, 16 groups of m entries:", name_of(gu), name_of(dt));
+                          {12, 7}, {12, 8}, {12, 12}, {13, 8}, {8, 8}, {21, 8}, {23, 8}}) {
+        const int hidden = dt == 12 ? 2048 : 2560;
+        const int width = dt == 12 ? 512 : 640;
+        std::printf("%-8s/%-5s grouped %d x %d, 16 groups of m entries:", name_of(gu), name_of(dt), hidden, width);
         std::string gbs;
         for (int m : {1, 2, 3, 4, 8}) {
-            Grouped G(gu, dt, 2560, 640, std::vector<int>(16, m), 8, rng);
+            Grouped G(gu, dt, hidden, width, std::vector<int>(16, m), 8, rng);
             float us[2];
             for (int old = 1; old >= 0; --old)
                 us[old] = 1e3f * time_ms(s, 50, [&] { G.run(old != 0, s); });
@@ -563,6 +617,7 @@ int main(int argc, char** argv) {
     }
     check_grouped(40, 40, 2560, 640, s, rng);                               // NVFP4: its own pair, with the scale tail
     check_grouped(40, 40, 1024, 512, s, rng);
+    check_q4_k_down(s, rng);
     check_mmvq_mma(s, rng);
     check_q8_1_finite(s, rng);
     if (do_bench) bench(s, rng);

@@ -25,5 +25,8 @@
 | 指南 | [指南](qwen38-flash-next.md) |
 | 精度 | [精度](../precision/qwen38-flash-next.md) |
 
+[Qwen4-35B-A3B](qwen4-35b-a3b.md) 使用相同的架构 ID，并采用自己的模型尺寸。指南介绍如何转换和运行仅支持文本的
+Heretic Q6_K GGUF。
+
 `src/models/builtin.cpp` 里的 adapter 注册表就是引擎能运行的架构清单；模型自己的代码放在 `src/models/<model>` 下
 （[新增模型](../adding-a-model.md)）。

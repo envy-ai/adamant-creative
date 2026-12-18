@@ -57,6 +57,7 @@ bool Verifier::WindowRecorder::inputs() {
     // the head's first exact row, read once here: every block of the head's kernels reads it, and a read of the mapped
     // word crosses the link
     if (!v_.batch_rec_ && v_.head_from_d_ != nullptr) copy_i32_from_mapped(v_.head_from_d_, v_.m_head_from_, 1, cs);
+    if (v_.cvec_rows_d_ != nullptr) copy_i32_from_mapped(v_.cvec_rows_d_, v_.m_head_from_ + 1, 1, cs);
     if (v_.batch_rec_) {   // the segment tables: which slot each row is
         copy_i32_from_mapped((int32_t*) v_.segb_, (const int32_t*) v_.m_segb_, (int64_t) T * 8, cs);
         copy_i32_from_mapped((int32_t*) v_.d_qrows_, (const int32_t*) v_.m_qseg_, (int64_t) (kQsaSegMaxRows + 8) * 4, cs);

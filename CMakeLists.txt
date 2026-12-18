@@ -133,7 +133,6 @@ target_include_directories(model PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(model PUBLIC artifact warnings)
 
 add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwen4exp/flags.cpp
-  src/models/qwen4exp/tokenizer/pretok_qwen35.cpp
   src/models/qwen4exp/load/engine_local.cpp
   src/models/qwen4exp/serve/probe_peer.cpp
   src/models/qwen4exp/load/helpers.cpp
@@ -186,6 +185,22 @@ target_link_libraries(model_qwen4exp PUBLIC model tokenizer serve_shared model_q
 
 add_library(models STATIC src/models/builtin.cpp)
 target_link_libraries(models PUBLIC model_qwen4exp)
+
+set(BASALT_LLAMA_CPP_SOURCE "" CACHE PATH "llama.cpp source directory for Qwen3.5 MoE support")
+set(BASALT_LLAMA_CPP_LIBS "" CACHE PATH "Directory containing the llama.cpp shared libraries")
+if(BASALT_LLAMA_CPP_SOURCE)
+  foreach(lib llama mtmd ggml ggml-base)
+    find_library(_basalt_${lib} NAMES ${lib} PATHS "${BASALT_LLAMA_CPP_LIBS}" NO_DEFAULT_PATH REQUIRED)
+    list(APPEND _qwen35_libs ${_basalt_${lib}})
+  endforeach()
+  add_library(model_qwen35moe STATIC src/models/qwen35moe/adapter.cpp src/models/qwen35moe/session.cpp)
+  target_include_directories(model_qwen35moe PRIVATE src ${_gpu_include_directories})
+  target_include_directories(model_qwen35moe SYSTEM PRIVATE "${BASALT_LLAMA_CPP_SOURCE}/include"
+    "${BASALT_LLAMA_CPP_SOURCE}/ggml/include" "${BASALT_LLAMA_CPP_SOURCE}/tools/mtmd")
+  target_link_libraries(model_qwen35moe PRIVATE model tokenizer kernels core platform vision_core ${_gpu_runtime_target} ${_qwen35_libs})
+  target_link_libraries(models PUBLIC model_qwen35moe)
+  target_compile_definitions(models PRIVATE BASALT_QWEN35MOE)
+endif()
 
 add_executable(basalt-gguf src/artifact/gguf_reader.cpp)
 target_link_libraries(basalt-gguf PRIVATE artifact models)
@@ -466,6 +481,9 @@ add_executable(basalt src/program/generate.cpp
 set_target_properties(basalt PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_SOURCE_DIR}/bin)
 target_include_directories(basalt PRIVATE ${_gpu_include_directories})
 target_link_libraries(basalt PRIVATE models serve_shared engine_session ${_gpu_runtime_target})
+if(BASALT_LLAMA_CPP_SOURCE AND NOT WIN32)
+  target_link_options(basalt PRIVATE "LINKER:--exclude-libs,ALL")
+endif()
 basalt_embed_manifest(basalt)
 # `basalt serve` runs the Python server from the directory above bin/; the engine reads its expert profiles from data/profiles
 
@@ -493,17 +511,17 @@ target_link_libraries(grammar PRIVATE warnings)
 
 # the C++ byte-level BPE tokenizer the engine runs on request text (CPU only)
 add_library(tokenizer STATIC src/program/tokenizer/bpe.cpp
-            src/program/tokenizer/unicode_flags.cpp)
+            src/program/tokenizer/unicode_flags.cpp src/program/tokenizer/pretok_qwen35.cpp)
 target_include_directories(tokenizer PUBLIC include PRIVATE src/program/tokenizer)
 target_link_libraries(tokenizer PRIVATE warnings)
 # built from the tokenizer sources with the standard library range checks on, so an out-of-range index aborts the test
 add_executable(tokenizer_test tests/program/tokenizer_test.cpp src/program/tokenizer/bpe.cpp
-               src/models/qwen4exp/tokenizer/pretok_qwen35.cpp src/program/tokenizer/unicode_flags.cpp)
+               src/program/tokenizer/pretok_qwen35.cpp src/program/tokenizer/unicode_flags.cpp)
 target_include_directories(tokenizer_test PRIVATE include src src/program/tokenizer)
 target_compile_definitions(tokenizer_test PRIVATE _GLIBCXX_ASSERTIONS)
 target_link_libraries(tokenizer_test PRIVATE warnings)
 basalt_embed_manifest(tokenizer_test)
-add_executable(tokenizer_bench tests/program/tokenizer_bench.cpp src/models/qwen4exp/tokenizer/pretok_qwen35.cpp)
+add_executable(tokenizer_bench tests/program/tokenizer_bench.cpp)
 target_link_libraries(tokenizer_bench PRIVATE tokenizer warnings)
 basalt_embed_manifest(tokenizer_bench)
 basalt_cpu_test(NAME tokenizer_test COMMAND tokenizer_test)
@@ -733,6 +751,11 @@ add_executable(gdn_chunk_parity tests/models/qwen4exp/prefill/gdn_chunk_parity.c
 target_link_libraries(gdn_chunk_parity PRIVATE model_qwen4exp_prefill ${_gpu_runtime_target})
 target_include_directories(gdn_chunk_parity PRIVATE ${CMAKE_SOURCE_DIR}/include)
 basalt_gpu_test(NAME gdn_chunk_parity COMMAND gdn_chunk_parity)
+add_executable(gdn_chunk_a3b_parity tests/models/qwen4exp/prefill/gdn_chunk_parity.cu)
+target_compile_definitions(gdn_chunk_a3b_parity PRIVATE BASALT_TEST_A3B)
+target_link_libraries(gdn_chunk_a3b_parity PRIVATE model_qwen4exp_prefill ${_gpu_runtime_target})
+target_include_directories(gdn_chunk_a3b_parity PRIVATE ${CMAKE_SOURCE_DIR}/include)
+basalt_gpu_test(NAME gdn_chunk_a3b_parity COMMAND gdn_chunk_a3b_parity)
 # the hyper-connection reads and prompt-path products on matrices held only as 8-bit copies
 # against the bf16 ones (GPU, synthetic, no model; --bench adds timings)
 add_executable(hc8_parity tests/models/qwen4exp/kernels/hc8_parity.cpp)
@@ -906,6 +929,7 @@ add_executable(qsa_dec_attn_parity tests/models/qwen4exp/kernels/qsa_dec_attn_pa
 target_include_directories(qsa_dec_attn_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(qsa_dec_attn_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME qsa_dec_attn_parity COMMAND qsa_dec_attn_parity 20)
+basalt_gpu_test(NAME qsa_dec_attn_a3b_parity COMMAND qsa_dec_attn_parity 20 a3b)
 add_executable(qsa_dec_fused_parity tests/models/qwen4exp/kernels/qsa_dec_fused_parity.cpp)
 target_include_directories(qsa_dec_fused_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(qsa_dec_fused_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
@@ -963,6 +987,10 @@ add_executable(cvec_parity tests/models/qwen4exp/kernels/cvec_parity.cpp)
 target_include_directories(cvec_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(cvec_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME cvec_parity COMMAND cvec_parity)
+add_executable(cvec_export_test tests/models/qwen4exp/cli/cvec_export_test.cpp)
+target_link_libraries(cvec_export_test PRIVATE models)
+basalt_embed_manifest(cvec_export_test)
+basalt_cpu_test(NAME cvec_export_test COMMAND cvec_export_test)
 
 # The rewritten per-hit and grouped expert kernels vs the previous ones, bitwise (GPU, synthetic, no model).
 # `--bench` adds previous/new timings on engine-like shapes.

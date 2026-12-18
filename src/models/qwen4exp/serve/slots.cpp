@@ -166,4 +166,25 @@ bool QfnRuntime::slot_digest(int b, int64_t upto, uint64_t* part) {
     return true;
 }
 
+void QfnRuntime::rewind_steered_slot(int b) {
+    BSlot& slot = bs[(size_t) b];
+    if (!slot.cached || slot.cvec_from < 0 || (int64_t) slot.ids.size() <= slot.cvec_from) return;
+    const auto end = std::find_if(slot.checks.begin(), slot.checks.end(),
+        [&](const ConvCheckpoint& c) { return (int64_t) c.ids.size() == slot.cvec_from - 1; });
+    if (end == slot.checks.end() || end->stage_parts.size() + 1 != bslot_ss.size()) {
+        slot.cached = false;
+        return;
+    }
+    for (size_t stage = 0; stage < bslot_ss.size(); ++stage) {
+        const basalt::core::OnDevice on(stage == 0 ? 0 : stages[stage - 1]->dev);
+        const ConvCheckpoint& state = stage == 0 ? *end : end->stage_parts[stage - 1];
+        if (!checkpoint_restore(state, *bslot_ss[stage][(size_t) b], g)) {
+            slot.cached = false;
+            return;
+        }
+    }
+    slot.ids = end->ids;
+    slot.imgs = end->imgs;
+}
+
 }  // namespace basalt::models::qwen4exp::serve

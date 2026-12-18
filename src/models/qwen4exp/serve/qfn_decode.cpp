@@ -1,6 +1,10 @@
 // src/models/qwen4exp/serve/qfn_decode.cpp - Flash-Next's side of the window loop: verify windows, drafts, adaptive rounds.
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_request.hpp"
+#include <charconv>
+#include <cmath>
+#include <limits>
+#include <sstream>
 #include "../../../program/serve/decode_loop.hpp"
 
 namespace basalt::models::qwen4exp::serve {
@@ -308,6 +312,42 @@ inline void QfnRequest::tier_finish() {
 }
 
 inline bool QfnRequest::run_window(int T, int e0, int& TB) {
+        // Only serial guard windows can carry a mask, and replayed tokens leave it pending.
+        guard_draw_masked = !guard_allowed.empty() && guard_pending.empty();
+        std::vector<float> masked_bias;
+        struct MaskScope {
+            basalt::core::Verifier* verifier = nullptr;
+            ~MaskScope() { if (verifier) verifier->clear_next_token_bias(); }
+        } mask_scope;
+        if (guard_draw_masked) {
+            if (T != 1 || e0 != 0 || held.on || try_pair) {
+                runtime_.err = "generation guards: masked draw requires a serial token window";
+                return false;
+            }
+            const size_t vocab = (size_t) runtime_.n_vocab;
+            const std::vector<float>* base_bias = &req_bias;
+            if (gguard && gguard->on()) {
+                gguard->mask_bias(req_bias, grammar_bias);
+                base_bias = &grammar_bias;
+            }
+            if (!base_bias->empty() && base_bias->size() != vocab) {
+                runtime_.err = "generation guards: mismatched mask vocabulary";
+                return false;
+            }
+            masked_bias.assign(vocab, -std::numeric_limits<float>::infinity());
+            bool possible = false;
+            for (int32_t id : guard_allowed) {
+                const float bias = base_bias->empty() ? 0.0f : (*base_bias)[id];
+                masked_bias[id] = bias;
+                possible = possible || std::isfinite(bias);
+            }
+            if (!possible) {
+                runtime_.err = "generation guards: token mask conflicts with grammar or logit bias";
+                return false;
+            }
+            if (!cv->set_next_token_bias(masked_bias, runtime_.err)) return false;
+            mask_scope.verifier = cv;
+        }
         const std::function<int(int32_t*)> guess = [&](int32_t* wb) -> int {
             n_chain = runtime_.mtp.draft_more(n_chain, drafts.data(), dprob.data());   // made beside this window's stage 0
             if (n_chain <= T || !basalt::core::draft_keep(dprob.data(), T - 1, kPairTheta)) return 0;
@@ -326,10 +366,23 @@ inline bool QfnRequest::run_window(int T, int e0, int& TB) {
         // kept lists, which the drafter notes as candidates)
         if (first_window && e0 > 0 && ppl == nullptr && !runtime_.logit_hash && req_temperature <= 0.0f)
             cv->set_head_from(e0);
+        if (basalt::kernels::cvec().decode_only) {
+            const int prompt_rows = (int) std::clamp<int64_t>(n - p, 0, T);
+            cv->set_cvec_rows(req_cvec == 0 ? 0 : ~((1 << prompt_rows) - 1));
+            if (try_pair) ov->set_cvec_rows(req_cvec != 0 ? -1 : 0);
+        }
         const bool ran_ok = held.on ? true
             : try_pair ? cv->run_pair(*ov, T, window.data(), p, guess, win_b.data(), TB, runtime_.win_pool_fn, user_c, user_o,
                                       outv.data(), runtime_.err)
                        : cv->run(T, window.data(), p, runtime_.win_pool_fn, user_c, outv.data(), runtime_.err);
+        if (guard_draw_masked) {
+            guard_allowed.clear();
+            if (ran_ok && (outv[e0] < 0 || (size_t) outv[e0] >= masked_bias.size() ||
+                           !std::isfinite(masked_bias[outv[e0]]))) {
+                runtime_.err = "generation guards: sampler returned a masked-out token";
+                return false;
+            }
+        }
     return ran_ok;
 }
 
@@ -523,6 +576,114 @@ void QfnRequest::decode_end() {
     copy_live = false;
 }
 
-Flow QfnRequest::decode() { return decode_loop(*this); }
+bool QfnRequest::guard_step(bool forced, bool eos, bool& ended) {
+    auto& rt = runtime_;
+    if (!rt.ver.wait_commit(rt.err) || !rollback->record(consumed.size(), rt.err)) return false;
+    if (forced) return true;
+    std::printf("GUARD %lld %d\n", (long long) --guard_left, (int) eos);
+    std::fflush(stdout);
+    std::string line;
+    int status;
+    do {
+        status = rt.next_line_within(line, 100);
+    } while (!status && !rt.halted());
+    if (status <= 0 || line == "STOP") {
+        ended = true;
+        finish = "cancel";
+        return true;
+    }
+    if (line == "GEND" || line == "GLENGTH") {
+        ended = true;
+        finish = line == "GEND" ? "stop" : "length";
+        return true;
+    }
+    if (line == "GKEEP" && !eos && guard_left > 0) {
+        guard_allowed.clear();
+        return true;
+    }
+    std::istringstream command(line);
+    std::string op;
+    int64_t keep, released, actions;
+    rt.err = "invalid guard reply";
+    if (!(command >> op)) return false;
+    std::vector<int32_t> allowed;
+    if (op == "GMASK") {
+        auto read_integer = [&](int64_t& value) {
+            std::string field;
+            if (!(command >> field)) return false;
+            const char* end = field.data() + field.size();
+            const auto [last, ec] = std::from_chars(field.data(), end, value);
+            return ec == std::errc{} && last == end;
+        };
+        int64_t count;
+        if (!read_integer(count) || count < 1 || count > rt.n_vocab) return false;
+        allowed.reserve((size_t) count);
+        for (int64_t i = 0; i < count; ++i) {
+            int64_t id;
+            if (!read_integer(id) || id < 0 || id >= rt.n_vocab) return false;
+            allowed.push_back((int32_t) id);
+        }
+        if (!(command >> op)) return false;
+    }
+    if (op == "GKEEP") {
+        command >> std::ws;
+        if (allowed.empty() || !command.eof() || eos || guard_left <= 0) return false;
+        guard_allowed = std::move(allowed);
+        rt.err.clear();
+        return true;
+    }
+    if (op != "GCHANGE" || !(command >> keep >> released >> actions) || released < 0 ||
+        actions <= 0 || actions >= guard_left || keep < released || keep > produced_n - (int) eos) return false;
+    std::vector<int32_t> change;
+    int32_t id;
+    while (command >> id) {
+        if (id < 0 || id >= rt.n_vocab || keep + (int64_t) change.size() >= max_new ||
+            std::find(rt.o.eos_ids.begin(), rt.o.eos_ids.end(), id) != rt.o.eos_ids.end()) return false;
+        change.push_back(id);
+    }
+    if (!command.eof() || change.empty() || keep + (int64_t) change.size() >= max_new) return false;
+    rt.err.clear();
+    if (gguard) {
+        // Forced replay bypasses the scan. Advance the grammar over the corrected branch once.
+        const size_t gp = req_gprompt > 0 && (size_t) req_gprompt < ids.size() ? (size_t) req_gprompt : ids.size();
+        auto fresh_guard = std::make_unique<basalt::program::grammar::Guard>(*rt.grammar_vocab);
+        if (!fresh_guard->begin(req_grammar_text, ids.data(), gp, rt.err)) return false;
+        std::vector<int32_t> prefix(consumed.begin() + gp, consumed.begin() + n + std::min(keep, produced_n - 1));
+        if (keep == produced_n) prefix.push_back(x);
+        prefix.insert(prefix.end(), change.begin(), change.end());
+        if (fresh_guard->on() && fresh_guard->scan(prefix.data(), (int) prefix.size()) >= 0) {
+            rt.err = "replacement violates grammar";
+            return false;
+        }
+        gguard.swap(fresh_guard);
+    }
+    guard_left = std::min<int64_t>(guard_left - actions, max_new - keep - (int64_t) change.size());
+    if (keep == produced_n) {
+        guard_pending.assign(change.rbegin(), change.rend());
+    } else {
+        if (!rollback->replace(n + keep, n + released, change.front(), consumed, guard_pending, rt.err))
+            return false;
+        guard_pending.insert(guard_pending.end(), change.begin() + 1, change.end());
+        std::reverse(guard_pending.begin(), guard_pending.end());
+        x = guard_pending.back();
+        guard_pending.pop_back();
+        p = (int64_t) consumed.size();
+        produced_n = p - n + 1;
+    }
+    guard_allowed = std::move(allowed);
+    return true;
+}
+
+Flow QfnRequest::decode() {
+    if (req_guard && !cancelled) {
+        rollback = std::make_unique<basalt::core::DecodeRollback>();
+        guard_left = max_new;
+        if (!rollback->reserve(*runtime_.rsp, runtime_.g, 16, 160, size_t{1536} << 20, runtime_.err)) {
+            std::printf("ERR bad request: generation guards: %s\n", runtime_.err.c_str());
+            return Flow::next;
+        }
+    }
+    return decode_loop(*this);
+}
 
 }  // namespace basalt::models::qwen4exp::serve

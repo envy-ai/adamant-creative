@@ -52,8 +52,10 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         // touches R in between (not the stage's last half, not before the PLE block of layer 1, not under a
         // control vector)
         const int64_t nl = half == 0 ? l : l + 1;
+        const auto& cvec = basalt::kernels::cvec();
+        const bool steer = half == 1 && !cvec.decode_only && cvec.covers(l);
         const bool fuse = nl < LE && !(half == 1 && nl == 1 && ple_on) &&
-                          !(half == 1 && basalt::kernels::cvec().covers(l));
+                          !steer;
         const core::WeightRef* wnn = nullptr;
         if (fuse) {
             const core::LayerView vn(*m.wt, nl);
@@ -66,7 +68,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         } else {
             gr_write(m.R, m.bo, m.inj, HC, T, m.cs);
         }
-        if (half == 1 && basalt::kernels::cvec().covers(l))   // --control-vector-scaled
+        if (steer)
             basalt::kernels::cvec_apply(m.R, l, T, D, nullptr, 0, nullptr, 0, false, m.cs);
     }
     return true;

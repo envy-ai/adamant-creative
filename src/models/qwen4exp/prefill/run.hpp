@@ -25,8 +25,8 @@ using namespace detail;
 
 struct Prefill::Run {
     struct Chunk;
-    Run(Prefill& owner, const int64_t* tokens, int64_t n, int64_t pos0, std::string& err)
-        : owner(owner), tokens(tokens), n(n), pos0(pos0), err(err) {}
+    Run(Prefill& owner, const int64_t* tokens, int64_t n, int64_t pos0, std::string& err, std::span<float> rows)
+        : owner(owner), tokens(tokens), n(n), pos0(pos0), err(err), residual_rows(rows) {}
     bool execute();
     bool finish();
     const uint8_t* remote_blob(int64_t l, int32_t e);
@@ -37,6 +37,7 @@ struct Prefill::Run {
     const int64_t* tokens;
     int64_t n, pos0;
     std::string& err;
+    std::span<float> residual_rows;
     Impl& m = *owner.impl_;
     const core::OnDevice on_device{m.device};
     const core::ModelGeometry& g = *m.g;
@@ -60,7 +61,7 @@ struct Prefill::Run {
     // the PLE block batched over the chunk: a BF16 or GGUF-native key (else token by token)
     const bool ple_batch = ple_on &&
                            (ss.ple.w.key_bf16 != nullptr || ss.ple.w.key_native_data != nullptr) &&
-                           m.region_bytes / ((uint64_t) (3 * basalt::kernels::NG_HC_DIM + N + 4) * 4 + (uint64_t) N * 2 + 4096) >= 64;
+                           m.region_bytes / ((uint64_t) (3 * basalt::kernels::ple_hc_dim() + N + 4) * 4 + (uint64_t) N * 2 + 4096) >= 64;
     const int32_t prev0[2] = {prev[0], prev[1]};
     std::string ple_next_err;
     std::future<bool> ple_next;             // declared after everything it reads: an early return waits for it

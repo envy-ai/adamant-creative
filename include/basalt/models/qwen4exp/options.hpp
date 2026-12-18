@@ -4,7 +4,15 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/program/options.hpp"
 
+#include <optional>
+
 namespace basalt::models::qwen4exp {
+
+struct ControlVectorFiles {
+    std::string positive;
+    std::string negative;
+    std::string output;
+};
 
 struct Options : CommonOptions {
     /// THE CONTEXT EXTENSION (rope scaling, rope_scaling.hpp).  These knobs resolve to ONE process config,
@@ -165,7 +173,9 @@ struct Options : CommonOptions {
     /// `experimental-speed-projection` profile passes `--control-vector-scaled FILE:1.0 --control-vector-layer-range
     /// 4 44 --cvec-mode project --cvec-dir per-layer`.  None by default; --serve switches a loaded one per request.
     std::vector<std::pair<std::string, float>> cvec_files;
+    std::optional<ControlVectorFiles> cvec_extract;
     int cvec_first = -1, cvec_last = -1;   ///< llama.cpp's defaults: 1 .. the last layer
+    bool cvec_decode_only = false;
     int cvec_mode = 1;                     ///< 0 = project, 1 = add (llama.cpp's default)
     int cvec_single = -1;                  ///< --cvec-dir single:L (project mode): layer L's direction everywhere
     /// --serve: also keep a checkpoint every N freshly read prompt tokens (0 = only at the last turn boundary)

@@ -157,7 +157,14 @@ public:
     int init_after_input() override;
     void after_input_start() override;
     void print_info() override;
-    bool supports_logprobs() const override { return o.batch <= 0 && !pipe_on; }
+    bool supports_generation_guards() const override {
+        return !pipe_on && stages.empty() && o.batch <= 0 && !mtp_on && !o.suffix_draft && o.spec <= 1;
+    }
+    bool supports_logprobs() const override { return !pipe_on && (o.batch <= 0 || (stages.empty() && o.spec <= 1)); }
+    bool supports_raw_logit() const override { return o.batch <= 0 && supports_logprobs(); }
+    bool supports_decision_scores() const override {
+        return !pipe_on && !(o.batch > 0 && o.batch_groups > 1 && !stages.empty());
+    }
     bool supports_prefix_pin() const override { return o.batch <= 0 && o.prompt_cache >= 3; }
     void at_exit() override;
     bool windows_in_flight() override;
@@ -409,6 +416,7 @@ private:
     bool xq_drain();
     void save_profile(const char* why);
     void make_view(basalt::core::SessionState& v, int b);
+    void rewind_steered_slot(int b);
     int32_t loan_plan(int64_t live, int64_t& chunk);
     void relend();
     bool home_given_up(int64_t live, bool spill_to_file, const char* why, std::string& e);

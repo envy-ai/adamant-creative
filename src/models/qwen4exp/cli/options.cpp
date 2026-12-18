@@ -25,7 +25,7 @@ std::string profile_key(const basalt::core::Json& meta) {
 }
 
 std::vector<std::string> shipped_profiles(const std::string& key) {
-    if (key != "qwen4exp-48x512") return {};
+    if (key != "qwen4exp-48x512" && key != "qwen4exp-40x256") return {};
     return {key + ".prof"};
 }
 
@@ -106,7 +106,7 @@ std::optional<int> validate_generation_options(const Options& o, bool multi_gpu,
         basalt::log::error("basalt generate", "--max-context must be below 2^31");
         return 2;
     }
-    if (o.max_new <= 0 || o.max_context <= 0 || o.max_new > o.max_context ||
+    if ((!o.cvec_extract && o.max_new <= 0) || o.max_context <= 0 || o.max_new > o.max_context ||
         o.tokens.size() > (size_t) (o.max_context - o.max_new)) {
         basalt::log::error("basalt generate", "positive --max-new and --max-context must fit the prompt and generation");
         return 2;
@@ -204,9 +204,8 @@ std::optional<int> validate_kv_streaming(const Options& o) {
 }
 
 bool normalize_speculation_options(Options& o) {
-    // --serve with --spec 0 or 1: no speculation.  The drafter is not loaded, prompt lookup is off, and every step
-    // is a one-token window through the verify path.
-    const bool no_spec = o.serve && o.spec < 2;
+    // With speculation off, skip the drafter and use one-token verify windows.
+    const bool no_spec = (o.serve || o.cvec_extract) && o.spec < 2;
     if (no_spec) {
         o.spec = 1;   // one-token windows; the verifier is still sized for 2 or more tokens
         o.suffix_draft = 0;

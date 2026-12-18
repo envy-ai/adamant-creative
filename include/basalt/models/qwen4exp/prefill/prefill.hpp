@@ -20,6 +20,7 @@
 #include <functional>
 #include <future>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -113,6 +114,10 @@ public:
     /// Positions [pos0, pos0 + n) holding `tokens`; `ss.ple_prev` must be the two tokens before pos0 (oldest
     /// first, -1 for none) and is advanced to the last two of these.
     bool run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
+
+    /// A fresh text prompt, saving the last token's residual after layers 1 through the last.
+    /// The output is layer-major with hc*n_embd floats per layer.
+    bool read_final_residuals(std::span<const int64_t> tokens, std::span<float> rows, std::string& err);
 
     /// For the next `run` (which must start at `run_pos0`): once its first chunk's n-gram rows have landed, the rows of
     /// `tokens[from, to)` (the prompt's later parts) are read into the row cache on a thread, so the runs that read
@@ -209,7 +214,7 @@ private:
     struct Run;
     // Stage-1 pipeline: intermediate stages return after handing their chunk to
     // the direct successor. The public run() drains the chain once at prompt end.
-    bool run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
+    bool run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err, std::span<float> rows = {});
     bool drain_pipeline(std::string& err);
 
     kernels::cpu::ExpertPool* cpu_pool_ = nullptr;

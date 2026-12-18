@@ -33,9 +33,15 @@ JSON 和 SSE 均在 `choices[0].logprobs.content` 中返回可见记录，包含
 其中包含实际的 `sample` 和 `stop_token_ids`。EOS 的候选项保留原始字节，无法独立解码的字节使用空文本。
 最后一条助手文本消息会原样作为回答前缀，分数涵盖后续生成的内容。
 
-对数概率要求串行解码。使用连续批处理、流水线式层切分或结构化 `response_format` 时不可用。在工作进程协议中，
-`GEN`、`GENT` 和 `GENI` 接受 `logprobs=K`，并为每个生成 token 输出
-`TL <id> <logprob> [<alternative_id>:<logprob> ...]`。
+在单 GPU 的 Qwen4 或 Flash-Next 工作进程中，普通解码（`--spec 0` 或 `1`）支持为所有并行槽位返回 log 概率。
+请求评分时会留在同一槽位直到完成。串行解码也支持推测解码评分。流水线分层和结构化 `response_format` 不受支持。
+
+在工作进程协议中，`GEN`、`GENT`、`GENI` 和 `BGEN` 接受 `logprobs=K`。
+串行解码的 token 或槽位接纳期间输出的第一个 token 使用
+`TL <id> <logprob> [<alternative_id>:<logprob> ...]`。每个带评分的槽位 token 使用
+`BTL <slot> <id> <logprob> [<alternative_id>:<logprob> ...]`。
+
+[可选的置信度日志](../slop-benchmark.md)可以内部请求评分。单槽工作进程若声明 `INFO raw_logit=1`，同时指定 `raw_logit=1` 和 `logprobs=K` 会在每条 `TL` 记录末尾附加 `raw:<value>`。HTTP 词元结构保持不变。
 
 ## 思考
 

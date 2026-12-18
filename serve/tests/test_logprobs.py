@@ -9,11 +9,13 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 from serve.engine.mock import MockEngine
+from serve.engine.guards import GUARD_PROGRESS
 from serve.engine.process import ProcessEngine
 from serve.frontend import ChatTemplate
 from serve.handler import serve
@@ -75,6 +77,23 @@ class LogprobsHTTP(unittest.TestCase):
         self.assertNotIn("logprobs=0", ProcessEngine.sampling_keys({}).split())
         self.assertIn("logprobs=0", ProcessEngine.sampling_keys({"logprobs": True}).split())
 
+    def test_guard_progress_is_only_a_stream_comment(self):
+        def advancing(*args, **kwargs):
+            yield None
+            yield GUARD_PROGRESS
+            yield from generate(*args, **kwargs)
+
+        generate = self.engine.generate
+        with patch.object(self.engine, "generate", advancing):
+            status, raw = self.post(stream=True)
+            self.assertEqual(status, 200)
+            self.assertIn(": keep-alive\n\n", raw)
+            self.assertEqual(raw.count(": generation-guard-progress\n\n"), 1)
+            status, raw = self.post(stream=False)
+            self.assertEqual(status, 200)
+            self.assertNotIn("generation-guard-progress", raw)
+            self.assertIn("AéB", json.loads(raw)["choices"][0]["message"]["content"])
+
     def test_process_engine_reads_atomic_sample_lines(self):
         engine = ProcessEngine.__new__(ProcessEngine)
         engine.batch, engine.silence_s = 0, 0
@@ -115,10 +134,12 @@ class LogprobsHTTP(unittest.TestCase):
                 status, _ = self.post(stream=True, **request)
                 self.assertEqual(status, 400)
         self.engine.batch = 2
+        self.engine.info["logprobs"] = 0
         try:
             self.assertEqual(self.post(logprobs=True, stream=True)[0], 400)
         finally:
             self.engine.batch = 0
+            self.engine.info["logprobs"] = 1
 
     def test_terminal_sample_and_visible_text(self):
         for stream in (False, True):

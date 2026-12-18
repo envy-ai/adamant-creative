@@ -353,6 +353,87 @@ template <class T> void put(std::vector<uint8_t>& b, T v) {
     std::memcpy(b.data() + n, &v, sizeof(T));
 }
 
+// Exercise Q4_1 through the real table reader with independently calculated values.
+int q41_table_check(const std::string& dir) {
+    constexpr uint32_t N = 128;
+    constexpr size_t RB = 100;  // five blocks of 20 bytes
+    const std::string path = dir + "/ple_q41_selftest.gguf";
+    std::vector<uint8_t> b;
+    put<uint32_t>(b, 0x46554747u);
+    put<uint32_t>(b, 3);
+    put<uint64_t>(b, 1);
+    put<uint64_t>(b, 0);
+    const std::string name = "per_layer_token_embd.weight";
+    put<uint64_t>(b, name.size());
+    b.insert(b.end(), name.begin(), name.end());
+    put<uint32_t>(b, 2);
+    put<uint64_t>(b, k::PLE_HEAD_DIM);
+    put<uint64_t>(b, N);
+    put<uint32_t>(b, 3);  // GGML_TYPE_Q4_1
+    put<uint64_t>(b, 0);
+    b.resize((b.size() + 31) / 32 * 32);
+    const size_t data_start = b.size();
+    for (uint32_t r = 0; r < N; ++r) {
+        for (int block = 0; block < 5; ++block) {
+            // Exactly representable positive/negative scales and offsets.
+            put<uint16_t>(b, ((r + block) & 1) ? 0xb800 : 0x3800); // -0.5 / 0.5
+            put<uint16_t>(b, ((r + block) & 2) ? 0xc000 : 0x3c00); // -2 / 1
+            for (int j = 0; j < 16; ++j) {
+                const uint8_t low = (r + block * 3 + j) & 15;
+                const uint8_t high = (r * 3 + block + j * 5 + 7) & 15;
+                put<uint8_t>(b, low | (high << 4));
+            }
+        }
+    }
+    CHECK(b.size() - data_start == N * RB, "Q4_1 fixture row geometry");
+    std::ofstream f(path, std::ios::binary);
+    f.write((const char*) b.data(), (std::streamsize) b.size());
+    if (!f) { CHECK(false, "cannot write Q4_1 fixture"); return 1; }
+    f.close();
+
+    std::string err;
+    k::PleTable mm, direct;
+    k::PleIoOptions mo, dopt;
+    mo.mode = k::PleIo::Mmap;
+    dopt.mode = k::PleIo::Direct;
+    dopt.cache_rows = 0;
+    if (!mm.open(path, err, mo)) { CHECK(false, "Q4_1 mmap open: %s", err.c_str()); return 1; }
+    if (!direct.open(path, err, dopt)) { CHECK(false, "Q4_1 direct open: %s", err.c_str()); return 1; }
+    CHECK(mm.rows() == N && direct.rows() == N, "Q4_1 row count");
+    CHECK(std::strcmp(mm.format(), "Q4_1") == 0 && std::strcmp(direct.format(), "Q4_1") == 0,
+          "Q4_1 format");
+    constexpr size_t T = 4;
+    uint32_t rows[T * k::PLE_N_HEADS];
+    for (size_t i = 0; i < T * k::PLE_N_HEADS; ++i) rows[i] = (i * 37 + 3) % N;
+    rows[0] = 0;
+    rows[1] = N - 1;
+    rows[2] = 80; // row crosses a 4096-byte boundary with this header
+    rows[3] = rows[1];
+    std::vector<float> mapped(T * k::NG_N_EMBD), fetched(T * k::NG_N_EMBD);
+    if (!mm.gather_rows(rows, T, mapped.data(), err)) { CHECK(false, "Q4_1 mmap gather: %s", err.c_str()); return 1; }
+    if (!direct.gather_rows(rows, T, fetched.data(), err)) { CHECK(false, "Q4_1 direct gather: %s", err.c_str()); return 1; }
+    for (size_t h = 0; h < T * k::PLE_N_HEADS; ++h) {
+        const uint32_t r = rows[h];
+        for (int i = 0; i < k::PLE_HEAD_DIM; ++i) {
+            const int block = i / 32, j = i % 16;
+            const int q = i % 32 < 16 ? (r + block * 3 + j) & 15 : (r * 3 + block + j * 5 + 7) & 15;
+            const float d = ((r + block) & 1) ? -0.5f : 0.5f;
+            const float m = ((r + block) & 2) ? -2.0f : 1.0f;
+            const float want = d * q + m;
+            const size_t idx = h * k::PLE_HEAD_DIM + i;
+            CHECK(mapped[idx] == want && fetched[idx] == want,
+                  "Q4_1 row %u element %d: mmap %g direct %g expected %g", r, i, mapped[idx], fetched[idx], want);
+        }
+    }
+    CHECK(mm.bytes_read() == T * k::PLE_N_HEADS * RB && direct.bytes_read() == T * k::PLE_N_HEADS * RB,
+          "Q4_1 read byte geometry");
+    mm.close();
+    direct.close();
+    std::filesystem::remove(path);
+    std::printf("Q4_1 PleTable: %s\n", g_fail ? "FAILED" : "OK");
+    return g_fail ? 1 : 0;
+}
+
 // PleTable::warm_rows on a synthetic one-tensor GGUF (Q8_0 rows): rows read ahead come back byte-identical to the
 // mapped table's, are served from the row cache (a read held back by injected delay is not waited for), and in
 // Mmap mode the call does nothing.
@@ -448,8 +529,9 @@ int main(int argc, char** argv) {
         const int r170 = selftest(dir, k::PLE_ROW_BYTES_Q8_0);
         const int r320 = selftest(dir, k::PLE_ROW_BYTES_BF16);
         const int q8 = q8_decode_check();
+        const int q41 = q41_table_check(dir);
         const int warm = warm_rows_check(dir);
-        return r90 != 0 ? r90 : r110 != 0 ? r110 : r170 != 0 ? r170 : r320 != 0 ? r320 : q8 != 0 ? q8 : warm;
+        return r90 != 0 ? r90 : r110 != 0 ? r110 : r170 != 0 ? r170 : r320 != 0 ? r320 : q8 != 0 ? q8 : q41 != 0 ? q41 : warm;
     }
     if (!gguf.empty()) return real(gguf, rows, tokens, inflight, direct_first, direct_only, stress_secs);
     std::fprintf(stderr, "nothing to do\n");

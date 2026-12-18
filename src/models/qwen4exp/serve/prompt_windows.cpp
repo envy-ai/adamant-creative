@@ -27,6 +27,7 @@ bool QfnRequest::read_windows(int64_t a, int64_t b, std::string& e) {
         explicit NoHeadSampling(basalt::core::Verifier& x) : v(x) { v.set_head_sampling(false); }
         ~NoHeadSampling() { v.set_head_sampling(true); }
     } no_head_sampling(runtime_.ver);
+    if (basalt::kernels::cvec().decode_only) runtime_.ver.set_cvec_rows(0);
     std::vector<int32_t> win((size_t) runtime_.S), outw((size_t) runtime_.S), nxt((size_t) runtime_.S);
     for (int64_t q = a; q < b;) {
         if (runtime_.halted()) { e = "cancelled"; return false; }

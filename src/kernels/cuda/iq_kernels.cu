@@ -703,7 +703,7 @@ __device__ __forceinline__ void tail_scale(float (&s)[NC], float sc) {
 // The formats of each role, one list each so a type cannot be in one switch and missing from another.  Every
 // entry is a kernel template for each CUDA architecture of the build, hence two lists rather than one.
 #define GU_FMTS(X) X(16) X(17) X(18) X(19) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(14) X(6) X(8) X(40)
-#define D_FMTS(X) X(10) X(11) X(14) X(16) X(17) X(18) X(19) X(20) X(22) X(23) X(29) X(42) X(7) X(6) X(8) X(40)
+#define D_FMTS(X) X(10) X(11) X(12) X(14) X(16) X(17) X(18) X(19) X(20) X(22) X(23) X(29) X(42) X(7) X(6) X(8) X(40)
 #define MMVQ_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(7) X(6) X(8) X(40)
 
 __device__ __forceinline__ float warp_sum(float v) {
@@ -1558,7 +1558,7 @@ constexpr int GU_ROWS = 8;     // rows per block (one warp each)
 // unused one was cap x (2 n_ff / 8 + n_embd / 8) blocks that started only to return.  A smaller gridDim.y strides
 // instead.  Each group's rows are computed by the same warp code in the same order either way, so the results do
 // not depend on gridDim.y (gridDim.y = cap_groups is the one-row-per-group launch).
-template<int TG>
+template<int TG, int SIDE = -1>
 __global__ void __launch_bounds__(256) native_gu_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                         const int32_t* __restrict__ grp_start,
                                                         const int32_t* __restrict__ n_groups,
@@ -1566,11 +1566,11 @@ __global__ void __launch_bounds__(256) native_gu_kernel(const unsigned long long
                                                         const block_q8_1* __restrict__ xq, NativeExpertLayout L,
                                                         float* __restrict__ gate, float* __restrict__ up) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int row = blockIdx.x * GU_ROWS + warp;             // 0 .. 2*n_ff
-    if (row >= 2 * L.n_ff) return;
-    const bool is_up = row >= L.n_ff;
-    const int r = is_up ? row - (int) L.n_ff : row;
-    const size_t off = (is_up ? L.up_off : 0) + (size_t) r * L.gu_row;
+    const int row = blockIdx.x * GU_ROWS + warp;
+    if (row >= (SIDE < 0 ? 2 : 1) * L.n_ff) return;
+    const bool is_up = SIDE < 0 ? row >= L.n_ff : SIDE == 1;
+    const int r = SIDE < 0 && is_up ? row - (int) L.n_ff : row;
+    const size_t off = is_up ? L.up_off + (size_t) r * L.up_row : (size_t) r * L.gu_row;
     const int nb = (int) (L.n_embd / Fmt<TG>::qk), xb = (int) (L.n_embd / 32);
     const int ng = *n_groups;
     for (int g = blockIdx.y; g < ng; g += gridDim.y) {
@@ -1591,7 +1591,7 @@ __global__ void __launch_bounds__(256) native_gu_kernel(const unsigned long long
 // so 6 takes such windows in one pass; 8 would take ~64-80 registers.
 constexpr int GRP_NC = 6;
 
-template<int TG, bool STAGE_GRID = kStageIqGrid<TG>>
+template<int TG, bool STAGE_GRID = kStageIqGrid<TG>, int SIDE = -1>
 __global__ void __launch_bounds__(256) native_gu_multi_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                               const int32_t* __restrict__ grp_start,
                                                               const int32_t* __restrict__ n_groups,
@@ -1603,11 +1603,11 @@ __global__ void __launch_bounds__(256) native_gu_multi_kernel(const unsigned lon
     __shared__ alignas(16) uint32_t s_grid_buf[IqGridWords<TG, STAGE_GRID>::value];
     const uint32_t* s_grid = stage_iq_grid<TG, STAGE_GRID>(s_grid_buf, threadIdx.x, 256);
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int row = blockIdx.x * GU_ROWS + warp;             // 0 .. 2*n_ff
-    if (row >= 2 * L.n_ff) return;
-    const bool is_up = row >= L.n_ff;
-    const int r = is_up ? row - (int) L.n_ff : row;
-    const size_t w_off = (is_up ? L.up_off : 0) + (size_t) r * L.gu_row;
+    const int row = blockIdx.x * GU_ROWS + warp;
+    if (row >= (SIDE < 0 ? 2 : 1) * L.n_ff) return;
+    const bool is_up = SIDE < 0 ? row >= L.n_ff : SIDE == 1;
+    const int r = SIDE < 0 && is_up ? row - (int) L.n_ff : row;
+    const size_t w_off = is_up ? L.up_off + (size_t) r * L.up_row : (size_t) r * L.gu_row;
     const int nb = (int) (L.n_embd / Fmt<TG>::qk), xb = (int) (L.n_embd / 32);
     float* dst = is_up ? up : gate;
     for (int g = blockIdx.y; g < ng; g += gridDim.y) {   // the group stride, as native_gu_kernel
@@ -3178,6 +3178,7 @@ bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_
     const int qg = gu_qk(gu_type), qd = d_qk(d_type);
     bool mix = up_type < 0 || up_type == gu_type;
     switch (gu_type * 100 + up_type) {
+        case 1408: mix = true; break;
 #define MIX_OK(TG, TU) case TG * 100 + TU: mix = true; break;
         GU_MIX(MIX_OK)
 #undef MIX_OK
@@ -3266,7 +3267,16 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     if (prefetch_down && grid_groups <= 0 && g_dec_gy > 0 && gy > g_dec_gy) gy = g_dec_gy;
     const dim3 ggu((unsigned) ((2 * L.n_ff + GU_ROWS - 1) / GU_ROWS), (unsigned) gy);
     if (g_exp_phase != 2) {
-    if (L.up_type != L.gu_type) {   // a mixed layer: the gu2 rows only
+    if (L.gu_type == 14 && L.up_type == 8) {
+        const dim3 gh((unsigned) ((L.n_ff + GU_ROWS - 1) / GU_ROWS), ggu.y);
+        if (g_old_kernels) {
+            native_gu_kernel<14, 0><<<gh, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+            native_gu_kernel<8, 1><<<gh, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+        } else {
+            native_gu_multi_kernel<14, false, 0><<<gh, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+            native_gu_multi_kernel<8, false, 1><<<gh, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+        }
+    } else if (L.up_type != L.gu_type) {
         if (v1 || !g_gu2 || g_old_kernels || !gu2_usable(L)) {
             basalt::log::error("basalt", "native_expert_grouped: gate %d / up %d rows need the default kernels",
                                L.gu_type, L.up_type);

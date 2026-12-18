@@ -127,7 +127,8 @@ int Guard::scan(const int32_t* out, int rows) {
 
 void Guard::mask_bias(const std::vector<float>& user_bias, std::vector<float>& bias) {
     const auto t0 = std::chrono::steady_clock::now();
-    st_.fill_mask(*pv_.vocab, mask_);
+    if (thinking_) mask_.assign(pv_.vocab->size(), 1);
+    else st_.fill_mask(*pv_.vocab, mask_);
     const size_t n = mask_.size();
     bias.resize(n);
     const bool u = user_bias.size() == n;

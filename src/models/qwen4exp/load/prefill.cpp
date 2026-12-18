@@ -1,7 +1,60 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
 
+#include <cmath>
+
 namespace basalt::models::qwen4exp::generate {
+
+namespace {
+
+int extract_control_vector(const Context& context, basalt::prefill::Prefill& prefill) {
+    const auto& g = *context.g;
+    const auto& groups = *context.cvec_prompts;
+    const auto& files = *context.o->cvec_extract;
+    const size_t width = (size_t) g.n_embd;
+    const size_t channels = (size_t) g.hc;
+    const size_t layers = (size_t) (g.n_layers - 1);
+    std::vector<float> rows(layers * channels * width);
+    std::array<std::vector<double>, 2> sums;
+    auto& err = *context.err;
+    const auto start = Clock::now();
+    for (size_t group = 0; group < groups.size(); ++group) {
+        auto& sum = sums[group];
+        sum.resize(layers * width, 0.0);
+        for (size_t i = 0; i < groups[group].size(); ++i) {
+            if (!prefill.read_final_residuals(groups[group][i], rows, err)) {
+                basalt::log::error("basalt cvec", "%s prompt %zu: %s",
+                                   (group == 0 ? files.positive : files.negative).c_str(), i + 1, err.c_str());
+                return 1;
+            }
+            // The same direction is applied to every residual stream.
+            for (size_t layer = 0; layer < layers; ++layer)
+                for (size_t channel = 0; channel < channels; ++channel)
+                    for (size_t j = 0; j < width; ++j)
+                        sum[layer * width + j] += rows[(layer * channels + channel) * width + j];
+        }
+    }
+    const double positive_count = (double) groups[0].size() * (double) channels;
+    const double negative_count = (double) groups[1].size() * (double) channels;
+    std::vector<float> directions(layers * width);
+    for (size_t j = 0; j < directions.size(); ++j) {
+        directions[j] = (float) (sums[0][j] / positive_count - sums[1][j] / negative_count);
+        if (!std::isfinite(directions[j])) {
+            basalt::log::error("basalt cvec", "non-finite direction in layer %zu", j / width + 1);
+            return 1;
+        }
+    }
+    if (!cli::write_control_vector(files.output, g.n_embd, directions, err)) {
+        basalt::log::error("basalt cvec", "%s", err.c_str());
+        return 1;
+    }
+    basalt::log::info("basalt cvec", "positive=%zu negative=%zu layers=%zu time=%.1f ms output=%s",
+                      groups[0].size(), groups[1].size(), layers,
+                      std::chrono::duration<double, std::milli>(Clock::now() - start).count(), files.output.c_str());
+    return 0;
+}
+
+}  // namespace
 
 int prefill(Context& context) {
     auto& o = *context.o;
@@ -30,11 +83,12 @@ int prefill(Context& context) {
     int64_t pos_start = 0;
     basalt::prefill::Prefill prefill;
     double prefill_batched_ms = 0;
-    std::FILE* final_r = o.dump_final_r.empty() ? nullptr : std::fopen(o.dump_final_r.c_str(), "wb");
+    std::FILE* final_r = (o.cvec_extract || o.dump_final_r.empty()) ? nullptr : std::fopen(o.dump_final_r.c_str(), "wb");
     std::vector<float> final_r_host(final_r ? (size_t) (g.hc * g.n_embd) : 0);
     std::vector<std::pair<int32_t, int32_t>> lent;     // (residency index, slot) lent to the prompt path
-    const int64_t n_batched = (o.prefill_until > 0 && o.prefill_until < n_prompt - 1) ? o.prefill_until : n_prompt - 1;
-    if (o.prefill_chunk > 0 && n_prompt > 1) {
+    const int64_t n_batched = o.cvec_extract ? n_prompt
+        : (o.prefill_until > 0 && o.prefill_until < n_prompt - 1) ? o.prefill_until : n_prompt - 1;
+    if (o.prefill_chunk > 0 && n_batched > 0) {
         void* borrow = nullptr;
         uint64_t borrow_bytes = 0;
         if (!host_res.empty() && d_res != nullptr) {
@@ -78,6 +132,7 @@ int prefill(Context& context) {
                           borrow_bytes)) {
             return fatal_start_error(err);
         }
+        if (o.cvec_extract) return extract_control_vector(context, prefill);
         if (!o.mtp.empty()) {
             if (!mtp.bind(wt, &native_head, nullptr, err)) {
                 return fatal_start_error(err);

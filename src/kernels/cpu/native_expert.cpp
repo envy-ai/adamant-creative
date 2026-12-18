@@ -33,7 +33,7 @@ void gu_rows_ggml(const NativeFmt& f, const uint8_t* blob, const void* const* ac
         for (int t = 0; t < nt; ++t) {
             float g = 0.f, u = 0.f;
             dot(n, &g, 0, gr, 0, act[t], 0, 1);
-            dot_u(n, &u, 0, ur, 0, act[t], 0, 1);
+            dot_u(n, &u, 0, ur, 0, static_cast<const uint8_t*>(act[t]) + f.up_act_off, 0, 1);
             if (f.tail) {
                 g *= sg;
                 u *= su;
@@ -85,28 +85,31 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
               std::to_string(!(tg && tg->vec_dot) ? gu_type : !(tu && tu->vec_dot) ? up_type : d_type);
         return false;
     }
-    if (tu->vec_dot_type != tg->vec_dot_type || n_embd % ggml_blck_size((ggml_type) up_type) ||
-        (up_type != gu_type && (gu_type == GGML_TYPE_NVFP4 || up_type == GGML_TYPE_NVFP4 || gu_type == GGML_TYPE_Q2_0 ||
-                               up_type == GGML_TYPE_Q2_0))) {
+    if (up_type != gu_type && (gu_type == GGML_TYPE_NVFP4 || up_type == GGML_TYPE_NVFP4 ||
+                              gu_type == GGML_TYPE_Q2_0 || up_type == GGML_TYPE_Q2_0)) {
         // NVFP4's scale tail and the Q2_0 kernels' own activations are whole-layer
         err = "native experts: gate type " + std::to_string(gu_type) + " and up type " + std::to_string(up_type) +
               " cannot share one layer";
         return false;
     }
     const ggml_type_traits_cpu* ag = traits(tg->vec_dot_type);
+    const ggml_type_traits_cpu* au = traits(tu->vec_dot_type);
     const ggml_type_traits_cpu* ad = traits(td->vec_dot_type);
-    if (ag == nullptr || ag->from_float == nullptr || ad == nullptr || ad->from_float == nullptr) {
+    if (ag == nullptr || ag->from_float == nullptr || au == nullptr || au->from_float == nullptr ||
+        ad == nullptr || ad->from_float == nullptr) {
         err = "native experts: cannot quantize an activation for this layer";
         return false;
     }
-    if (n_embd % ggml_blck_size((ggml_type) gu_type) || n_ff % ggml_blck_size((ggml_type) d_type) ||
-        n_embd % ggml_blck_size(tg->vec_dot_type) || n_ff % ggml_blck_size(td->vec_dot_type)) {
+    if (n_embd % ggml_blck_size((ggml_type) gu_type) || n_embd % ggml_blck_size((ggml_type) up_type) ||
+        n_ff % ggml_blck_size((ggml_type) d_type) || n_embd % ggml_blck_size(tg->vec_dot_type) ||
+        n_embd % ggml_blck_size(tu->vec_dot_type) || n_ff % ggml_blck_size(td->vec_dot_type)) {
         err = "native experts: expert geometry is not whole blocks";
         return false;
     }
     f.gu_type = gu_type;
     f.d_type = d_type;
     f.gu_act = (int) tg->vec_dot_type;
+    f.up_act = (int) tu->vec_dot_type;
     f.d_act = (int) td->vec_dot_type;
     f.n_embd = n_embd;
     f.n_ff = n_ff;
@@ -127,6 +130,11 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
     f.tail = gu_type == GGML_TYPE_NVFP4 ? kNvfp4Tail : 0;
     f.bytes += f.tail;
     f.act_bytes = ggml_row_size(tg->vec_dot_type, n_embd);
+    f.up_act_off = 0;
+    if (f.up_act != f.gu_act) {
+        f.up_act_off = (f.act_bytes + 31) & ~size_t{31};
+        f.act_bytes = f.up_act_off + ggml_row_size(tu->vec_dot_type, n_embd);
+    }
     f.h_bytes = ggml_row_size(td->vec_dot_type, n_ff);
     if (f.act_bytes > kNativeActBytes || f.h_bytes > kNativeHBytes) {
         err = "native experts: activation larger than the pool's buffers";
@@ -135,17 +143,19 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
     return true;
 }
 
-void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
+static void quantize_input(int type, int64_t n, const float* x, void* dst) {
     static const bool avx512 = cpu_avx512_ok();
-    if (f.gu_act == GGML_TYPE_Q8_K) {   // ggml's reference quantizer is scalar
-        if (avx512) {
-            quantize_q8_K_avx512(x, dst, f.n_embd);
-            return;
-        }
-        quantize_q8_K_avx2(x, dst, f.n_embd);   // the engine runs on AVX2 CPUs at least
-        return;
+    if (type == GGML_TYPE_Q8_K) {
+        if (avx512) quantize_q8_K_avx512(x, dst, n);
+        else quantize_q8_K_avx2(x, dst, n);
+    } else {
+        traits(type)->from_float(x, dst, n);
     }
-    traits(f.gu_act)->from_float(x, dst, f.n_embd);
+}
+
+void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
+    quantize_input(f.gu_act, f.n_embd, x, dst);
+    if (f.up_act_off) quantize_input(f.up_act, f.n_embd, x, static_cast<uint8_t*>(dst) + f.up_act_off);
 }
 
 void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
@@ -162,7 +172,7 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
     static const bool avx2 = cpu_avx2_ok();
     static const bool cpu512 = avx512;
     if (f.up_type != f.gu_type) {   // gate and up of two types: each half on its type's row kernel
-        if (f.swiglu_limit <= 0.f && f.tail == 0) {
+        if (f.up_act_off == 0 && f.swiglu_limit <= 0.f && f.tail == 0) {
             if (avx512 && iq512_supported(f.gu_type) && iq512_supported(f.up_type)) {
                 gu_rows_mixed(iq512_rows, f, blob, act, nt, ff, r0, r1);
                 return;

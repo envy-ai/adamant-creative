@@ -119,6 +119,10 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
     }
     else if (a == "--suffix-draft") o.suffix_draft = std::max(0, std::atoi(args.next("--suffix-draft")));
     else if (a == "--mtp-max-t") o.mtp_max_t = std::max(0, std::atoi(args.next("--mtp-max-t")));
+    else if (a == "--extract-control-vector") {
+        o.cvec_extract = ControlVectorFiles{args.next(a.c_str()), args.next(a.c_str()), args.next(a.c_str())};
+        o.generates = false;
+    }
     else if (a == "--control-vector") o.cvec_files.push_back({args.next("--control-vector"), 1.0f});
     else if (a == "--control-vector-scaled") {
         // FILE:SCALE, comma-separated; the LAST colon splits
@@ -139,6 +143,7 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
         o.cvec_first = std::atoi(args.next("--control-vector-layer-range"));
         o.cvec_last = std::atoi(args.next("--control-vector-layer-range"));
     }
+    else if (a == "--cvec-decode-only") o.cvec_decode_only = true;
     else if (a == "--cvec-mode") {
         const std::string m = args.next("--cvec-mode");
         if (m == "project") o.cvec_mode = 0;
@@ -189,6 +194,11 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
 }
 
 std::optional<int> finish_flags(Options& o) {
+    if (o.cvec_extract && (o.serve || o.batch > 0 || o.graph_only || o.gpu_plan || !o.tokens.empty() ||
+                          !o.cvec_files.empty() || (o.prefill_given && o.prefill_chunk <= 0))) {
+        basalt::log::error("basalt", "--extract-control-vector requires offline prefill with unsteered prompts from files");
+        return 2;
+    }
     if (o.resident_budget_given) {   // the resident mode with a RAM budget
         o.mmap_experts = o.resident_cpu_experts = o.resident_pin = true;
         o.resident_headroom = 0;

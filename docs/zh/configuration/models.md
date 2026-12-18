@@ -22,7 +22,7 @@
 - `server`：整个服务器共享：`host`、`port`、`allowed-host`、`cors-origin`、`image-url-host`、`image-dir`、
   `image-remote-only`、`lazy`、`open`、`debug`、`request-lines`。
 - 条目接受引擎标志以及这些服务器选项：`gpu`、`vision`、`parallel`、`slot-full-context`、`idle-sleep`、
-  `idle-unload`、`min-free-vram-mib`、`fit-max-tokens`、`grammar`、推理相关设置和采样默认值。
+  `idle-unload`、`min-free-vram-mib`、`fit-max-tokens`、`grammar`、`chat-template`、推理相关设置和采样默认值。
 - `version` 是 `2`。旧形状的文件（没有 `models`）会被拒绝。
 - 命令行对每个模型都优先。
 

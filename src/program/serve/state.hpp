@@ -90,8 +90,15 @@ public:
     virtual int init_after_input() = 0;
     virtual void after_input_start() {}
     virtual void print_info() = 0;   // the INFO line
+    virtual bool supports_generation_guards() const { return false; }
     virtual bool supports_logprobs() const { return false; }
+    virtual bool supports_raw_logit() const { return false; }
+    virtual bool supports_decision_scores() const { return false; }
     virtual bool supports_prefix_pin() const { return false; }
+    bool supports_decision_prefix_pin() const {
+        return supports_decision_scores() &&
+            (supports_prefix_pin() || (o.batch > 0 && o.prompt_cache >= 3 && slot0_solo()));
+    }
     virtual void at_exit() {}
     /// The pack's tokenizer rule, set before the input starts.
     basalt::model::ModelAdapter::PreTokenizer pre_{};
@@ -193,6 +200,9 @@ public:
         int32_t x = 0;                 ///< the token the next window feeds (not yet in the slot's state)
         int64_t p = 0;                 ///< its position
         int64_t produced = 0, max_new = 0;
+        int logprobs = -1;
+        std::vector<int64_t> score_ids;
+        bool score_logprobs = false;
         Clock::time_point t0;
         // the slot's own conversation cache: the tokens its sessions hold (the prompt, then every token a window
         // fed).  Kept when the request ends (`cached`), so the next turn of that conversation continues from it
@@ -202,6 +212,7 @@ public:
         double idle_busy = 0;          ///< the busy clock (busy_now) when it last became idle holding `ids`
         double park_noted = -1;        ///< the idle_busy whose stay in VRAM for want of RAM was logged
         bool cvec = true;              ///< the control vector setting `ids` were read with
+        int64_t cvec_from = -1;        ///< first generated position to steer in decode-only mode
         std::vector<ImgKey> imgs;      ///< the pictures in `ids`: a later request reuses them only with the same ones
         // the checkpoint its prompt read took at the last turn boundary (the history before the new turn's header): a
         // client's next turn renders the history again without this reply's thinking, so it matches the slot's

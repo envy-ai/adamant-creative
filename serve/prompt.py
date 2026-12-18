@@ -62,13 +62,20 @@ class PromptText:
         self.max_new: int | None = None   # the answer cap the engine settled on
         self._ids: list[int] | None = None
 
-    def tokenize(self, *, joined_tail: bool = False) -> list[int]:
+    @staticmethod
+    def encode_text(tokenizer, text: str, plain=(), session=None) -> list[int]:
+        cached = getattr(tokenizer, "encode_cached", None) if session is not None else None
+        if cached is not None:
+            return cached(text, session.encode_plain, parse_special=True, plain=plain)
+        return tokenizer.encode(text, parse_special=True, plain=plain) if plain \
+            else tokenizer.encode(text, parse_special=True)
+
+    def tokenize(self, *, joined_tail: bool = False, session=None) -> list[int]:
         """Encode without settling the prompt count. GENT tokenizes the full text in one call."""
         text = self.text if joined_tail else self.body
-        ids = self.tok.encode(text, parse_special=True, plain=self.plain) if self.plain \
-            else self.tok.encode(text, parse_special=True)
+        ids = self.encode_text(self.tok, text, self.plain, session)
         if self.tail and not joined_tail:
-            ids = ids + self.tok.encode(self.tail, parse_special=True)
+            ids = ids + self.encode_text(self.tok, self.tail, session=session)
         return ids
 
     def ids(self) -> list[int]:

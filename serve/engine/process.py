@@ -10,6 +10,8 @@ Protocol (one line each):
     The slot and batch forms are SGENT and BGENT; the server uses only GENT.
   * batch slots: `BGEN <slot> ...` -> `BADM <slot> <continues>`, `BT <slot> <id>`, `BDONE <slot> ...`;
     `BSTOP <slot>`; `BYIELD <slot>` makes a long prompt read give way (answered by `YIELDED <slot> <n>`).
+    A scored admission may emit `TL <id> <logprob> ...` before BADM. Each scored slot token uses
+    `BTL <slot> <id> <logprob> ...`.
   * solo in a slot (INFO solo_any_slot=1): `SGEN <slot> <max_new> [k=v ...] <ids>` (SGENI with embeddings) is a GEN on
     that slot's own state, answered like a GEN.
   * `VRAM [mib]` -> `VRAM k=v ...`; `QUIT` ends the engine.
@@ -32,7 +34,8 @@ from pathlib import Path
 
 from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY, engine_key as grammar_key
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, engine_key as bias_key
-from serve.api.logprobs import parse_sample
+from serve.engine.guards import GUARD_KEY, GUARD_PROGRESS
+from serve.api.logprobs import SLOP_RAW_KEY, parse_sample
 from serve.api.prefix import REQUEST_KEY as PREFIX_KEY, supported as prefix_supported
 from serve.engine import lifeline, suspend
 from serve.engine.flags import flag_value
@@ -108,8 +111,8 @@ def relay_auto_flags(line: str) -> bool:
 
 # First words of the stdout lines the server reads (or knowingly ignores); any other line is the engine talking to
 # its log, such as a device-side trap message.
-PROTOCOL_LINES = (AUTO_FLAGS, "INFO ", "READY", "T ", "TL ", "PP ", "PL ", "PT ", "RESUME ", "REUSED ", "DONE", "ERR", "BADM ",
-                  "BT ", "BDONE ", "YIELDED ", "VRAM ", "ENC ")
+PROTOCOL_LINES = (AUTO_FLAGS, "INFO ", "READY", "T ", "TL ", "GUARD ", "SCORE ", "PP ", "PL ", "PT ", "RESUME ", "REUSED ", "DONE", "ERR", "BADM ",
+                  "BT ", "BTL ", "BSCORE ", "BDONE ", "YIELDED ", "VRAM ", "ENC ")
 
 
 def log_unparsed(line: str, log) -> None:
@@ -146,15 +149,26 @@ def pump_lines(stream, sink) -> None:
 
 REQUEST_LINES = False    # --request-lines: echo the engine's per-request summary on stdout
 PENALTY_LAST_N_DEFAULT = 64  # the penalty window of a request that sets a penalty but no penalty_last_n
+SCORE_IDS = object()
+SCORE_LOGPROBS = object()
 
 
 def _number(v) -> bool:
     return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def _decision_scores(values):
+    try:
+        return tuple(float(value) for value in values)
+    except ValueError:
+        raise EngineError("malformed decision score reply") from None
+
+
 # Engine lines for an unrecoverable verifier: the process may stay alive and print DONE, but must take no more requests.
 FATAL_PREFIXES = ("ERR verify: timed out at layer ", "ERR verify batch: timed out at layer ",
                   "ERR verify: an earlier window never finished", "ERR verify batch: an earlier window never finished")
 # Engine ERR texts that are the request's fault (a 400); any other ERR of a request is an engine failure (a 500).
-REQUEST_ERRS = ("prompt (", "bad request:", "sampling ", "logit_bias:", "logprobs:", "grammar:", "ppl:",
+REQUEST_ERRS = ("prompt (", "bad request:", "sampling ", "logit_bias:", "logprobs:", "score_ids:", "grammar:", "ppl:",
                 "a token id is outside the vocabulary", "this engine was started without --vision",
                 "the prompt cannot end in an image")
 
@@ -413,7 +427,7 @@ class ProcessEngine:
                 except OSError:
                     pass
                 break                                   # publish EOF, never the trailing DONE
-            if line.startswith(("BT ", "BDONE ")) and slot_q:   # a batch slot's own lines (BT <slot> <id> [<id> ..])
+            if line.startswith(("BT ", "BTL ", "BSCORE ", "BDONE ")) and slot_q:
                 try:
                     slot_q[int(line.split()[1])].put(line)
                     continue
@@ -691,8 +705,17 @@ class ProcessEngine:
             keys += " relax=0"
         elif _number(rd):
             keys += f" relax={float(rd)!r}"
-        if sampling.get("logprobs") is True:
+        if GUARD_KEY in sampling:
+            keys += " guard=1 logprobs=20"
+        elif sampling.get("logprobs") is True:
             keys += f" logprobs={sampling.get('top_logprobs', 0)}"
+        elif sampling.get(SLOP_RAW_KEY) is True:
+            keys += " logprobs=0"
+        if sampling.get(SLOP_RAW_KEY) is True:
+            keys += " raw_logit=1"
+        for key, name in ((SCORE_IDS, "score_ids"), (SCORE_LOGPROBS, "score_logprobs")):
+            if key in sampling:
+                keys += f" {name}=" + ",".join(str(token) for token in sampling[key])
         pin = sampling.get(PREFIX_KEY)
         if pin is not None:
             keys += f" pin={pin}"
@@ -714,7 +737,8 @@ class ProcessEngine:
             raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
 
     def _control(self, cancel, on_token, stop_when=None, idle=None):
-        """Read the control lines of a GEN/BGEN, yielding None as heartbeat and False per token (on_token gets the id).
+        """Read the control lines of a GEN/BGEN, yielding None as heartbeat and False per token.
+        on_token gets the token ID or the scored sample.
         Ends at DONE (solo) or BADM; `stop_when()` true sends STOP once. `idle()` runs whenever no line came for
         0.5 s: a prompt read beside the slots' windows sends no progress line."""
         stopped = False
@@ -736,12 +760,14 @@ class ProcessEngine:
             beat = time.monotonic()
             if line is None:
                 raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})")
-            if line.startswith("T "):
-                on_token(int(line[2:]))
+            if line.startswith(("T ", "TL ")):
+                on_token(parse_sample(line) if line.startswith("TL ") else int(line[2:]))
                 if not stopped and (cancel.is_set() or (stop_when is not None and stop_when())):
                     self._send("STOP")
                     stopped = True
                 yield False                              # a token (not a heartbeat)
+            elif line.startswith("SCORE "):
+                yield _decision_scores(line.split()[1:])
             elif line.startswith("PP "):
                 f = line.split()
                 if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
@@ -819,9 +845,10 @@ class ProcessEngine:
                 if line is None:
                     tail.clear()
                     return "gone", None
-                if line.startswith("BT "):
+                if line.startswith(("BT ", "BTL ")):
                     try:
-                        tail.extend(int(x) for x in line.split()[2:])
+                        fields = line.split()
+                        tail.extend(int(x) for x in (fields[2:3] if fields[0] == "BTL" else fields[2:]))
                     except ValueError:
                         tail.clear()
                 if line.startswith("BDONE "):
@@ -975,12 +1002,20 @@ class ProcessEngine:
         to a much shorter waiting one (BYIELD). An early-leaving consumer is STOPped/BSTOPped and drained."""
         if not self.alive():
             raise EngineDied("the engine is unavailable; this request was not sent")
+        if (sampling or {}).get(SLOP_RAW_KEY) is True:
+            raise ValueError("raw logits are unavailable in this engine configuration")
         self.progress = None
         self._reset_windows()
         keys = self.sampling_keys(sampling or {})
+        scoring = SCORE_IDS in (sampling or {}) or SCORE_LOGPROBS in (sampling or {})
+        token_logprobs = bool(sampling and sampling.get("logprobs") is True)
         out: list[int] = []
-        pending: list[int] = []
+        pending: list[int | dict] = []
         prompt, left = list(ids), int(max_new)
+
+        def remember(token):
+            out.append(token["id"] if isinstance(token, dict) else token)
+            return token
 
         def gen_keys() -> str:      # a run that continues after tokens were generated tells the grammar where the prompt ends
             return keys + (f" gprompt={len(ids)}" if out and " grammar=" in keys else "")
@@ -1010,7 +1045,8 @@ class ProcessEngine:
                     # would copy its conversation into slot 0 over the one that slot holds) and a lone request is a
                     # batch of one.
                     any_slot = bool(self.info.get("solo_any_slot"))
-                    alone = not any(self.slot_busy) and self.waiting == 0 and (any_slot or not self.info.get("slot0_solo"))
+                    alone = (not token_logprobs and not any(self.slot_busy) and self.waiting == 0
+                             and (any_slot or not self.info.get("slot0_solo")))
                     if alone and left > 1 and any_slot:
                         solo_slot = self.pick_slot(prompt)       # the slot holding the longest start, else a free one
                         if solo_slot is None:
@@ -1036,9 +1072,7 @@ class ProcessEngine:
                             return self.waiting > 0
                     for x in self._control(cancel, pending.append, stop_when=others):
                         while pending:
-                            t = pending.pop(0)
-                            out.append(t)
-                            yield t
+                            yield remember(pending.pop(0))
                         if x is None:                       # heartbeat
                             if (not yield_sent and not out and not embeddings and yields < self.YIELDS_MAX and
                                     self._shorter_waiting(len(prompt), 2 if solo_slot is None else 1)):
@@ -1054,9 +1088,7 @@ class ProcessEngine:
                     phase = "none"                          # DONE was read
                     self._note_first_reused(first, last0)
                     while pending:
-                        t = pending.pop(0)
-                        out.append(t)
-                        yield t
+                        yield remember(pending.pop(0))
                     if self._yielded is not None and reserved is not None and self._yielded[0] == reserved:
                         slot, reserved = reserved, None     # gave way: the read continues in that slot
                     elif reserved is not None:              # did not give way: release the slot
@@ -1124,6 +1156,7 @@ class ProcessEngine:
                     self._ctl_mode, self._ctl_result, self._yielded = "batch", None, None
                     self._ctl_erred = False
                     asked = False
+                    scored = False
 
                     def ask_yield():    # a shorter request waits: the read gives way at its next chunk boundary
                         nonlocal asked
@@ -1133,25 +1166,28 @@ class ProcessEngine:
                             asked = True
                     for x in self._control(cancel, pending.append, idle=ask_yield):
                         while pending:
-                            t = pending.pop(0)
-                            out.append(t)
-                            yield t
+                            yield remember(pending.pop(0))
                         if x is None:
                             ask_yield()
                             yield None
+                        elif isinstance(x, tuple):
+                            if not scoring:
+                                raise EngineError("unexpected decision score reply")
+                            scored = True
+                            yield x
                     self._note_first_reused(first, last0)
                     cont = bool(self._ctl_result and self._ctl_result[1])
                     phase = "slot" if cont else "none"
                     while pending:
-                        t = pending.pop(0)
-                        out.append(t)
-                        yield t
+                        yield remember(pending.pop(0))
                     if not cont and self._yielded is not None and self._yielded[0] == slot and not cancel.is_set():
                         continue                            # gave way: retry after the shorter request
                     break
                 self.ctl.release()
                 holding = False
                 if not cont:
+                    if scored and slot == 0 and self.info.get("slot0_solo"):
+                        self.slot_held[slot] = list(prompt)
                     return
                 notok = bool(self._ctl_result and len(self._ctl_result) > 2 and self._ctl_result[2])
                 gen0 = len(out) if notok else len(out) - 1  # the admission's token, if any; the slot feeds it first
@@ -1168,20 +1204,27 @@ class ProcessEngine:
                     if line is None:
                         phase = "none"
                         raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})")
-                    if line.startswith("BT "):
-                        self._count_window(len(line.split()) - 2)
-                        for t in (int(x) for x in line.split()[2:]):    # a window's tokens for this slot, in order
-                            out.append(t)
+                    if line.startswith(("BT ", "BTL ")):
+                        tokens = [parse_sample(line)] if line.startswith("BTL ") else [int(x) for x in line.split()[2:]]
+                        self._count_window(len(tokens))
+                        for t in tokens:
+                            remember(t)
                             if cancel.is_set():
                                 if not stop_sent:
                                     self._send(f"BSTOP {slot}")
                                     stop_sent = True
                                 continue
                             yield t
-                        if not going_solo and not stop_sent and not cancel.is_set() and \
+                        if not token_logprobs and not going_solo and not stop_sent and not cancel.is_set() and \
                                 self._may_go_solo(int(max_new) - len(out), solo_again, embeddings):
                             self._send(f"BSTOP {slot}")         # alone now: continue solo
                             going_solo = True
+                    elif line.startswith("BSCORE "):
+                        if not scoring:
+                            raise EngineError("unexpected batch decision score reply")
+                        if not cancel.is_set():
+                            scored = True
+                            yield _decision_scores(line.split()[2:])
                     elif line.startswith("BDONE "):
                         phase = "none"
                         f = line.split()
@@ -1189,6 +1232,8 @@ class ProcessEngine:
                         self._bdone_last(f)
                         # the slot holds the prompt and every token fed (all but the last)
                         self.slot_held[slot] = list(prompt) + out[gen0:-1] if len(out) > gen0 else []
+                        if scored and f[3] == "length":
+                            self.slot_held[slot] = list(prompt)
                         again = (going_solo and f[3:4] == ["cancel"] and not cancel.is_set() and len(out) < int(max_new)
                                  and not (out and out[-1] in self.eos_ids()))
                         self._carry_run(carry, first, last0, not again)
@@ -1280,12 +1325,42 @@ class ProcessEngine:
             return best
         return min(free, key=lambda b: (bool(self.slot_held[b]), self.slot_used[b]))
 
+    def score_options(self, prompt, options, pin, cancel, *, logprobs=False):
+        """Evaluate one row and consume its DONE before releasing the engine."""
+        sampling = {SCORE_LOGPROBS if logprobs else SCORE_IDS: options}
+        if pin:
+            sampling[PREFIX_KEY] = pin
+        scores = None
+        last = self.last
+        for result in self.generate(prompt, 1, sampling, cancel):
+            if result is None:
+                continue
+            if scores is not None or not isinstance(result, tuple):
+                raise EngineError("unexpected decision score reply")
+            scores = result
+        if cancel.is_set():
+            return None
+        if scores is None or len(scores) != len(options) or self.last is last or self.last["generated"] != 0:
+            raise EngineError("the engine did not complete the decision")
+        if logprobs:
+            valid = all(math.isfinite(value) and value <= 0 for value in scores)
+        else:
+            valid = all(0 <= value <= 1 for value in scores) and math.isclose(sum(scores), 1.0, abs_tol=1e-8)
+        if not valid:
+            raise EngineError("invalid decision score reply")
+        return scores
+
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
         """Yield token IDs or scored samples, and None as a 10 s heartbeat. An early-leaving consumer or
         `cancel` makes the engine STOP."""
         if not self.alive():
             raise EngineDied("the engine is unavailable; this request was not sent")
-        if sampling and PREFIX_KEY in sampling and (embeddings or not prefix_supported(self)):
+        if (sampling or {}).get(SLOP_RAW_KEY) is True and (
+            self.info.get("raw_logit") != 1 or getattr(self, "batch", 0)
+        ):
+            raise ValueError("raw logits are unavailable in this engine configuration")
+        decision_pin = sampling and SCORE_LOGPROBS in sampling and self.info.get("decision_prefix_pin") == 1
+        if sampling and PREFIX_KEY in sampling and (embeddings or not (decision_pin or prefix_supported(self))):
             sampling = {k: v for k, v in sampling.items() if k is not PREFIX_KEY}
             print("[server] warning: strata_prefix ignored: engine configuration", flush=True)
         text = ids if isinstance(ids, PromptText) else None
@@ -1295,6 +1370,16 @@ class ProcessEngine:
         if getattr(self, "batch", 0):
             yield from self.generate_batched(ids, max_new, sampling, cancel, embeddings)
             return
+        if GUARD_KEY in (sampling or {}):
+            with sampling[GUARD_KEY] as guard:
+                yield from self._generate_single(ids, max_new, sampling, cancel, embeddings, text, guard)
+        else:
+            yield from self._generate_single(ids, max_new, sampling, cancel, embeddings, text, None)
+
+    def _generate_single(self, ids, max_new, sampling, cancel, embeddings, text, guard):
+        raw_expected = (sampling or {}).get(SLOP_RAW_KEY) is True
+        pending = None
+        last_guard_output = time.monotonic()
         self.progress = None
         self.prefill_tok_s_mean = None
         head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})} {embeddings}" if embeddings else \
@@ -1347,7 +1432,41 @@ class ProcessEngine:
                     allow = silence
                     if cancel.is_set():
                         return
-                    yield parse_sample(line) if line.startswith("TL ") else int(line[2:])
+                    if raw_expected and not line.startswith("TL "):
+                        raise EngineError("expected raw logit for scored token")
+                    if guard is None:
+                        yield parse_sample(line, raw_expected=raw_expected) if line.startswith("TL ") else int(line[2:])
+                    elif pending is not None or not line.startswith("TL "):
+                        raise EngineError("expected a single scored guard token")
+                    else:
+                        pending = parse_sample(line, raw_expected=raw_expected)
+                elif line.startswith("GUARD "):
+                    if guard is None or pending is None:
+                        raise EngineError("unexpected generation guard checkpoint")
+                    _, remaining, eos = line.split()
+                    reply, approved = guard.step(pending, int(remaining), bool(int(eos)))
+                    pending = None
+                    if cancel.is_set():
+                        return
+                    self._send(reply)
+                    # Only a completed guard step proves that generation is advancing.
+                    if approved:
+                        last_guard_output = heard
+                    elif heard - last_guard_output >= 2.0:
+                        last_guard_output = heard
+                        yield GUARD_PROGRESS
+                    for item in approved:
+                        if sampling.get("logprobs") is True or raw_expected:
+                            yield {**item, "top": item["top"][:sampling.get("top_logprobs", 0)]}
+                        else:
+                            yield item["id"]
+                elif line.startswith("SCORE "):
+                    allow = silence
+                    if cancel.is_set():
+                        return
+                    if SCORE_IDS not in (sampling or {}) and SCORE_LOGPROBS not in (sampling or {}):
+                        raise EngineError("unexpected decision score reply")
+                    yield _decision_scores(line.split()[1:])
                 elif line.startswith("PT ") and text is not None:   # the engine tokenized the text
                     f = line.split()
                     if len(f) >= 3 and f[1].isdigit() and f[2].lstrip("-").isdigit():
@@ -1379,6 +1498,8 @@ class ProcessEngine:
                 elif line.startswith("DONE"):
                     self._parse_done(line)
                     done = True
+                    if guard is not None and not guard.done and self.last["finish"] != "cancel":
+                        raise EngineError("generation ended without a guard decision")
                     return
                 elif line.startswith("ERR"):
                     done = True

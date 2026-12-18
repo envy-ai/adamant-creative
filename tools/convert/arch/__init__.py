@@ -22,6 +22,7 @@ class Arch:
     # only the vision projector section (vision/mmproj), written when --mmproj is given
     mmproj_only = False
     projector_type = ""
+    verbatim_gguf = False
     # the model's sampling defaults, for a GGUF that does not carry them (llama.cpp's general.sampling.* keys)
     sampling_kv: dict = {}
 
@@ -56,5 +57,5 @@ def register(arch: Arch, *names: str) -> None:
 
 def for_architecture(name) -> Arch:
     """The rules for `general.architecture`; an architecture without its own entry is converted as Flash-Next."""
-    from . import qwen4exp  # noqa: F401  (registers itself)
+    from . import qwen35moe, qwen4exp  # noqa: F401  (register themselves)
     return REGISTRY.get(name) or REGISTRY["qwen4exp"]

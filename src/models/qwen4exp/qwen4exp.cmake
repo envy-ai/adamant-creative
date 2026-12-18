@@ -44,6 +44,7 @@ add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/qsa_prompt_attn.cu
   src/models/qwen4exp/kernels/fused_gdn.cu
   src/models/qwen4exp/kernels/qsa_select.cu
+  src/models/qwen4exp/kernels/qsa_select_wide.cu
   src/models/qwen4exp/kernels/verify_kernels.cu
   src/models/qwen4exp/kernels/dense_tc.cu
   src/models/qwen4exp/kernels/qsa_mid.cu
@@ -100,6 +101,7 @@ add_library(model_qwen4exp_engine STATIC src/models/qwen4exp/decode/layer.cpp sr
   src/models/qwen4exp/decode/mtp/batching.cpp
   src/models/qwen4exp/conversation/conversation_snapshot.cpp
   src/models/qwen4exp/conversation/conversation_state.cpp
+  src/models/qwen4exp/conversation/decode_rollback.cpp
  
  
   src/core/staged_copy.cpp)

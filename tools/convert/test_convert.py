@@ -278,6 +278,42 @@ class ConvertTest(unittest.TestCase):
             off += blob * N_EXPERT
         self.assertEqual(off, len(out))
 
+    def test_qwen4_keeps_q4_k_experts_and_omits_the_trailing_draft_block(self):
+        g = GGUFWriter()
+        g.add("general.architecture", "qwen4exp")
+        g.add("qwen4exp.block_count", 2, "u32")
+        g.add("qwen4exp.nextn_predict_layers", 1, "u32")
+        g.add("qwen4exp.attention.compress_ratios", [0, 4], "array:u32")
+        g.add("qwen4exp.attention.recurrent_layers", [True, False], "array:bool")
+        projection_bytes = 2 * 144
+        raw = []
+        for layer in range(2):
+            g.add_f32(f"blk.{layer}.ffn_gate_inp.weight", self.router)
+            for role_index, role in enumerate(("gate", "up", "down")):
+                data = bytes([1 + 3 * layer + role_index]) * (projection_bytes * N_EXPERT)
+                g.add_raw(f"blk.{layer}.ffn_{role}_exps.weight", [256, 2, N_EXPERT], "Q4_K", data)
+                if layer == 0:
+                    raw.append(data)
+        g.add_f32("blk.1.nextn.eh_proj.weight", self.attn)
+        path = g.write(self.t / "with-draft.gguf")
+
+        convert.convert(self.args(gguf=[str(path)], no_vision=True))
+        pack = self.model()
+        self.assertEqual(pack.read("experts.layout").decode().splitlines()[1:], [f"0 12 12 0 {3 * projection_bytes}"])
+        experts = b"".join(
+            b"".join(tensor[expert * projection_bytes:(expert + 1) * projection_bytes] for tensor in raw)
+            for expert in range(N_EXPERT)
+        )
+        self.assertEqual(pack.read("experts"), experts)
+        meta = json.loads(pack.read("meta"))
+        kv = meta["gguf_kv"]
+        self.assertEqual(kv["qwen4exp.block_count"], 1)
+        self.assertEqual(kv["qwen4exp.nextn_predict_layers"], 0)
+        self.assertEqual(kv["qwen4exp.attention.compress_ratios"], [0])
+        self.assertEqual(kv["qwen4exp.attention.recurrent_layers"], [True])
+        self.assertNotIn("blk.1.nextn.eh_proj.weight", meta["tensors"])
+        self.assertIsNone(meta["mtp"])
+
     def test_gate_up_of_two_types_write_a_v7_layout(self):
         g = GGUFWriter()
         rng = np.random.default_rng(1)

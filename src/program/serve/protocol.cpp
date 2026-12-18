@@ -105,14 +105,17 @@ int Runtime::init_protocol() {
         if (basalt::core::read_range(model_file.range("tokenizer/vocab.json"), vj, terr) &&
             basalt::core::read_range(model_file.range("tokenizer/merges.txt"), mj, terr) &&
             basalt::core::read_range(model_file.range("tokenizer/token_type.json"), tj, terr) &&
-            basalt::core::read_range(model_file.range("tokenizer/tokenizer.json"), cj, terr) &&
-            std::string_view((const char*) cj.data(), cj.size()).find("\"pre\": \"" + std::string(pre_.name) + "\"") != std::string_view::npos) {
+            basalt::core::read_range(model_file.range("tokenizer/tokenizer.json"), cj, terr)) {
+            const std::string_view cfg((const char*) cj.data(), cj.size());
+            const bool qwen4 = std::string_view(pre_.name) == "qwen35" && cfg.find("\"pre\": \"qwen4\"") != cfg.npos;
+            const bool supported = qwen4 || cfg.find("\"pre\": \"" + std::string(pre_.name) + "\"") != cfg.npos;
             text_tokenizer.set_pretokenize(pre_.split);
-            if (text_tokenizer.load(std::string_view((const char*) vj.data(), vj.size()),
+            text_tokenizer.set_ignore_merges(qwen4);
+            if (supported && text_tokenizer.load(std::string_view((const char*) vj.data(), vj.size()),
                                     std::string_view((const char*) mj.data(), mj.size()),
                                     std::string_view((const char*) tj.data(), tj.size()), terr))
                 text_tokenizer_note.clear();
-            else
+            else if (supported)
                 text_tokenizer_note = terr;
         }
     }
@@ -256,7 +259,11 @@ int Runtime::init_protocol() {
 
 int Runtime::announce() {
     print_info();
+    if (supports_generation_guards()) std::printf("INFO generation_guards=1\nINFO guard_token_prefix=1\n");
     std::printf("INFO logprobs=%d\n", supports_logprobs() ? 1 : 0);
+    std::printf("INFO raw_logit=%d\n", supports_raw_logit() ? 1 : 0);
+    std::printf("INFO decision_scores=%d\n", supports_decision_scores() ? 1 : 0);
+    std::printf("INFO decision_prefix_pin=%d\n", supports_decision_prefix_pin() ? 1 : 0);
     std::printf("INFO prefix_pin=%d\n", supports_prefix_pin() ? 1 : 0);
     {
         std::string ends;

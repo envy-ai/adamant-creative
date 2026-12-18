@@ -1,5 +1,7 @@
 # Models
 
+[简体中文](../zh/models/index.md)
+
 A model is one `.basalt` file. The server reads the architecture from the file and picks the chat format, tool syntax and thinking
 switch. Several entries can share one address ([router](../configuration/models.md)). What the model supports:
 
@@ -22,6 +24,9 @@ switch. Several entries can share one address ([router](../configuration/models.
 | `basalt-bench --quality` | yes |
 | Guide | [guide](qwen38-flash-next.md) |
 | Precision | [precision](../precision/qwen38-flash-next.md) |
+
+[Qwen4-35B-A3B](qwen4-35b-a3b.md) uses the same architecture ID with its own geometry. The guide covers
+conversion and serving for the text-only Heretic Q6_K GGUF.
 
 The adapter registry in `src/models/builtin.cpp` is the list of architectures the engine can run; a model's own code lives in
 `src/models/<model>` ([adding a model](../adding-a-model.md)).

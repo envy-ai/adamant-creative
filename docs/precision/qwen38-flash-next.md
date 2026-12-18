@@ -37,9 +37,10 @@ build. Geometry: 2560 hidden, 4 hyper-connection streams, 48 layers (36 GDN, 12 
 
 Decode activations are int8 (q8_1) into every quantized matmul. The hc read stays fp32 (llama.cpp quantizes it to Q8_0).
 
-The n-gram table the gather reads is the IQ4_NL table the download ships, unless `--ple-gguf` names another GGUF: a separate Q8_0
-table then serves the gather, so the rows read are 8-bit rather than 4.5-bit while the rows of the pack are not read at all. A Q5_0 or
-a BF16 table reads there too; a BF16 row widens to f32 exactly, so the gather is the checkpoint's own values with no table rounding.
+The n-gram gather reads the table in the model pack, or the table in the GGUF selected by `--ple-gguf`. Supported table formats are
+IQ4_NL, Q4_1, Q5_0, Q8_0 and BF16. Direct and RAM modes use the same dequantizer on the stored row bytes. A Q4_1 row is 100 bytes:
+five blocks of 32 values, each with an fp16 scale and minimum. The gather reconstructs each value in fp32 as
+`scale * code + minimum`. A BF16 row widens to fp32 exactly, preserving the stored values.
 
 ### Expert tiers
 
@@ -156,6 +157,7 @@ sequence, and its output does not depend on the window width either.
 
 ## Request grammar
 
+- **[Token prefixes](../generation-guards.md#triggered-word-beginnings)** restrict one sampled row after any forced replay. Eligible tokens retain the request's bias. Other tokens receive negative infinity. The sampler restores the request bias for subsequent rows. Reported token log probabilities use the original logits. Model weights, accumulation and cache precision stay unchanged.
 - **Grammar** is checked after each window. The first refused token is redrawn under the grammar mask, and the window ends there. The
   prompt is not constrained. Tool-call grammars start at the call opener. Relaxed drafting is off for a request with a grammar.
 
@@ -227,3 +229,7 @@ Quality gate (100 chunks, 400 W + 180 W, int8 KV, both flags together) and prose
 
 The flags' speed comes from fewer misses, so it grows with the share
 of experts outside VRAM, and so does the error. The bare defaults are not measured.
+
+## Decode-only control vectors
+
+With `--cvec-decode-only`, the residual addition or projection starts when the first generated token is fed back into the model. The full prompt, including the token that produces the first prediction, runs without steering. Prompt checkpoints can be reused for steered and unsteered requests in this mode. The cache discards steered state before reusing those tokens as a later prompt. Disk snapshots for this mode have a separate identity.

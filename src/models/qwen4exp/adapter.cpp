@@ -1,6 +1,7 @@
 // Flash-Next adapter. Decode, prefill and the drafter stay on the engine's own paths (core/verify, prefill,
 // mtp); this adapter owns the architecture guard, the geometry and the side-table/tokenizer descriptions.
 #include "models/qwen4exp/adapter.hpp"
+#include "basalt/program/pretok_qwen35.hpp"
 #include "models/qwen4exp/meta.hpp"
 
 #include "basalt/artifact/gguf_reader.hpp"
@@ -45,7 +46,7 @@ public:
 
     model::TokenizerSpec tokenizer_spec() const override { return {"tokenizer.ggml.tokens", "qwen"}; }
 
-    PreTokenizer pretokenizer() const override { return {"qwen35", tokenizer::pretok_qwen35}; }
+    PreTokenizer pretokenizer() const override { return {"qwen35", program::tokenizer::pretok_qwen35}; }
 
     model::TokenNames token_names() const override {
         return {{"<|endoftext|>", "<|im_end|>"}, "<|im_start|>", "<|image_pad|>"};

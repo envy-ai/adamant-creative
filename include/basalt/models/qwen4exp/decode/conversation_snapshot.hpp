@@ -45,6 +45,9 @@ bool conversation_state_sizes(const ModelGeometry& g, ConversationStateSizes& si
 /// snapshots and their validation all use this: a session saves and restores only the state it owns.
 bool conversation_session_sizes(const ModelGeometry& g, const SessionState& session, ConversationStateSizes& sizes,
                                 std::string& error);
+/// Check the running-state buffers and the moving pooled row before a checkpoint transfer.
+bool conversation_checkpoint_targets(const SessionState& session, const ModelGeometry& g, size_t tokens,
+                                     ConversationStateSizes& sizes, std::string& error);
 bool conversation_checkpoint_validate(const ConversationCheckpoint& checkpoint, const SessionState& session,
                                       const ModelGeometry& g, std::string& error);
 bool conversation_checkpoint_save(ConversationCheckpoint& checkpoint, const SessionState& session,

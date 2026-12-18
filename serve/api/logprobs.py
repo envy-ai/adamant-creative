@@ -9,6 +9,9 @@ from serve.engine.errors import EngineError
 from serve.util.text import ByteTokenizer
 
 
+SLOP_RAW_KEY = object()
+
+
 def requested(req: dict) -> bool:
     enabled = req.get("logprobs", False)
     if not isinstance(enabled, bool):
@@ -23,26 +26,35 @@ def requested(req: dict) -> bool:
 
 
 def check_engine(engine) -> None:
-    if getattr(engine, "batch", 0):
-        raise ValueError("token logprobs require a single serving slot")
     if getattr(engine, "info", {}).get("logprobs") not in (1, "1"):
+        if getattr(engine, "batch", 0):
+            raise ValueError("token logprobs require a single serving slot")
         raise ValueError("token logprobs are unavailable in this engine configuration")
 
 
-def parse_sample(line: str) -> dict:
-    """Read an atomic TL record from the serial generation protocol."""
+def parse_sample(line: str, *, raw_expected: bool = False) -> dict:
+    """Read a scored token from a TL or slot-tagged BTL record."""
     fields = line.split()
     try:
-        token_id, score = int(fields[1]), float(fields[2])
+        start = 2 if fields[0] == "BTL" else 1
+        token_id, score = int(fields[start]), float(fields[start + 1])
+        sample = {"id": token_id, "logprob": score, "top": []}
+        if raw_expected:
+            key, value = fields.pop().split(":")
+            raw_logit = float(value)
+            if key != "raw" or not math.isfinite(raw_logit):
+                raise ValueError("missing or invalid raw logit")
+            sample["raw_logit"] = raw_logit
         top = []
-        for item in fields[3:]:
+        for item in fields[start + 2:]:
             key, value = item.split(":")
             top.append((int(key), float(value)))
         if token_id < 0 or not math.isfinite(score) or any(i < 0 or not math.isfinite(p) for i, p in top):
             raise ValueError("negative token ID or non-finite log probability")
     except (IndexError, ValueError) as exc:
         raise EngineError(f"malformed engine token logprobs: {line[:160]!r}") from exc
-    return {"id": token_id, "logprob": score, "top": top}
+    sample["top"] = top
+    return sample
 
 
 class VisibleLogprobs:
@@ -111,6 +123,10 @@ class VisibleLogprobs:
             record = (self._sample_record(sample) if sample is not None and (begin, finish) == (lo, hi)
                       else {"id": None, "token": text, "bytes": list(text.encode()), "logprob": None,
                             "top_logprobs": []})
+            if record["id"] is not None and "raw_logit" in sample:
+                record["raw_logit"] = sample["raw_logit"]
+            if record["id"] is not None and sample.get("guard_forced"):
+                record["guard_forced"] = True
             yield replace(event, text=text, source_offset=begin, logprob=record)
             cursor = finish
         if cursor != end:

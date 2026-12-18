@@ -55,6 +55,7 @@ class Tokenizer:
         self.pre = pre
         self.token_types = token_types
         self.special_ids = special_ids or {}
+        self._plain_cache_key = object()
         self.ids = {t: i for i, t in enumerate(tokens)}
         if len(self.ids) != len(tokens):
             raise ValueError("vocabulary has duplicate tokens: %d entries, %d unique"
@@ -198,7 +199,8 @@ class Tokenizer:
             if got is None:
                 mapped = "".join(BYTE_TO_UNICODE[b] for b in piece.encode("utf-8"))
                 got = []
-                for tok in self._bpe(mapped):
+                pieces = [mapped] if self.pre == "qwen4" and mapped in self.ids else self._bpe(mapped)
+                for tok in pieces:
                     i = self.ids.get(tok)
                     if i is None:
                         raise KeyError("BPE produced a token outside the vocabulary: %r" % tok)
@@ -208,28 +210,36 @@ class Tokenizer:
             out.extend(got)
         return out
 
-    def _encode_matching(self, text: str, pat, plain=()) -> list[int]:
+    def _encode_matching(self, text: str, pat, plain=(), cache=None) -> list[int]:
         """Encode `text`, emitting literal `pat` matches as single tokens and BPE-ing the rest. The split is on raw
         text; matches inside `plain` spans are left to the text around them."""
+        encode_plain = self._encode_plain
+        if cache is not None:
+            def encode_plain(segment):
+                return cache(self._plain_cache_key, segment, self._encode_plain)
         if pat is None:
-            return self._encode_plain(text)
+            return list(encode_plain(text)) if cache is not None else encode_plain(text)
         out: list[int] = []
         pos = 0
         for m in pat.finditer(text):
             if plain and any(a <= m.start() < b for a, b in plain):
                 continue
             if m.start() > pos:
-                out.extend(self._encode_plain(text[pos:m.start()]))
+                out.extend(encode_plain(text[pos:m.start()]))
             out.append(self.special_tokens[m.group(0)])
             pos = m.end()
         if pos < len(text):
-            out.extend(self._encode_plain(text[pos:]))
+            out.extend(encode_plain(text[pos:]))
         return out
 
     def encode(self, text: str, parse_special: bool = False, plain=()) -> list[int]:
         """Tokenize `text`. `parse_special` governs only type-3 CONTROL literals; type-4 USER_DEFINED ones always match.
         `plain`: (start, end) spans that stay ordinary text even where they spell a literal."""
         return self._encode_matching(text, self._special_re if parse_special else self._always_re, plain)
+
+    def encode_cached(self, text: str, cache, *, parse_special: bool = False, plain=()) -> list[int]:
+        """Reuse exact ordinary segments after finding special literals and ordinary spans."""
+        return self._encode_matching(text, self._special_re if parse_special else self._always_re, plain, cache)
 
     def token_bytes(self, i: int) -> bytes:
         """The raw bytes of one token (a multi-byte character can be split across tokens)."""

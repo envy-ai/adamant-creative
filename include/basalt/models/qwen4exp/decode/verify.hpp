@@ -161,7 +161,7 @@ public:
     bool copy_logits(int t, float* host) const;
     /// Score the chosen IDs in contiguous rows of the last serial window, before the next verifier run.
     bool logprobs(int first, int rows, const int32_t* chosen, int top_k, basalt::kernels::LogprobItem* out,
-                  std::string& err);
+                  std::string& err, float* selected_raw = nullptr);
     int64_t vocab() const { return next_ ? next_->vocab() : n_vocab_; }
     /// The sampling the verify window's head applies (temperature / top_p / top_k / seed).  Set per
     /// request; greedy by default.  The sampling itself runs OUTSIDE the captured graph - its
@@ -182,6 +182,12 @@ public:
     /// clears it.  Applies to this verifier's own sampling only: the drafter never sees it.  Call before set_sampling;
     /// copied to the final stage's device only when it changed.
     bool set_logit_bias(const std::vector<float>& bias, std::string& err);
+    /// Temporarily override the sampler bias with one row's mask, preserving the request's bias.
+    bool set_next_token_bias(const std::vector<float>& bias, std::string& err);
+    void clear_next_token_bias() {
+        sampling_.logit_bias = logit_bias_host_.empty() ? nullptr : logit_bias_device_;
+        if (next_) next_->clear_next_token_bias();
+    }
     /// Draws row `t` of the window just run again, with `bias` (one float per vocabulary entry, -inf bans) in place of
     /// the request's logit_bias; the penalties, the filters and the position's draw are the window's own. `pos0` is the
     /// window's first position; a batch window's row ignores it and draws with its own slot's sampling and position.
@@ -201,6 +207,7 @@ public:
     /// Off: `run` skips the request's head sampling and `out` is the recorded greedy pick.  For windows whose picks are
     /// discarded - a prompt read through windows commits every token - so they cost no sampler launch or sync and
     /// never read a history staged for another position.
+    void set_cvec_rows(int32_t rows) { cvec_rows_ = rows; if (next_) next_->set_cvec_rows(rows); }
     void set_head_sampling(bool on) { head_sampling_ = on; if (next_) next_->set_head_sampling(on); }
     /// Skip exact head scoring below this row for the next window.
     void set_head_from(int t) { head_from_ = t; if (next_) next_->set_head_from(t); }
@@ -441,6 +448,7 @@ private:
     int head_keep() const;
     /// The list length for the next launched window (stream-ordered, written only when it changes).
     void set_head_keep(int keep);
+    bool upload_row_bias(const std::vector<float>& bias);
     /// After a two-stage window: the head again over its columns, every row exact (the plain kernel's bits).
     bool head_exact_again() const;
     bool window_intact(std::string& err);   // after a window's sync: false when a bounded device wait of it timed out
@@ -533,12 +541,14 @@ private:
     const int32_t* hist_d_ = nullptr;   // penalty-history row (set_history); null = no penalties apply
     int hist_len_ = 0;
     int head_from_ = 0;
-    int32_t* h_head_from_ = nullptr; int32_t* m_head_from_ = nullptr;
+    int32_t* h_head_from_ = nullptr; int32_t* m_head_from_ = nullptr;  ///< first head row, then steering row mask
+    int32_t cvec_rows_ = -1;
+    int32_t* cvec_rows_d_ = nullptr;
     bool head_sampling_ = true;          ///< set_head_sampling
     bool draft_probe_ = false;           ///< set_draft_probe
     std::vector<float> logit_bias_host_;
     float* logit_bias_device_ = nullptr;
-    float* row_bias_device_ = nullptr;   ///< resample_row's bias
+    float* row_bias_device_ = nullptr;   ///< temporary row sampling bias
     int device_ = -1;                    ///< the device `init` ran on: run/commit switch to it (layer split)
     std::atomic<bool> released_{false};   // release_gpu_waits ran (maybe on the watchdog thread): no more windows
     bool all_resident_ = false;           ///< 100% of experts in [lb_, le_) resident in VRAM: zero-doorbell graph
@@ -547,7 +557,7 @@ private:
     /// doorbell graph (exec_nr_ / the batch key's top bit).  refresh_ar() reads the host table before each window.
     bool ar_off_ = false;
     bool ar_forced_ = false;   ///< --force-zero-doorbell: all_resident_ whatever the residency table says
-    bool ar_on() const { return all_resident_ && !ar_off_; }
+    bool ar_on() const { return (all_resident_ && !ar_off_) || (g_ != nullptr && g_->dense()); }   // (a dense model has no experts to plan: its windows ring no layer)
     void refresh_ar();
     uint32_t* h_plan_err_ = nullptr; uint32_t* m_plan_err_ = nullptr;   // set by resident_plan on a -1 (zero-doorbell graph)
     bool device_plan_ = false;   // resident-only layers planned on the device
@@ -745,8 +755,8 @@ private:
     int head_keep_set_ = 0;              // the value last written to head_keep_d_ (the arena starts it at 0)
     mutable bool head_screened_ = false;   // the last window's head was two-stage: only its top rows are exact
     float *sh_gate_ = nullptr, *sh_up_ = nullptr, *sh_g_ = nullptr;
-    float* hist_snap_ = nullptr;                              // T * NG_HIST * NG_HC_DIM
-    float* ple_win_ = nullptr;   // 2 * T * NG_HC_DIM
+    float* hist_snap_ = nullptr;                              // T * NG_HIST * hc_dim
+    float* ple_win_ = nullptr;   // 2 * T * hc_dim
     float *ple_key_ = nullptr, *ple_val_ = nullptr;   // the PLE key / value projections: T * HC * N, T * N
     void* ple_q8_ = nullptr;     // a native PLE key's q8_1 rows: native_q8_1_bytes(N, T)
     int64_t cap_ = 0, max_blocks_ = 0, attn_scratch_floats_ = 0;

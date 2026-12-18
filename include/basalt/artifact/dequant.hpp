@@ -94,6 +94,17 @@ inline void dequantize_q4_0(const uint8_t* block, float* out) {
     }
 }
 
+// ---- Q4_1: 32 elements from a 20-byte block with an fp16 scale and minimum.
+inline void dequantize_q4_1(const uint8_t* block, float* out) {
+    const float d = fp16_to_fp32(read_u16(block));
+    const float m = fp16_to_fp32(read_u16(block + 2));
+    const uint8_t* qs = block + 4;
+    for (int j = 0; j < 16; ++j) {
+        out[j] = d * (float)(qs[j] & 0x0F) + m;
+        out[j + 16] = d * (float)(qs[j] >> 4) + m;
+    }
+}
+
 // ---- Q5_0: 32 elements from a 22-byte block. Same nibble layout as Q4_0 plus a 5th bit per element
 // packed in qh[4]; the 32 bits of qh are the high bits of elements 0..31 in order.
 inline void dequantize_q5_0(const uint8_t* block, float* out) {

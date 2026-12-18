@@ -40,6 +40,23 @@ bool Verifier::set_logit_bias(const std::vector<float>& bias, std::string& err) 
     return true;
 }
 
+bool Verifier::upload_row_bias(const std::vector<float>& bias) {
+    const size_t bytes = bias.size() * sizeof(float);
+    return (row_bias_device_ || cudaMalloc((void**) &row_bias_device_, bytes) == cudaSuccess) &&
+           cudaMemcpyAsync(row_bias_device_, bias.data(), bytes, cudaMemcpyHostToDevice, cs_) == cudaSuccess;
+}
+
+bool Verifier::set_next_token_bias(const std::vector<float>& bias, std::string& err) {
+    if (next_) return next_->set_next_token_bias(bias, err);
+    const OnDevice on_device(device_);
+    if (bias.size() != (size_t) n_vocab_ || !upload_row_bias(bias)) {
+        err = "generation guards: the next token bias upload failed";
+        return false;
+    }
+    sampling_.logit_bias = row_bias_device_;
+    return true;
+}
+
 int Verifier::head_keep() const {
     using namespace basalt::kernels;
     if (!head_sampling_) return 1;   // the recorded greedy pick only
@@ -108,10 +125,8 @@ bool Verifier::resample_row(int t, int64_t pos0, const std::vector<float>& bias,
     const OnDevice on_device(device_);
     if (head_logits_ == nullptr || t < 0 || bias.size() != (size_t) n_vocab_) { err = "resample_row: no such row or a bad bias"; return false; }
     if (!head_exact_again()) { err = "resample_row: the exact head failed"; return false; }   // the mask reads every row
-    const size_t bytes = bias.size() * sizeof(float);
     // on cs_ itself: the stream does not order against a plain cudaMemcpy, so the draw could read the previous bias
-    if ((!row_bias_device_ && cudaMalloc((void**) &row_bias_device_, bytes) != cudaSuccess) ||
-        cudaMemcpyAsync(row_bias_device_, bias.data(), bytes, cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+    if (!upload_row_bias(bias)) {
         err = "resample_row: the bias upload failed";
         return false;
     }
@@ -146,10 +161,10 @@ bool Verifier::copy_logits(int t, float* host) const {
 }
 
 bool Verifier::logprobs(int first, int rows, const int32_t* chosen, int top_k, basalt::kernels::LogprobItem* out,
-                       std::string& err) {
+                       std::string& err, float* selected_raw) {
     using namespace basalt::kernels;
-    if (next_ != nullptr) return next_->logprobs(first, rows, chosen, top_k, out, err);
-    if (!head_logits_ || !chosen || !out || last_batch_ || first < 0 || rows < 1 || first >= last_t_ ||
+    if (next_ != nullptr) return next_->logprobs(first, rows, chosen, top_k, out, err, selected_raw);
+    if (!head_logits_ || !chosen || !out || first < 0 || rows < 1 || first >= last_t_ ||
         rows > last_t_ - first || top_k < 0 || top_k > kLogprobsMaxTop || top_k > n_vocab_) {
         err = "verify: invalid logprobs rows, top_k, or head state";
         return false;
@@ -191,12 +206,27 @@ bool Verifier::logprobs(int first, int rows, const int32_t* chosen, int top_k, b
     const size_t count = (size_t) rows * (top_k + 1);
     rc = cudaMemcpyAsync(out, device_out, count * sizeof(LogprobItem), cudaMemcpyDeviceToHost, cs_);
     if (rc != cudaSuccess) return failed("result download", rc);
+    if (selected_raw != nullptr) {
+        for (int t = 0; t < rows; ++t) {
+            rc = cudaMemcpyAsync(selected_raw + t, logits + (size_t) t * vocab + chosen[t],
+                                 sizeof(float), cudaMemcpyDeviceToHost, cs_);
+            if (rc != cudaSuccess) return failed("raw logit download", rc);
+        }
+    }
     rc = cudaStreamSynchronize(cs_);
     if (rc != cudaSuccess) return failed("completion", rc);
     for (size_t i = 0; i < count; ++i) {
         if (out[i].id < 0 || out[i].id >= vocab || !std::isfinite(out[i].logprob)) {
             err = "verify: logprobs returned a non-finite or invalid result";
             return false;
+        }
+    }
+    if (selected_raw != nullptr) {
+        for (int t = 0; t < rows; ++t) {
+            if (!std::isfinite(selected_raw[t])) {
+                err = "verify: logprobs returned a non-finite raw logit";
+                return false;
+            }
         }
     }
     return true;

@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace basalt::program {
@@ -26,6 +27,7 @@ public:
     /// The rule that splits text into pieces: byte offsets of the pieces' ends. Set before encode().
     using PreTokenize = void (*)(const char* text, size_t size, std::vector<size_t>& ends);
     void set_pretokenize(PreTokenize fn) { pretokenize_ = fn; }
+    void set_ignore_merges(bool value) { ignore_merges_ = value; }
 
     bool load(std::string_view vocab_json, std::string_view merges_txt, std::string_view types_json, std::string& err);
     bool loaded() const { return !raw_.empty(); }
@@ -70,6 +72,8 @@ private:
     static void build_literals(LiteralSet& set, const std::vector<Literal>& all);
 
     std::vector<std::string> raw_;          // token id -> bytes
+    bool ignore_merges_ = false;
+    std::unordered_map<std::string_view, int32_t> whole_;
     int32_t byte_id_[256];                  // byte -> its single-byte token, or -1
     std::vector<Merge> merges_;             // open addressing, power-of-two size
     uint64_t merge_mask_ = 0;

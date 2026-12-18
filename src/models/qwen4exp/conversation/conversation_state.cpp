@@ -52,8 +52,10 @@ bool image_keys(const std::vector<ConversationImageKey>& images, size_t tokens) 
     return true;
 }
 
-bool checkpoint_targets(const SessionState& ss, const ModelGeometry& g, size_t tokens,
-                        ConversationStateSizes& z, std::string& error) {
+} // namespace
+
+bool conversation_checkpoint_targets(const SessionState& ss, const ModelGeometry& g, size_t tokens,
+                                     ConversationStateSizes& z, std::string& error) {
     if (!conversation_session_sizes(g, ss, z, error)) return false;
     if (ss.max_cells < 0 || tokens > (uint64_t) ss.max_cells || (z.gdn && !ss.gdn_state) ||
         (owned_qsa(ss) && !ss.qsa_states)) return fail(error, "invalid session running-state targets");
@@ -70,10 +72,11 @@ bool checkpoint_targets(const SessionState& ss, const ModelGeometry& g, size_t t
     return true;
 }
 
+namespace {
 bool view_validate(const ConversationView& view, const SessionState& ss,
                    const ModelGeometry& g, std::string& error) {
     ConversationStateSizes z;
-    if (!checkpoint_targets(ss, g, view.ids.size(), z, error)) return false;
+    if (!conversation_checkpoint_targets(ss, g, view.ids.size(), z, error)) return false;
     if (view.ids.empty() || !image_keys(view.images, view.ids.size()) ||
         std::any_of(view.ids.begin(), view.ids.end(), [](int32_t id) { return id < 0; }))
         return fail(error, "invalid live token/image metadata");
@@ -113,7 +116,7 @@ bool conversation_state_sizes(const ModelGeometry& g, ConversationStateSizes& z,
         !product(convolution, {(uint64_t) g.ssm_conv_channels, (uint64_t) (g.ssm_d_conv - 1)}) ||
         !add(recurrence, convolution) ||
         !product(z.gdn, {(uint64_t) g.n_gdn_layers(), recurrence, sizeof(float)}) ||
-        !product(z.ple, {basalt::kernels::NG_HIST, basalt::kernels::NG_HC_DIM, sizeof(float)}) ||
+        !product(z.ple, {(uint64_t) basalt::kernels::NG_HIST, (uint64_t) basalt::kernels::ple_hc_dim(), sizeof(float)}) ||
         !product(z.tail, {(uint64_t) (basalt::kernels::qsa_real_shapes().idx_block - 1),
                           (uint64_t) g.idx_key_dim, sizeof(float)}) ||
         !product(z.dead, {(uint64_t) g.idx_key_dim, sizeof(float)}))
@@ -142,7 +145,7 @@ bool conversation_session_sizes(const ModelGeometry& g, const SessionState& ss, 
 bool conversation_checkpoint_validate(const ConversationCheckpoint& c, const SessionState& ss,
                                       const ModelGeometry& g, std::string& error) {
     ConversationStateSizes z;
-    if (!checkpoint_targets(ss, g, c.ids.size(), z, error)) return false;
+    if (!conversation_checkpoint_targets(ss, g, c.ids.size(), z, error)) return false;
     const size_t layers = owned_qsa(ss);
     if (c.state_a.size() != z.gdn || c.state_b.size() != (ss.ple_hist ? z.ple : 0) ||
         c.state_c.size() != layers * z.tail || c.state_d.size() != layers * z.dead ||
@@ -154,7 +157,7 @@ bool conversation_checkpoint_validate(const ConversationCheckpoint& c, const Ses
 bool conversation_checkpoint_save(ConversationCheckpoint& c, const SessionState& ss,
                                   const ModelGeometry& g, std::string& error) {
     ConversationStateSizes z;
-    if (!checkpoint_targets(ss, g, c.ids.size(), z, error)) return false;
+    if (!conversation_checkpoint_targets(ss, g, c.ids.size(), z, error)) return false;
     const size_t layers = owned_qsa(ss);
     c.state_a.resize(z.gdn); c.state_b.resize(ss.ple_hist ? z.ple : 0);
     c.state_c.resize(layers * z.tail); c.state_d.resize(layers * z.dead); c.state_e.resize(layers * z.block_pos);
@@ -225,7 +228,7 @@ bool ConversationCheckpointDeferral::save(ConversationCheckpoint& c, const Sessi
                                           const ModelGeometry& g, std::string& error) {
     if (dst_ && !finish(error)) return false;
     ConversationStateSizes z;
-    if (!checkpoint_targets(ss, g, c.ids.size(), z, error)) return false;
+    if (!conversation_checkpoint_targets(ss, g, c.ids.size(), z, error)) return false;
     if (!spare_ || z.gdn > cap_ || !z.gdn) return conversation_checkpoint_save(c, ss, g, error);
     const size_t layers = owned_qsa(ss);
     c.state_a.resize(z.gdn); c.state_b.resize(ss.ple_hist ? z.ple : 0);

@@ -5,6 +5,7 @@
 #include "basalt/models/qwen4exp/kernels/native_qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_dec_attn.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 
 #include <cuda_fp16.h>
@@ -48,7 +49,12 @@ struct Pools {
 
 int main(int argc, char** argv) {
     const int iters = argc > 1 ? std::atoi(argv[1]) : 200;
-    const k::QsaShapes s = k::qsa_real_shapes();
+    k::QsaShapes s = k::qsa_real_shapes();
+    if (argc > 2 && std::strcmp(argv[2], "a3b") == 0) {
+        using namespace basalt::models::qwen4exp;
+        active_shape_index_ref() = kA3bShape;
+        s.n_head = kA3b.heads;
+    }
     const int H = (int) s.n_head_kv, D = (int) s.head_dim, NH = (int) s.n_head, P = (int) s.page_size;
     const int max_cells = 40000, pages = max_cells / P, MAXQ = 8;
     std::mt19937 rng(7);
@@ -251,7 +257,7 @@ int main(int argc, char** argv) {
                 // CPU double reference
                 double max_ref = 0, e_old = 0, e_new = 0, e_vs_old = 0;
                 for (int h = 0; h < NH; ++h) {
-                    const int kvh = h / 12;
+                    const int kvh = h / (NH / H);
                     std::vector<double> sc;
                     std::vector<int> rowv;
                     for (int c = 0; c < w; ++c) {

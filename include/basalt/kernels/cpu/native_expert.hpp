@@ -25,19 +25,20 @@ inline constexpr size_t kNativeHBytes = 3072;
 struct NativeFmt {
     int gu_type = -1, d_type = -1;      ///< ggml types of gate (and of up unless up_type says otherwise) and of down
     int up_type = -1;                   ///< the up rows' type (gu_type when they agree)
-    int gu_act = -1, d_act = -1;        ///< their vec_dot_type (the activation formats; gate and up share one)
+    int gu_act = -1, up_act = -1, d_act = -1;  ///< activation formats for gate, up and down
     int64_t n_embd = 0, n_ff = 0;
     size_t gu_row = 0, d_row = 0;       ///< bytes per gate row and per down row
     size_t up_row = 0;                  ///< bytes per up row (gu_row when the types agree)
     size_t up_off = 0, down_off = 0;    ///< inside the blob
     size_t bytes = 0;                   ///< the whole blob
     size_t tail = 0;                    ///< NVFP4: the blob's last 16 bytes, FP32 {s_gate, s_up, s_down, 0}
-    size_t act_bytes = 0, h_bytes = 0;  ///< quantized activation sizes (n_embd of gu_act, n_ff of d_act)
+    size_t up_act_off = 0;             ///< zero when gate and up share the quantized activation
+    size_t act_bytes = 0, h_bytes = 0;  ///< quantized sizes for the input and intermediate activations
     float swiglu_limit = 0.f;           ///< > 0: gate capped at it and up clamped to +-it before the product
 };
 
 /// Fills `f` for a layer (`swiglu_limit`: the model's SwiGLU limit, 0 for none; `up_type`: the up rows' type, -1 for
-/// gu_type's); false (with a reason) when there is no dot product for a type or gate and up need different activations.
+/// gu_type's); false (with a reason) when the formats or geometry are unsupported.
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err,
                 float swiglu_limit = 0.f, int up_type = -1);
 

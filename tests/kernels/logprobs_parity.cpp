@@ -219,6 +219,10 @@ int main(int argc, char** argv) {
     failures += run_case("model vocabulary, top 20", 1, model_vocab, 20, model_logits, model_chosen, false, power_limit_w);
     failures += run_case("model vocabulary, top 1", 1, model_vocab, 1, model_logits, model_chosen, false, power_limit_w);
     failures += run_case("model vocabulary, top 0", 1, model_vocab, 0, model_logits, model_chosen, false, power_limit_w);
+    const std::vector<int32_t> batch_chosen{1, 9, 17, 25, 33, 41, 49, model_vocab - 1};
+    const int batch_rows = (int) batch_chosen.size();
+    failures += run_case("eight model rows, top 4", batch_rows, model_vocab, 4,
+                         fixture_logits(batch_rows, model_vocab, batch_chosen), batch_chosen, false, power_limit_w);
 
     // Preserve normalization when the maximum logit is large.
     const std::vector<int32_t> uniform_chosen{4096};

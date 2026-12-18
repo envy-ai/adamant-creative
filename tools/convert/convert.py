@@ -243,6 +243,53 @@ def source_paths(given) -> list[Path]:
     return S.expand_shards(paths[0]) if len(paths) == 1 else paths
 
 
+def convert_verbatim(a, paths, arch) -> None:
+    from gguf_reader import GGUFFile
+
+    if len(paths) != 1 or any((a.sections_from, a.mtp_source, a.mtp_dense, a.draft_vocab, a.compat_bf16)):
+        die(f"{arch.name} takes one complete GGUF and its optional projector")
+    source = paths[0]
+    g = GGUFFile(source)
+    projector = Path(a.mmproj) if a.mmproj else None
+    if a.no_vision and projector:
+        die("--mmproj and --no-vision are mutually exclusive")
+    if projector:
+        mv = GGUFFile(projector).metadata
+        if (mv.get("general.architecture") != "clip" or mv.get("clip.projector_type") != arch.projector_type or
+                mv.get("clip.vision.projection_dim") != g.metadata.get(f"{arch.name}.embedding_length")):
+            die(f"{projector} is not a projector for {a.name}")
+    meta = {
+        "format": "basalt", "version": 2, "name": a.name,
+        "sources": [source_record(p) for p in (source, projector) if p is not None],
+        "gguf_kv": {k: json_safe(v) for k, v in g.metadata.items()},
+        "tensors": {t.name: {"type_id": t.type_id, "shape": list(t.shape),
+                             "offset": g.data_start + t.offset} for t in g.tensors},
+        "vision": {"mmproj": "vision/mmproj", "mmproj_bytes": projector.stat().st_size, "extra": []} if projector else None,
+    }
+    out = Path(a.out)
+    partial = Path(f"{out}.partial")
+    if a.dry_run:
+        print(f"{source.stat().st_size:,} bytes of original GGUF weights"
+              + (f" and {projector.stat().st_size:,} projector bytes" if projector else ""))
+        return
+    w = ModelWriter(str(partial))
+    job = Job(w)
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            for p in export_tokenizer(source, Path(tmp)):
+                job.file(f"tokenizer/{p.name}", p)
+        job.file("gguf", source)
+        if projector:
+            job.file("vision/mmproj", projector)
+        job.bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode())
+        w.close()
+        os.replace(partial, out)
+    finally:
+        w.f.close()
+        partial.unlink(missing_ok=True)
+    print(f"done: {out}")
+
+
 def convert(a) -> None:
     out = Path(a.out)
     partial = Path(str(out) + ".partial")
@@ -255,6 +302,9 @@ def convert(a) -> None:
     except S.ConvertError as e:
         die(str(e))
     arch = A.for_architecture(source_architecture(paths[0]))
+    if arch.verbatim_gguf:
+        convert_verbatim(a, paths, arch)
+        return
     if not arch.side_sections:
         given = [o for o, v in (("--mmproj", a.mmproj and not arch.mmproj_only), ("--mtp-source", a.mtp_source), ("--mtp-dense", a.mtp_dense),
                                 ("--draft-vocab", a.draft_vocab))
@@ -290,6 +340,8 @@ def convert(a) -> None:
     try:
         print("reading the source GGUFs ...", flush=True)
         model = S.SourceModel(paths, frozenset(arch.own_sections) if base is not None else frozenset())
+        if arch.name == "qwen4exp":
+            arch.split_source(model, model.files[0].metadata)
         kv, tensors = source_tensors(model, arch.own_sections)
         own = {n: model.where[n][1] for n in arch.own_sections if n in model.where}
         if not arch.side_sections:
@@ -850,7 +902,8 @@ def main():
         ap.error(f"missing input: {a.gguf[0]}")
     arch = A.for_architecture(source_architecture(Path(a.gguf[0])))
     if arch.side_sections:
-        a.name = a.name or arch.default_name(a.gguf[0], {}, bool(a.sections_from))
+        from gguf_reader import GGUFFile
+        a.name = a.name or arch.default_name(a.gguf[0], GGUFFile(Path(a.gguf[0])).metadata, bool(a.sections_from))
         if not a.no_vision and not a.mmproj and not a.sections_from:
             ap.error("--mmproj is required unless --no-vision")
         warn_unofficial()

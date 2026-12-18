@@ -19,6 +19,7 @@ from serve.config import (  # noqa: E402
     MODEL_OPTIONS,
     SAMPLING_KEYS,
     budget_count,
+    positive_count,
     build_parser,
     check_engine_flags,
     engine_flags_of,
@@ -103,6 +104,13 @@ class ConfigFile(unittest.TestCase):
         self.assertEqual(cfg.server_argv, ["--tokenizer", str(here / "tok")])
         self.assertEqual(cfg.models[0].argv, ["--model", str(here / "m" / "x.basalt")])
         self.assertEqual(cfg.models[0].path, str(here / "m" / "x.basalt"))
+
+    def test_model_chat_template_overrides_server_default(self):
+        p = conf({"server": {"chat-template": "default.jinja"},
+                  "models": [{"model": "a.basalt", "chat-template": "a.jinja"}, {"model": "b.basalt"}]})
+        (a, *_), (b, *_) = model_settings(build_parser(), ["--config", p])
+        self.assertEqual(a.chat_template, str(Path(p).resolve().parent / "a.jinja"))
+        self.assertEqual(b.chat_template, "default.jinja")
 
     def test_the_exact_shape(self):
         p = conf({"engine": {"conversation-cache-disk-mib": 32768, "idle-sleep": 300, "pool-workers": 8, "vram-reserve-mib": 500},
@@ -487,7 +495,7 @@ class EveryOption(unittest.TestCase):
             return True
         if act.choices:
             return [c for c in act.choices][-1]
-        if act.type is int or act.type is parallel_count or act.type is budget_count:
+        if act.type is int or act.type is parallel_count or act.type is budget_count or act.type is positive_count:
             return 7
         if act.type is vision_setting:                      # --vision: a GPU number is a valid sample
             return "1"
@@ -497,7 +505,7 @@ class EveryOption(unittest.TestCase):
             return 0.5 if SAMPLING_KEYS[act.dest][0] is float else 7
         # a path the config file resolves against its own directory: absolute in this platform's own form, so the
         # resolution leaves it as it is
-        return str(Path(TMP.name) / "x") if act.dest in ("model", "tokenizer", "image_dir") else "x"
+        return str(Path(TMP.name) / "x") if act.dest in ("model", "tokenizer", "image_dir", "slop_log_dir", "slop_log_rules") else "x"
 
     def test_every_server_option_by_both_paths(self):
         ap = build_parser()

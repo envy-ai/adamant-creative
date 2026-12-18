@@ -2,6 +2,7 @@
 
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "helpers.hpp"
+#include "../cli/control_vectors.hpp"
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -9,6 +10,7 @@ namespace basalt::models::qwen4exp::generate {
 // This view borrows those resources without changing their construction or destruction order.
 struct Context {
     Options* o = nullptr;
+    const cli::ControlPrompts* cvec_prompts = nullptr;
     std::string* ppl_base = nullptr;
     std::string* ppl_out = nullptr;
     std::vector<basalt::program::GpuCard>* chosen_cards = nullptr;

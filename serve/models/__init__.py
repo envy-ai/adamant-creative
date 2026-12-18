@@ -42,8 +42,14 @@ class Dialect:
         raise NotImplementedError
 
 
-def dialect_for(arch: str | None) -> Dialect:
+def dialect_for(arch: str | None, tokenizer_pre: str | None = None) -> Dialect:
     """The dialect of a model file's architecture; None (no file: the mock engine) is the plain chat-template one."""
+    if arch == "qwen4exp" and tokenizer_pre == "qwen4":
+        from serve.models.qwen4exp import Qwen4
+        return Qwen4()
+    if arch == "qwen35moe":
+        from serve.models.qwen35moe import Qwen35Moe
+        return Qwen35Moe()
     if arch in ("qwen4exp", None):
         from serve.models.qwen4exp import Qwen4Exp
         return Qwen4Exp()

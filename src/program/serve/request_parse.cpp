@@ -7,6 +7,11 @@
 
 namespace basalt::program::serve {
 
+namespace {
+constexpr int kMaxDecisionLabels = 52;
+constexpr int kMaxSequenceTokens = 512;
+}
+
 Flow Request::parse() {
     runtime_.stop_req.store(false);   // a STOP that arrived between requests is stale
     runtime_.ram_stop.store(false);
@@ -26,6 +31,8 @@ Flow Request::parse() {
     req_top_p = 1.0f;
     req_top_k = 0;    // absent: no top-k limit (the whole vocabulary)
     req_logprobs = -1;
+    req_raw_logit = false;
+    bool score_ids_ok = true;
     req_seed = 0;
     req_seed_given = false;   // absent: a seed from the clock
     req_min_p = 0.0f;
@@ -55,6 +62,12 @@ Flow Request::parse() {
             const std::string key = tok.substr(0, eq);
             const float fv = std::strtof(tok.c_str() + eq + 1, nullptr);
             if (key == "logit_bias") { req_bias_text = tok.substr(eq + 1); req_bias_present = true; }
+            else if (key == "score_ids" || key == "score_logprobs") {
+                req_score_logprobs = key == "score_logprobs";
+                const size_t max_bytes = req_score_logprobs ? 11 * kMaxSequenceTokens : 2048;
+                score_ids_ok = score_ids_ok && req_score_ids.empty() && tok.size() - eq <= max_bytes &&
+                    cli::parse_i64_list(tok.c_str() + eq + 1, req_score_ids, pe);
+            }
             else if (key == "grammar") req_grammar_text = tok.substr(eq + 1);
             else if (key == "gprompt") req_gprompt = std::atoll(tok.c_str() + eq + 1);
             else if (key == "pin") {
@@ -68,6 +81,8 @@ Flow Request::parse() {
             else if (key == "temperature") req_temperature = fv;
             else if (key == "top_p") req_top_p = fv;
             else if (key == "top_k") req_top_k = std::atoi(tok.c_str() + eq + 1);
+            else if (tok == "guard=1") req_guard = true;
+            else if (tok == "raw_logit=1") req_raw_logit = true;
             else if (key == "logprobs") {
                 const char* value = tok.c_str() + eq + 1;
                 char* tail = nullptr;
@@ -109,21 +124,49 @@ Flow Request::parse() {
         return Flow::next;
     }
 
+    if (req_guard && (!runtime_.supports_generation_guards() || req_logprobs != 20 ||
+                      geni)) {
+        std::printf("ERR bad request: unsupported generation guards configuration\n");
+        return Flow::next;
+    }
     if (req_logprobs == -2) {
         std::printf("ERR logprobs: expected an integer from 0 through %d\n", basalt::kernels::kLogprobsMaxTop);
         return Flow::next;
     }
+    if (req_raw_logit && (req_logprobs < 0 || !runtime_.supports_raw_logit())) {
+        std::printf("ERR logprobs: unsupported raw logit request\n");
+        return Flow::next;
+    }
     if (req_logprobs >= 0) {
-        if (runtime_.o.batch > 0) {
-            std::printf("ERR logprobs: unsupported with continuous batching\n");
-            return Flow::next;
-        }
         if (!runtime_.supports_logprobs()) {
             std::printf("ERR logprobs: unsupported in this worker mode\n");
             return Flow::next;
         }
         if (req_ppl >= 0) {
             std::printf("ERR logprobs: unsupported with ppl\n");
+            return Flow::next;
+        }
+    }
+
+    if (!score_ids_ok || !req_score_ids.empty()) {
+        const int minimum = req_score_logprobs ? 1 : 2;
+        const int maximum = req_score_logprobs ? kMaxSequenceTokens : kMaxDecisionLabels;
+        if (!score_ids_ok || req_score_ids.size() < (size_t) minimum || req_score_ids.size() > (size_t) maximum ||
+            std::any_of(req_score_ids.begin(), req_score_ids.end(),
+                        [&](int64_t id) { return id >= runtime_.n_vocab; })) {
+            std::printf("ERR score_ids: expected %d to %d vocabulary ids\n", minimum, maximum);
+            return Flow::next;
+        }
+        auto sorted = req_score_ids;
+        std::sort(sorted.begin(), sorted.end());
+        if (std::adjacent_find(sorted.begin(), sorted.end()) != sorted.end()) {
+            std::printf("ERR score_ids: repeated token id\n");
+            return Flow::next;
+        }
+        if (!runtime_.supports_decision_scores() || geni || max_new != 1 ||
+            (runtime_.admit_slot >= 0 && runtime_.admit_max_new != 1) ||
+            req_ppl >= 0 || req_logprobs >= 0 || req_bias_present || !req_grammar_text.empty()) {
+            std::printf("ERR score_ids: unsupported request or worker mode\n");
             return Flow::next;
         }
     }
@@ -169,14 +212,14 @@ Flow Request::parse() {
         return Flow::next;
     }
     if (req_pin > 0) {
-        if (geni || runtime_.o.batch > 0 || req_ppl >= 0) {
+        if (geni || (runtime_.o.batch > 0 && !req_score_logprobs) || req_ppl >= 0) {
             std::printf("ERR pin: unsupported for image requests, continuous batching or ppl\n");
             return Flow::next;
         }
         if (runtime_.o.prompt_cache < 3) {
             basalt::log::warn("basalt serve", "pin=%lld ignored: requires --prompt-cache 3 or more", (long long) req_pin);
             req_pin = 0;
-        } else if (!runtime_.supports_prefix_pin()) {
+        } else if (!(req_score_logprobs ? runtime_.supports_decision_prefix_pin() : runtime_.supports_prefix_pin())) {
             std::printf("ERR pin: unsupported in this worker mode\n");
             return Flow::next;
         } else if (req_pin >= n - 1) {

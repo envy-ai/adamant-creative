@@ -91,6 +91,14 @@ bool QfnRuntime::pump(bool may_start) {
         }
         PGroup& G = pg[(size_t) pick];
         basalt::core::progress().busy.store(true);
+        if (basalt::kernels::cvec().decode_only) {
+            int32_t mask = 0;
+            for (int t = 0; t < GS; ++t) {
+                const auto& sl = bs[(size_t) (pick * GS + t)];
+                if (sl.active && sl.cvec_from >= 0 && G.pos[t] >= sl.cvec_from) mask |= 1 << t;
+            }
+            stage_verifier(k).set_cvec_rows(mask);
+        }
         if (!stage_verifier(k).batch_launch(pick * GS, GS, G.tok, G.pos, err)) {
             std::printf("ERR %s\n", err.c_str());
             return false;

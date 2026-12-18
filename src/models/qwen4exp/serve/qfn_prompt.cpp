@@ -84,7 +84,8 @@ Flow QfnRequest::read_to(int64_t to) {
         return t == turn_at ? ConvCheckpoint::kTurnEnd : ConvCheckpoint::kPeriodic;
     };
     const bool pin = to == pin_at;
-    const bool checkpoint = to == turn_at || to == root_at || pin;
+    const bool clean_end = to == n - 1 && steer_decode_only() && runtime_.o.prompt_cache > 0;
+    const bool checkpoint = to == turn_at || to == root_at || pin || clean_end;
     runtime_.err.clear();
     const bool win = windows_ok(at, to);
     int64_t rto = to;
@@ -164,6 +165,11 @@ Flow QfnRequest::read_to(int64_t to) {
 Flow QfnRequest::prompt_end() {
     if (!refill(runtime_.err)) {
         std::printf("ERR refilling a lent slot failed: %s\n", runtime_.err.c_str());
+        return Flow::error;
+    }
+    if (!cancelled && steer_decode_only() && n > 1 && resume == n - 1 &&
+        !runtime_.checkpoint_at(n - 1)) {
+        std::printf("ERR saving a conversation checkpoint failed\n");
         return Flow::error;
     }
     if (il_parts > 0)

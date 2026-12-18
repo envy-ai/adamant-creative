@@ -13,17 +13,21 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 from serve.api import responses as responses_api
+from serve.api import systemone
+from serve.api.sessions import SessionMiss
 from serve.api.responses import error_body as responses_error_body
 from serve import ROOT
 from serve.api.anthropic import anthropic_collect, anthropic_events
 from serve.engine.errors import ClientGone, EngineDied, EngineError, EngineStarting, EngineStuck, GpuBusy, ModelBusy
 from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, checked as checked_bias
+from serve.engine.guards import available as guards_available, creative_available, GUARD_KEY, GUARD_PROGRESS
 from serve.api.logprobs import check_engine as check_logprobs_engine, requested as requested_logprobs
-from serve.api.prefix import REQUEST_KEY as PREFIX_KEY, checked as checked_prefix
+from serve.api.prefix import REQUEST_KEY as PREFIX_KEY, checked as checked_prefix, supported as prefix_supported
 from serve.config import checked_sampling
-from serve.frontend import anthropic_to_messages, forced_call, openai_to_messages
+from serve.frontend import anthropic_to_messages, forced_call, images_of, openai_to_messages
 from serve.api.openai import openai_chunks, openai_collect
+from serve.slop import SLOP_KEY, SlopLog
 from serve.api.responses import ResponsesError
 from serve.prompt import ContextOverflow, primed
 from serve.security import host_allowed, host_names_for, key_matches, origin_allowed, peer_of, remote_reason
@@ -269,6 +273,20 @@ def make_handler(target: Service | Router):
             self._json(401, {"error": {"type": "authentication_error", "message": "missing or wrong API key"}})
             return False
 
+        def _session_owner(self):
+            # Authenticated requests already passed the single configured key check.
+            if svc.api_key:
+                return "authenticated"
+            if remote_reason(self.client_address, self.headers):
+                return None
+            return peer_of(self.client_address)
+
+        def _sessions_available(self, model):
+            return (model.sessions is not None and self._session_owner() is not None
+                    and model.loaded() and not getattr(model.engine, "batch", 0)
+                    # Native engines advertise this only for non-speculative single-slot decoding.
+                    and (not hasattr(model.engine, "spawn") or model.engine.info.get("generation_guards") == 1))
+
         def do_GET(self):
             path = self.path.split("?")[0].rstrip("/")
             if path.startswith("/fonts/"):
@@ -324,6 +342,11 @@ def make_handler(target: Service | Router):
                 shown = router.shown()
                 load = shown.load_progress()
                 self._json(200, {"status": "ok", "max_context": shown.engine.max_context, "model": shown.model,
+                                 "tinybrain_sessions": int(self._sessions_available(shown)),
+                                 "generation_guards": int(guards_available(shown)),
+                                 "creative_decoding": int(creative_available(shown)),
+                                 "token_prefix": int(creative_available(shown)),
+                                 "slop_log": int(bool(getattr(shown, "slop_log_dir", None))),
                                  "images": shown.vision is not None, "api_key": bool(svc.api_key),
                                  "loaded": shown.loaded(), "loading": shown.loading, "service": "basalt",
                                  "percent": load.get("percent") if load else None, "swap": router.swap_status()})
@@ -395,6 +418,16 @@ def make_handler(target: Service | Router):
                 req = json.loads(self._body() or b"{}")
                 if not isinstance(req, dict):
                     raise ValueError("send a JSON object")
+                if "adamant_session" in req and path not in ("/v1/chat/completions", "/v1/adamant/sessions/continue"):
+                    raise ValueError("adamant_session requires a chat session endpoint")
+                if path == "/v1/adamant/sessions/release":
+                    if set(req) != {"id"} or not isinstance(req["id"], str) or not req["id"]:
+                        raise ValueError("session release requires a nonempty id")
+                    owner = self._session_owner()
+                    if svc.sessions is not None and owner is not None:
+                        svc.sessions.release(owner, req["id"])
+                    self._json(200, {"released": True})
+                    return
                 if path.startswith("/v1/responses/"):        # nothing is stored
                     self._json(404, responses_error_body("this server keeps no responses (stateless); send the "
                                                          "whole conversation to POST /v1/responses", code="not_found"))
@@ -441,6 +474,8 @@ def make_handler(target: Service | Router):
                     except EngineDied as e:
                         self._json(503, {"error": {"type": "server_error", "message": str(e)}})
                     return
+                decision = (systemone.checked(req, sequence=path == systemone.SEQUENCE_PATH)
+                            if path in (systemone.PATH, systemone.SEQUENCE_PATH) else None)
                 requested = req.get("model")
                 self.svc = router.service_for(requested)
                 if self.svc is None:
@@ -450,14 +485,24 @@ def make_handler(target: Service | Router):
                 self.svc.request_ctx.model = self.svc.model  # always the served name, never the requested one
                 if path == "/v1/responses":
                     self._responses(req)
+                elif path == "/v1/adamant/sessions/continue":
+                    self._session_chat(req, continuing=True)
                 elif path == "/v1/chat/completions":
-                    self._openai(req)
+                    if "adamant_session" in req:
+                        self._session_chat(req, continuing=False)
+                    else:
+                        self._openai(req)
+                elif decision is not None:
+                    self._systemone(*decision)
                 elif path == "/v1/messages":
                     self._anthropic(req)
                 elif path == "/v1/messages/count_tokens":
                     self._count_tokens(req)
                 else:
                     self._json(404, {"error": {"message": "not found"}})
+            except SessionMiss:
+                self._json(409, {"error": {"type": "invalid_request_error", "code": "adamant_session_miss",
+                                          "message": "session unavailable, send the full conversation"}})
             except EngineError as e:                         # the engine failed: not the request's fault
                 if path == "/v1/responses":
                     self._json(500, responses_error_body(str(e), "server_error", code="server_error"))
@@ -615,19 +660,130 @@ def make_handler(target: Service | Router):
             else:
                 self._json(404, responses_error_body(text, "invalid_request_error", "model", "model_not_found"))
 
-        def _openai(self, req):
+        def _systemone(self, state, questions):
+            answers = {}
+            pending = []
+            for question in questions:
+                if question.single_choice:
+                    answers[question.name] = question.answer((1.0,))
+                else:
+                    pending.append(question)
+            input_tokens = 0
+            if pending:
+                scored, input_tokens = self._score_systemone(state, pending)
+                answers.update(scored)
+            self._json(200, {"model": self.svc.model,
+                             "answers": {question.name: answers[question.name] for question in questions},
+                             "usage": {"input_tokens": input_tokens, "output_tokens": 0}})
+
+        def _score_systemone(self, state, questions):
+            self._take_turn()
+            cancel = self._client_cancel()
+            while not self.svc.fifo.acquire(timeout=TURN_POLL_S):
+                if cancel.is_set():
+                    raise ClientGone
+            locked = True
+            try:
+                if cancel.is_set():
+                    raise ClientGone
+                self.svc.ensure_loaded()
+                engine = self.svc.engine
+                if getattr(engine, "batch", 0):
+                    with self.svc.status_lock:
+                        self.svc.scoring += 1
+                    self.svc.fifo.release()
+                    locked = False
+                if getattr(engine, "info", {}).get("decision_scores") != 1:
+                    raise ValueError("decision scoring is unavailable in this engine configuration")
+                labels = [question for question in questions if not question.uses_sequence]
+                choices = [question for question in questions if question.uses_sequence]
+                prompts = systemone.prepare(self.svc, state, labels, engine.max_context)
+                sequences = systemone.prepare_sequences(self.svc, state, choices, engine.max_context)
+                pin = systemone.shared_prefix(prompts) if prefix_supported(engine) else 0
+                answers = {}
+                input_tokens = 0
+                for question, (prompt, options) in zip(labels, prompts):
+                    if cancel.is_set():
+                        raise ClientGone
+                    scores = engine.score_options(prompt, options, pin, cancel)
+                    if scores is None:
+                        raise ClientGone
+                    answers[question.name] = question.answer(scores)
+                    input_tokens += len(prompt)
+                for name, plan in sequences.items():
+                    answers[name], used = plan.score(engine, cancel)
+                    input_tokens += used
+                return answers, input_tokens
+            finally:
+                with self.svc.status_lock:
+                    self.svc.last_request_at = time.time()
+                    if not locked:
+                        self.svc.scoring -= 1
+                if locked:
+                    self.svc.fifo.release()
+
+        def _session_chat(self, req, *, continuing):
+            spec = req.pop("adamant_session", None)
+            if not isinstance(spec, dict) or spec.get("op") != ("continue" if continuing else "begin"):
+                raise ValueError("invalid adamant_session operation for this endpoint")
+            if not continuing and set(spec) != {"op"}:
+                raise ValueError("session begin only accepts op")
+            if not self._sessions_available(self.svc):
+                raise SessionMiss()
+            # Keep the error response uncommitted until the base and digest are checked.
+            self._take_turn()
+            self.svc.load()
+            if not self._sessions_available(self.svc):
+                raise SessionMiss()
+            registry = self.svc.sessions
+            owner, model = self._session_owner(), self.svc.model
+            messages = req.get("messages")
+            tx = (registry.resume(owner, model, spec, messages) if continuing
+                  else registry.begin(owner, model, messages))
+            try:
+                req["messages"] = tx.messages
+                if continuing and len(json.dumps(req, ensure_ascii=False, separators=(",", ":")).encode()) > svc.max_payload:
+                    raise BadBody(413, "expanded session request exceeds the payload limit")
+                return self._openai(req, session=tx)
+            finally:
+                tx.abort()
+
+        def _openai(self, req, session=None):
             prefix = checked_prefix(req.get("strata_prefix"))
             source_order = [] if prefix is not None and "tokens" not in prefix else None
             messages, tools, kw = openai_to_messages(req, source_order=source_order)
+            if session is not None and images_of(messages):
+                raise ValueError("adamant_session only supports text conversations")
             tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)   # a bad choice is a 400 before streaming
             want_logprobs = requested_logprobs(req)
+            guarded = "generation_guards" in req
+            if guarded:
+                if not isinstance(req["generation_guards"], dict):
+                    raise ValueError("generation_guards must be an object")
+                guards = req["generation_guards"]
+                if "creative_decoding" in guards and not isinstance(guards["creative_decoding"], dict):
+                    raise ValueError("generation_guards.creative_decoding must be an object")
+                if force or req.get("stop") or check_format(req.get("response_format")):
+                    raise ValueError("generation_guards does not support forced calls, stop strings or response_format")
             if check_format(req.get("response_format")) and want_logprobs:
                 raise ValueError("token logprobs with structured response_format are not supported")
             self.svc.require_grammar(req.get("response_format"))
             checked_sampling(req)                             # a sampling value out of range is a 400 likewise
             # A queued SSE heartbeat commits the status before worker capability can be checked.
-            self._take_turn(bool(req.get("stream")) and not want_logprobs)
-            self.svc.load()
+            if session is None:
+                self._take_turn(bool(req.get("stream")) and not want_logprobs and not guarded
+                                and req.get("slop_log", False) is False)
+                self.svc.load()
+            if guarded:
+                if not guards_available(self.svc):
+                    raise ValueError("generation_guards requires a configured worker and single-slot non-speculative engine")
+                if "creative_decoding" in guards and not creative_available(self.svc):
+                    raise ValueError("creative_decoding requires one-token masking support in the engine")
+                req[GUARD_KEY] = req["generation_guards"]
+            if "slop_log" in req:
+                report = SlopLog.create(self.svc, req)
+                if report:
+                    req[SLOP_KEY] = report
             if want_logprobs:
                 check_logprobs_engine(self.svc.engine)
             req[BIAS_KEY] = checked_bias(req, self.svc.engine)     # a bad logit_bias is a 400 before streaming
@@ -638,21 +794,25 @@ def make_handler(target: Service | Router):
             stop_strings(req)                                 # likewise a bad stop
             ids, thinking, max_new = self.svc.prepare(messages, tools, kw, max_new, force=force,
                                                  image_access=self._image_access(),
-                                                 continue_assistant=want_logprobs)
+                                                 continue_assistant=want_logprobs or guarded)
             if prefix is not None:
                 pin = self.svc.resolve_prefix(prefix, messages, tools, kw, ids,
-                                              continue_assistant=want_logprobs, source_order=source_order)
+                                              continue_assistant=want_logprobs or guarded, source_order=source_order,
+                                              session=session)
                 if pin is not None:
                     req[PREFIX_KEY] = pin
             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
             cancel = self._client_cancel()
-            chunks = primed(openai_chunks(self.svc, req, ids, thinking, tools, max_new, cancel, force=force), ids)
+            chunks = primed(openai_chunks(self.svc, req, ids, thinking, tools, max_new, cancel,
+                                           force=force, session=session), ids)
             if not req.get("stream"):
                 return self._json(200, openai_collect(chunks))
             self._sse()
             try:
                 for c in chunks:
-                    if c is None:
+                    if c is GUARD_PROGRESS:
+                        self.wfile.write(b": generation-guard-progress\n\n")
+                    elif c is None:
                         self.wfile.write(b": keep-alive\n\n")      # SSE comment
                     else:
                         self.wfile.write(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")

@@ -9,6 +9,39 @@ Settings: [configuration](configuration/index.md). Diagnostic flags: `bin/basalt
 The page is up at once and the model loads behind it. The header reads `Loading` with the percent over a progress bar while weights load; choosing a model in the picker loads it. `/health` and `/metrics`
 show the load. A failed start-up load ends the server. Requests wait during a load and get a 503 if it fails. The engine finds its install root from the executable's own location, so `data/` must sit beside `bin/` (or pass `--expert-profile`).
 
+## Text decisions
+
+Send `POST /v1/systemone` with a model from `GET /v1/models`, a text or JSON `state`, and named questions.
+Flash-Next serves this API in solo mode and alongside generation in regular batch slots. A question that needs
+model scoring uses one slot for its prompt and score. Pipelined verifier and batch-group modes do not support scoring.
+
+```json
+{
+  "model": "my-model",
+  "state": "I was charged twice for the same order.",
+  "questions": {
+    "billing": {"type": "noul", "instructions": "Is this a billing issue?"},
+    "team": {"type": "choice", "criteria": {"payments": "Charges and refunds", "shipping": "Delivery"}},
+    "urgency": {"type": "score", "criteria": ["Can wait", "Needs attention today"]}
+  }
+}
+```
+
+The response groups `answers` by question name. `noul` returns the probability of yes. `choice` returns the
+highest-probability option, the distribution and confidence. `score` returns the expected zero-based level, its
+distribution, confidence and the rubric legend. These probabilities come from the allowed answer tokens and are
+uncalibrated. The API accepts up to 16 questions, 1 to 52 choices per choice question, and 2 to 52 levels per
+score question. Labels are case-sensitive (`A–Z`, then `a–z`). A choice with one option returns it with
+probability and confidence of 1 without model inference.
+`usage.input_tokens` sums the evaluated prompt lengths. `usage.output_tokens` is zero.
+
+Send the same request to `POST /v1/systemone/sequence` for choice lists of up to 512 options. Questions with
+up to 52 options use the same single-token scorer as `/v1/systemone`. For larger lists, the server scores each
+`choice` key as a complete JSON string, sums conditional token log probabilities including the closing quote,
+and normalizes across choices. Each shared token prefix is evaluated once. Longer names can take more model
+steps and have lower joint probabilities. Each request can score up to 512 sequence prefixes across its
+questions. The response and usage fields have the same format.
+
 ## Concurrent requests: `--parallel N`
 
 `--parallel N` (1 to 8) serves N requests at once in batch slots. Further requests wait in arrival order. `--max-context` is shared:

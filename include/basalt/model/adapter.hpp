@@ -177,15 +177,15 @@ public:
     virtual std::string info_words() const { return {}; }
     /// An encoded picture: `n_rows` embedding rows of the model's width (the encoder's whole block). Rows with no
     /// vision support leave the default.
-    virtual Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows) {
-        (void) data; (void) bytes; (void) rows; (void) n_rows;
+    virtual Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, int& nx, int& ny) {
+        (void) data; (void) bytes; (void) rows; (void) n_rows; (void) nx; (void) ny;
         return {Status::NotImplemented, "this model takes no images"};
     }
     /// A request's pictures are encoded: the encoder gives its memory back.
     virtual void images_done() {}
     /// Feeds `n_rows` embedding rows (from encode_image) at positions pos.. instead of token embeddings.
-    virtual Result prefill_embeddings(const float* rows, int n_rows, int64_t pos) {
-        (void) rows; (void) n_rows; (void) pos;
+    virtual Result prefill_embeddings(const float* rows, int n_rows, int nx, int ny, int64_t pos) {
+        (void) rows; (void) n_rows; (void) nx; (void) ny; (void) pos;
         return {Status::NotImplemented, "this model takes no images"};
     }
 };

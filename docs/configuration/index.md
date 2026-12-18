@@ -8,7 +8,7 @@ Every setting: server options, engine flags, and the sampling fields. Effects on
 - [How settings are given](#how-settings-are-given) · [Automatic settings](#automatic-settings) · [Server](#server) · [Model and GPUs](#model-and-gpus)
 - [Context and KV](#context-and-kv-cache) · [Expert cache](#expert-cache-and-memory) · [Prompt](#prompt-processing) · [Drafting](#drafting)
 - [Slots](#parallel-slots) · [Conversation cache](#conversation-cache) · [Vision](#vision) · [Control vectors](#control-vectors)
-- Pages: [models and the router](models.md), [sampling](sampling.md), [adaptive tier](adaptive.md), [examples](examples.md), [diagnostics](diagnostics.md)
+- Pages: [models and the router](models.md), [sampling](sampling.md), [adaptive tier](adaptive.md), [examples](examples.md), [diagnostics](diagnostics.md), [TinyBrain sessions](sessions.md)
 
 ## How settings are given
 
@@ -58,7 +58,7 @@ Command line `--name`; the Where column says which config block takes it.
 | --- | --- | --- | --- | --- |
 | `model` | model entry | path | required | The `.basalt` file: weights, tokenizer, chat template, drafter, vision projector and default sampling. |
 | `alias` | model entry | string | name in the file | The model name the API reports. |
-| `chat-template` | server | path | none | Render prompts with this Jinja file instead of the model's own chat template. |
+| `chat-template` | server or model entry | path | none | Render prompts with this Jinja file. A model entry overrides the server setting for that model. |
 | `host` | server | address | `127.0.0.1` | Listen address. `0.0.0.0` serves the network; never without `api-key`. |
 | `port` | server | integer | `8080` | TCP port. |
 | `api-key` | command line | string | none | Require this key on `/v1/*` (`Authorization: Bearer` or `x-api-key`). Command line only. |
@@ -72,6 +72,8 @@ Command line `--name`; the Where column says which config block takes it.
 | `min-free-vram-mib` | entry | integer | off | Load an unloaded model only when this much VRAM is free; else 503. |
 | `grammar` | entry | switch (`--no-grammar`) | on | Hold tool calls and JSON formats (`json_object`, `json_schema`) to their schema inside the engine. Without it, other JSON formats are refused with 400. |
 | `max-payload-mib` | server | MiB | `256` | Largest request body the server reads; a bigger one gets a 413. |
+| `slop-log-dir` | server | directory | off | Allow [per-request slop reports](../slop-benchmark.md) under this directory. |
+| `slop-log-rules` | server | JSON file | unset | Default observation rules. Requires `slop-log-dir`. |
 | `debug` | server | switch | off | One log line per request, and the raw model text. |
 | `request-lines` | server | switch | off | Echo the per-request summary on stdout. |
 | `temperature`, `top-p`, `top-k`, `min-p`, `presence-penalty`, `frequency-penalty`, `repetition-penalty`, `penalty-last-n`, `seed` | entry | number (`top-k`, `penalty-last-n`, `seed`: integer) | the model file's `sampling`, else the engine's | Default for a request that leaves the field out. See [sampling](sampling.md). |
@@ -191,5 +193,19 @@ A GGUF control vector added to the residual stream. A request switches it with `
 | `control-vector` | engine | file | off | Flash-Next only. A vector at scale 1. |
 | `control-vector-scaled` | engine | `FILE:SCALE[,...]` | off | Flash-Next only. Vectors with their scales. |
 | `control-vector-layer-range` | engine | `A B` | 1 to last layer | Flash-Next only. Layers it applies to, inclusive. |
+| `cvec-decode-only` | engine | switch | off | Steer generated tokens only. The last prompt token produces the first reply token without steering. |
 | `cvec-mode` | engine | `add`, `project` | `add` | Flash-Next only. `add`: h += s v. `project`: h -= s (h.v) v. |
 | `cvec-dir` | engine | `per-layer`, `single:L` | `per-layer` | Flash-Next only. Each layer's own direction, or layer L's everywhere. |
+
+### Extract a control vector
+
+```sh
+bin/basalt --model MODEL.basalt --extract-control-vector positive.txt negative.txt direction.gguf
+```
+
+Use one raw UTF-8 prompt per line in each file. Blank lines are skipped. The extractor runs on one GPU and
+captures the final token's residual after each steerable layer. It averages the residual streams, gives each
+prompt equal weight within its file, and writes the positive-file mean minus the negative-file mean. The
+lists may have different lengths. The output is an unnormalized GGUF for the same model, readable by
+`--control-vector` and `--control-vector-scaled`. Use a new output path. Set `--max-context` if the
+longest prompt needs more room. The extractor reads plain text without a chat template.

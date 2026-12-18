@@ -10,10 +10,25 @@
 namespace basalt::prefill {
 using namespace detail;
 
-bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
+bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err, std::span<float> rows) {
     err.clear();
-    Run run(*this, tokens, n, pos0, err);
+    Run run(*this, tokens, n, pos0, err, rows);
     return run.execute();
+}
+
+bool Prefill::read_final_residuals(std::span<const int64_t> tokens, std::span<float> rows, std::string& err) {
+    auto& m = *impl_;
+    const auto& g = *m.g;
+    if (stage_lb_ != 0 || stage_le_ != g.n_layers || next_ != nullptr || tokens.empty() ||
+        rows.size() != (size_t) (g.n_layers - 1) * (size_t) (g.hc * g.n_embd)) {
+        err = "prefill: invalid control-vector capture";
+        return false;
+    }
+    core::session_zero(*m.ss, g, nullptr, m.cs);
+    const bool ok = run_impl(tokens.data(), (int64_t) tokens.size(), 0, err, rows);
+    // On error the stream can still have copies queued into the caller's rows.
+    if (!ok) cudaStreamSynchronize((cudaStream_t) m.cs);
+    return ok;
 }
 
 bool Prefill::Run::execute() {
@@ -21,6 +36,7 @@ bool Prefill::Run::execute() {
     // stages therefore do not drain the complete remaining GPU chain here.
     s.n_head = g.n_head; s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim; s.idx_n_head = g.idx_q_heads;
     s.idx_dim = g.idx_key_dim;
+    s.idx_top_k = g.idx_top_k; s.idx_block = g.idx_block; s.n_rot = g.n_rot;
     owner.rows_in_place_ = false;
     if (m.hist_on && !rows_in_place) m.hist_tokens += n;   // a kept chunk's tokens counted in the run that kept it
     // The PLE rows of a chunk are read from the model file on the host (an SSD read per missed row): the chunk
@@ -61,8 +77,19 @@ bool Prefill::Run::Chunk::execute() {
     if (!inputs()) return false;
     if (!start_stream()) return false;
     m.ahead_layer[0] = m.ahead_layer[1] = m.guess_layer = -1;
+    const bool capture = !run.residual_rows.empty() && c0 + T == run.n;
     for (int64_t l = LB; l < LE; ++l) {
         if (!layer(l)) return false;
+        if (capture && l > 0) {
+            const size_t width = (size_t) (g.hc * g.n_embd);
+            const auto result = cudaMemcpyAsync(run.residual_rows.data() + (size_t) (l - 1) * width,
+                                                m.R + (size_t) (T - 1) * width,
+                                                width * sizeof(float), cudaMemcpyDeviceToHost, m.cs);
+            if (result != cudaSuccess) {
+                err = std::string("prefill: copying layer residual: ") + cudaGetErrorString(result);
+                return false;
+            }
+        }
     }
     return true;
 }

@@ -39,6 +39,7 @@ struct Block {
     int64_t at = 0;
     std::vector<float> rows;
     int n_rows = 0;
+    int nx = 0, ny = 0;
 };
 
 class SessionRuntime final : public Runtime {
@@ -642,10 +643,12 @@ Flow SessionRequest::prepare_image() {
         if (!ef.read((char*) hdr, sizeof hdr) || hdr[0] != kEmbeddingsMagic) { bad = "bad embeddings file"; break; }
         int64_t run = 0;
         while (i + run < n && ids[(size_t) (i + run)] == runtime_.o.image_pad_id) ++run;
-        if (hdr[1] != run) { bad = "the prompt and its images do not match"; break; }
+        if (hdr[1] != run || hdr[4] != rt_.desc().n_embd) { bad = "the prompt and its images do not match"; break; }
         Block b;
         b.at = i;
         b.n_rows = hdr[1];
+        b.nx = hdr[2];
+        b.ny = hdr[3];
         b.rows.resize((size_t) hdr[1] * (size_t) hdr[4]);
         if (!ef.read((char*) b.rows.data(), (std::streamsize) (b.rows.size() * sizeof(float)))) { bad = "short embeddings file"; break; }
         const int64_t grid[3] = {hdr[1], hdr[2], hdr[3]};
@@ -673,7 +676,7 @@ Flow SessionRequest::read_to(int64_t to) {
         basalt::model::Result r;
         if (image) {
             const Block& b = blocks_[next_block_++];
-            r = rt_.session().prefill_embeddings(b.rows.data(), b.n_rows, at);
+            r = rt_.session().prefill_embeddings(b.rows.data(), b.n_rows, b.nx, b.ny, at);
             at += b.n_rows;
         } else {
             const int64_t end = next_block_ < blocks_.size() ? std::min(to, blocks_[next_block_].at) : to;
@@ -726,12 +729,13 @@ void SessionRuntime::enc_command(const std::string& cmd) {
         std::ifstream f(words[i], std::ios::binary);
         const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
         std::vector<float> rows;
-        int rows_n = 0;
+        int rows_n = 0, nx = 0, ny = 0;
         const auto te = Clock::now();
         const basalt::model::Result er = bytes.empty() ? basalt::model::Result{basalt::model::Status::Error, "cannot read the image " + words[i]}
-                                                       : session().encode_image(bytes.data(), bytes.size(), rows, rows_n);
+                                                       : session().encode_image(bytes.data(), bytes.size(), rows, rows_n, nx, ny);
         if (!er.ok()) { fail = er.message; break; }
-        const int32_t nx = 0, ny = 0, width = (int32_t) (rows.size() / (size_t) rows_n);
+        const int32_t width = (int32_t) model_.desc().n_embd;
+        if (rows_n <= 0 || rows.size() != (size_t) rows_n * width) { fail = "invalid image embeddings"; break; }
         const int32_t hdr[5] = {kEmbeddingsMagic, rows_n, nx, ny, width};
         std::FILE* fo = std::fopen(words[i + 1].c_str(), "wb");
         const bool ok = fo && std::fwrite(hdr, sizeof hdr, 1, fo) == 1 &&

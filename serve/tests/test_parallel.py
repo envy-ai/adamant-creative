@@ -10,6 +10,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
@@ -54,7 +55,8 @@ def reader():
             lines.put(l)
     lines.put(None)
 threading.Thread(target=reader, daemon=True).start()
-print("INFO engine=0.0.1" + (f" batch_slots={fit}" if fit >= 2 else "") +
+print("INFO engine=0.0.1 decision_scores=1 decision_prefix_pin=1" + (f" batch_slots={fit}" if fit >= 2 else "") +
+      (" logprobs=1" if "--token-logprobs" in args else "") +
       (" slot_cache=1" if "--slotcache" in args else "") + (" slot0_solo=1" if s0 else "") +
       (" solo_any_slot=1" if s0 and "--soloany" in args else ""), flush=True)
 print(f"READY {ready} stop", flush=True)
@@ -66,21 +68,45 @@ def reply(ids):            # the rest of the reply after what the prompt already
     k = max(k for k in range(len(R)) if k == 0 or ids[-k:] == R[:k])
     return R[k:]
 active = {}          # slot -> [tokens left, max_new, produced]
+scoring = {}
+token_scores = {}    # slot -> number of alternatives
 stopped = set()      # BSTOPped slots: they end "cancel"
+def scored_token(head, token, top, owner):
+    items = [f"{head} {token} {-0.5 - owner}"]
+    items.extend(f"{65 + i}:{-1.25 - i}" for i in range(top))
+    print(" ".join(items), flush=True)
+
 def window():        # one batch window: every active slot one token
     if fail and len(active) >= 2:     # as the engine: the reason on stdout, then exit code 1
         print("ERR verify batch: layer 34 never rang (graph finished)", flush=True)
         sys.exit(1)
     for b in sorted(active):
+        if b in scoring:
+            if log:
+                log.write(f"BSCORE {b} {len(active)}\n"); log.flush()
+            if b not in stopped:
+                print(f"BSCORE {b} {scoring[b]}", flush=True)
+            fin = "cancel" if b in stopped else "length"
+            print(f"BDONE {b} 0 {fin} 1.0 0 0", flush=True)
+            del scoring[b]
+            stopped.discard(b)
+            del active[b]
+            continue
         left, max_new, produced = active[b]
         got = []
+        top = token_scores.get(b)
         while True:
             t = left.pop(0) if left else 257
             produced += 1
             got.append(t)
-            if t == 257 or produced >= max_new or len(got) >= MULTI:
+            if t == 257 or produced >= max_new or len(got) >= (1 if top is not None else MULTI):
                 break
-        print(f"BT {b} " + " ".join(map(str, got)), flush=True)
+        if top is None:
+            print(f"BT {b} " + " ".join(map(str, got)), flush=True)
+        else:
+            if log:
+                log.write(f"BTL {b} {len(active)}\n"); log.flush()
+            scored_token(f"BTL {b}", t, top, b)
         if t == 257 or produced >= max_new:
             fin = 'stop' if t == 257 else 'cancel' if b in stopped else 'length'
             stopped.discard(b)
@@ -89,6 +115,7 @@ def window():        # one batch window: every active slot one token
                 counts = f" {produced - 1} {2 * (produced - 1)}"
             print(f"BDONE {b} {produced} {fin} 1.0{counts}", flush=True)
             del active[b]
+            token_scores.pop(b, None)
         else:
             active[b] = [left, max_new, produced]
 log = open(args[args.index("--log") + 1], "a") if "--log" in args else None
@@ -156,12 +183,32 @@ while True:
             if bslot is not None:
                 print(f"BADM {slot} 0", flush=True)
             continue
-        n = 1 if bslot is not None else max_new
+        score_key = next((key for key in f[:-1] if key.startswith(("score_ids=", "score_logprobs="))), None)
+        if score_key is not None:
+            scores = "0.25 0.75"
+            if score_key.startswith("score_logprobs="):
+                scores = " ".join(["-2"] * len(score_key.split("=", 1)[1].split(",")))
+            later = bslot is not None and s0 and slot != 0
+            if not later:
+                print(f"SCORE {scores}", flush=True)
+            print(f"DONE 0 {len(ids)} 5.0 0.0 length 0 0 {reused}", flush=True)
+            if bslot is not None:
+                print(f"BADM {slot} {2 if later else 0}", flush=True)
+            if later:
+                active[slot] = [[], 1, 0]
+                scoring[slot] = scores
+            continue
+        top = next((int(key.split("=")[1]) for key in f[:-1] if key.startswith("logprobs=")), None)
+        later = top is not None and bslot is not None and s0 and bslot > 0
+        n = (0 if later else 1) if bslot is not None else max_new
         out = 0
         for t in toks[:n]:
             if stop.is_set():
                 break
-            print(f"T {t}", flush=True)
+            if top is None:
+                print(f"T {t}", flush=True)
+            else:
+                scored_token("TL", t, top, slot if slot is not None else 0)
             out += 1
             time.sleep(STEP)
         fin = "stop" if out and toks[out - 1] == 257 else ("cancel" if stop.is_set() else "length")
@@ -176,10 +223,12 @@ while True:
             mine = [int(x) for x in ids] + toks[:out]
             held[:] = [h for h in held if mine[:len(h)] != h] + [mine]
         if bslot is not None:
-            cont = fin == "length" and max_new > 1
+            cont = fin == "length" and max_new > out
             if cont:
-                active[slot] = [toks[1:], max_new, 1]
-            print(f"BADM {slot} {1 if cont else 0}", flush=True)
+                active[slot] = [toks[out:], max_new, out]
+                if top is not None:
+                    token_scores[slot] = top
+            print(f"BADM {slot} {2 if cont and later else int(cont)}", flush=True)
         continue
     if line:
         print("ERR unknown " + line[:20], flush=True)
@@ -217,7 +266,7 @@ class ParallelService(unittest.TestCase):
     """The real ProcessEngine and Service over HTTP, the fake engine behind them."""
 
     def start(self, slots, fit=None, slot_cache=False, fail=False, ready=None, multi=None, drafts=False, counts=False,
-              nopp=False, reuse=False, slot0_solo=False, solo_any=False, pms=False):
+              nopp=False, reuse=False, slot0_solo=False, solo_any=False, pms=False, token_logprobs=False):
         self.tmp = tempfile.TemporaryDirectory()
         script = Path(self.tmp.name) / "fake_engine.py"
         script.write_text(FAKE_BATCH, encoding="utf-8")
@@ -235,6 +284,7 @@ class ParallelService(unittest.TestCase):
         extra += ["--slot0solo"] if slot0_solo else []
         extra += ["--soloany"] if solo_any else []
         extra += ["--pms"] if pms else []
+        extra += ["--token-logprobs"] if token_logprobs else []
         with mock.patch.object(subprocess, "Popen",
                                lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw)):
             self.engine = ProcessEngine("basalt", extra)
@@ -272,6 +322,97 @@ class ParallelService(unittest.TestCase):
         self.start(4, fit=0)
         self.assertEqual(self.engine.batch, 0)
         self.assertEqual(self.chat("hi")["choices"][0]["message"]["content"], "ok, done.")
+
+    def test_eight_scored_streams_with_assistant_prefixes(self):
+        self.start(8, slot_cache=True, slot0_solo=True, solo_any=True, token_logprobs=True)
+        begin = threading.Barrier(8)
+
+        def stream(i):
+            reply = "ok, " + "la " * 15 + "done."
+            top = (0, 4, 20)[i % 3]
+            prefix = reply[:i+1]
+            body = {"model": "basalt", "messages": [
+                {"role": "user", "content": f"LONGREPLY {i}"},
+                {"role": "assistant", "content": prefix},
+            ], "max_tokens": 64, "reasoning_effort": "none", "stream": True,
+                "logprobs": True, "top_logprobs": top}
+            req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(body).encode(),
+                                         headers={"Content-Type": "application/json"})
+            begin.wait(timeout=5)
+            with urllib.request.urlopen(req, timeout=15) as response:
+                events = [line.strip()[6:] for line in response if line.startswith(b"data: ")]
+            self.assertEqual(events.pop(), b"[DONE]")
+            choices = [choice for event in events for choice in json.loads(event)["choices"]]
+            samples = [sample for choice in choices for sample in (choice.get("logprobs") or {}).get("content", [])]
+            self.assertEqual("".join(choice["delta"].get("content") or "" for choice in choices), reply[i+1:])
+            self.assertEqual([sample["id"] for sample in samples], list(reply[i+1:].encode()))
+            for sample in samples:
+                self.assertEqual([alt["id"] for alt in sample["top_logprobs"]], list(range(65, 65 + top)))
+            terminal = choices[-1]["logprobs"]["terminal"]
+            self.assertEqual(terminal["reason"], "eos_token")
+            self.assertEqual(terminal["sample"]["id"], 257)
+            score = terminal["sample"]["logprob"]
+            self.assertTrue(all(sample["logprob"] == score for sample in samples))
+            return score
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            self.assertEqual(set(pool.map(stream, range(8))), {-0.5 - slot for slot in range(8)})
+        lines = [line.split() for line in self.log.read_text().splitlines()]
+        self.assertTrue(any(words[0] == "BTL" and words[2] == "8" for words in lines))
+        self.assertTrue(all(words[0] not in ("GEN", "SGEN") for words in lines))
+
+    def test_cancel_scored_slot_while_ordinary_slot_decodes(self):
+        self.start(2, slot_cache=True, slot0_solo=True, solo_any=True, token_logprobs=True)
+        scored = {"logprobs": True, "top_logprobs": 4}
+        gen = self.engine.generate(list(b"LONGREPLY scored"), 64, scored, threading.Event())
+        try:
+            self.assertEqual(next(gen)["id"], ord("o"))
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                other = pool.submit(self.chat, "LONGREPLY ordinary")
+                for sample in gen:
+                    if sample is not None and any(line.endswith(" 2") and line.startswith("BTL ")
+                                                  for line in self.log.read_text().splitlines()):
+                        break
+                else:
+                    self.fail("scored and ordinary requests did not overlap")
+                gen.close()
+                self.assertEqual(other.result(timeout=10)["choices"][0]["message"]["content"],
+                                 "ok, " + "la " * 15 + "done.")
+        finally:
+            gen.close()
+        new = list(self.engine.generate(list(b"reused slot"), 2, scored, threading.Event()))
+        self.assertEqual([sample["id"] for sample in new if sample is not None], list(b"ok"))
+        self.assertFalse(any(self.engine.slot_busy))
+
+    def check_decision_beside_chat(self, path, criteria):
+        self.start(2, slot0_solo=True, solo_any=True)
+        body = {"model": "basalt", "state": "I want a refund",
+                "questions": {"route": {"type": "choice", "criteria": criteria}}}
+        req = urllib.request.Request(self.base + path, data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            chat = pool.submit(self.chat, "LONGREPLY")
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                if self.log.exists() and "SGEN" in self.log.read_text():
+                    break
+                time.sleep(0.01)
+            with urllib.request.urlopen(req, timeout=10) as response:
+                decision = json.load(response)
+            self.assertEqual(chat.result(timeout=10)["choices"][0]["message"]["content"], "ok, " + "la " * 15 + "done.")
+        self.assertIn("BSCORE 1 2", self.log.read_text().splitlines())
+        self.assertFalse(any(self.engine.slot_busy))
+        return decision["answers"]["route"]
+
+    def test_decision_runs_in_a_slot_beside_chat(self):
+        answer = self.check_decision_beside_chat("/v1/systemone", {"shipping": None, "refund": None})
+        self.assertEqual(answer["choice"], "refund")
+        self.assertEqual(answer["probabilities"], {"shipping": 0.25, "refund": 0.75})
+
+    def test_sequence_runs_in_a_slot_beside_chat(self):
+        answer = self.check_decision_beside_chat("/v1/systemone/sequence", {"refund": None, "refund request": None})
+        self.assertEqual(answer["choice"], "refund request")
+        self.assertEqual(answer["probabilities"], {"refund": 0.25, "refund request": 0.75})
 
     def test_concurrent_requests_share_the_slots(self):
         self.start(2)

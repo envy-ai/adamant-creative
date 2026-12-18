@@ -25,7 +25,10 @@ from serve.util.text import Detokenizer, StopMatcher, control_literals, stop_str
 from serve.engine.image_source import USAGE as IMAGE_USAGE, ImageRefused, ImageSources
 from serve.engine.vision import IMAGE_WAITING_BYTES, Vision
 from serve.api.grammar import grammar_spec, unenforced
+from serve.engine.guards import GUARD_KEY, GUARD_PROGRESS, GuardSession
+from serve.slop import SLOP_KEY
 from serve.api.logprobs import VisibleLogprobs
+from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY
 from serve.api.prefix import supported as prefix_supported
 from serve.config import GRAMMAR_DEFAULT
 
@@ -103,6 +106,7 @@ class Service:
         self.grammar = grammar                        # the `grammar` option: every tool or JSON request gets one
         self.grammar_engine = grammar_engine          # the engine understands the request key
         self.sampling_defaults = dict(sampling_defaults or {})   # the model file's sampling defaults
+        self.sessions = None
         self.fifo = threading.Lock()
         self.stopping = threading.Event()               # set at shutdown: nothing starts the engine again
         self.embeddings = threading.local()           # this request's image embeddings file
@@ -122,6 +126,7 @@ class Service:
         self.allowed_hosts: list[str] = []
         self.host_names: set[str] = set(LOOPBACK_NAMES)
         self.status = {"busy": False, "queued": 0}      # what the model is doing now
+        self.scoring = 0                               # decision requests using the engine
         self.rate = collections.deque(maxlen=RATE_SAMPLES)   # (time, generated) samples
         # parallel mode: each running request's own status and rate window; self.status shows the newest
         self.live_reqs: dict[int, tuple[dict, collections.deque]] = {}
@@ -291,6 +296,8 @@ class Service:
             print(f"[server] warning: the engine stopped (exit code {code}), restarting it", flush=True)
         try:
             tries = 1 if self.booting else self.start_tries   # the start-up load tries once
+            if self.sessions is not None:
+                self.sessions.invalidate(self.model)
             self.engine.restart(tries=tries) if tries else self.engine.restart()
         except EngineStartError as e:                   # a line, not a traceback
             print(f"[server] error: {e}", flush=True)
@@ -372,6 +379,8 @@ class Service:
         """End the engine for another model's turn: no request runs (the router drained them). A sleeping engine gets
         its GPU state back for its exit, without refilling its caches."""
         with self.fifo:
+            if self.sessions is not None:
+                self.sessions.invalidate(self.model)
             if hasattr(self.engine, "unload"):
                 self.engine.unload()
             if self.vision is not None and hasattr(self.vision, "unload"):
@@ -410,7 +419,7 @@ class Service:
             if getattr(self.engine, "asleep", False) is True:
                 return "asleep"
             with self.status_lock:
-                if self.status.get("busy") or self.status.get("queued"):
+                if self.scoring or self.status.get("busy") or self.status.get("queued"):
                     return "busy"
             if idle_for is not None and time.time() - (self.last_request_at or self.started_at) < idle_for:
                 return "busy"
@@ -490,13 +499,15 @@ class Service:
             if not self.engine.alive():
                 return "not loaded"
             with self.status_lock:
-                if self.status.get("busy") or self.status.get("queued"):
+                if self.scoring or self.status.get("busy") or self.status.get("queued"):
                     return "busy"
             if idle_for is not None and time.time() - (self.last_request_at or self.started_at) < idle_for:
                 return "busy"
             if getattr(self.engine, "asleep", False) is True:
                 self._wake()
             self.engine.unload()
+            if self.sessions is not None:
+                self.sessions.invalidate(self.model)
             if self.vision is not None and hasattr(self.vision, "unload"):
                 self.vision.unload()
             print(f"[server] model unloaded{f' after {idle_for:.0f} s idle' if idle_for else ''}, the next request loads it", flush=True)
@@ -704,7 +715,8 @@ class Service:
             "context": {"native": ctx, "max_positions": ctx},
             "concurrency": {"serving": max(1, int(getattr(self.engine, "batch", 0) or 0)),
                             "requested": max(1, int(getattr(self.engine, "batch", 0) or 0))},
-            "dialects": ["/v1/chat/completions", "/v1/messages", "/v1/responses"],
+            "dialects": ["/v1/chat/completions", "/v1/messages", "/v1/responses",
+                         "/v1/systemone", "/v1/systemone/sequence"],
             "vision": {"enabled": images, "available": images, "error": None},
             "activity": {"requests": self.requests_done + int(busy), "in_flight": int(busy) + int(s.get("queued") or 0),
                          "last_request_at": int(last_at) if last_at else None},
@@ -764,7 +776,7 @@ class Service:
         return self.tok.encode(prompt, parse_special=True, plain=plain)
 
     def resolve_prefix(self, spec, messages, tools, kwargs, ids, *, continue_assistant=False,
-                       source_order=None) -> int | None:
+                       source_order=None, session=None) -> int | None:
         """Find the shared token start of the prepared prompt."""
         if getattr(self.embeddings, "path", None):
             print("[server] warning: strata_prefix ignored: image prompt", flush=True)
@@ -779,10 +791,11 @@ class Service:
             if isinstance(ids, PromptText) and n < (1 << 63):
                 return n
         else:
-            head = self._prefix_head(spec, messages, tools, kwargs, continue_assistant, source_order=source_order)
+            head = self._prefix_head(spec, messages, tools, kwargs, continue_assistant,
+                                     source_order=source_order, session=session)
             if head:
                 if isinstance(ids, PromptText):
-                    ids = ids.tokenize(joined_tail=bool(self.engine.info.get("text_prompt")))
+                    ids = ids.tokenize(joined_tail=bool(self.engine.info.get("text_prompt")), session=session)
                 n = 0
                 for a, b in zip(head, ids):
                     if a != b:
@@ -795,7 +808,8 @@ class Service:
         print("[server] warning: strata_prefix ignored: no usable prefix", flush=True)
         return None
 
-    def _prefix_head(self, spec, messages, tools, kwargs, continue_assistant, *, source_order=None) -> list[int]:
+    def _prefix_head(self, spec, messages, tools, kwargs, continue_assistant, *, source_order=None,
+                     session=None) -> list[int]:
         chars = spec.get("chars")
         boundary = spec["messages"] if chars is None else spec["message"]
         if boundary >= len(messages):
@@ -825,8 +839,7 @@ class Service:
             if cut < 0:
                 return []
             text, plain = text[:cut], [(a, min(b, cut)) for a, b in plain if a < cut]
-        return self.tok.encode(text, parse_special=True, plain=plain) if plain \
-            else self.tok.encode(text, parse_special=True)
+        return PromptText.encode_text(self.tok, text, plain, session)
 
     def prepare(self, messages, tools, kwargs, max_new=None, force=None, image_access=None, *, continue_assistant=False):
         """Return (ids, thinking, max_new); an unset or non-positive max_new means the rest of the context.
@@ -1162,7 +1175,8 @@ class Service:
                         rate.clear()                    # drop the previous request's samples
                     before = getattr(self.engine, "last", None)
                     stop_ids = self.stop_ids
-                    if scored and hasattr(self.engine, "eos_ids"):
+                    guarded = GUARD_KEY in (sampling or {})
+                    if (scored or guarded) and hasattr(self.engine, "eos_ids"):
                         stop_ids = stop_ids | self.engine.eos_ids()
                     last_print = time.time()
                     prompt, thought = ids, 0            # reasoning tokens so far
@@ -1174,6 +1188,14 @@ class Service:
                         leg_last = getattr(self.engine, "last", None) if scored else None
                         if isinstance(ids, PromptText) and ids.max_new:
                             max_new = ids.max_new       # settled by the engine at PT (a clipped cap)
+                        if guarded:
+                            if emb:
+                                raise ValueError("generation_guards does not support image embeddings")
+                            policy = GuardSession(self.guard_worker, self.tok, sampling["generation_guards"],
+                                                  stop_ids, self.engine.max_context, parser.state == "reasoning",
+                                                  report=sampling.get(SLOP_KEY),
+                                                  banned_ids=(i for i, b in sampling.get(BIAS_KEY, {}).items() if b == -100))
+                            sampling = {**sampling, GUARD_KEY: policy}
                         gen = self.engine.generate(prompt, max_new - n, sampling, cancel, embeddings=emb) if emb \
                             else self.engine.generate(prompt, max_new - n, sampling, cancel)
                         seg, wrap, leaving = [], False, False   # this pass's tokens; budget reached; consumer left
@@ -1190,19 +1212,19 @@ class Service:
                                 if thinking and not budget_ready and (not isinstance(ids, PromptText) or ids.n is not None):
                                     budget = self.answer_budget(budget_req, max_new, budget)
                                     budget_ready = True
-                                if t is None:               # heartbeat
+                                if t is None or t is GUARD_PROGRESS:
                                     if isinstance(ids, PromptText) and ids.n is not None and st.get("prompt_tokens") != ids.n:
                                         with self.status_lock:  # the engine has counted the prompt
                                             st.update(prompt_tokens=ids.n, max_tokens=ids.max_new or max_new)
                                     last_print = self._progress(last_print, st=st)
                                     last_out = time.monotonic()
-                                    yield "ping", None
+                                    yield "ping", t
                                     continue
                                 sample = t if isinstance(t, dict) else None
                                 if aligner is not None:
                                     if sample is None:
                                         raise EngineError("the engine omitted requested token logprobs")
-                                    if len(sample["top"]) != sampling.get("top_logprobs", 0):
+                                    if not guarded and len(sample["top"]) != sampling.get("top_logprobs", 0):
                                         raise EngineError("the engine returned the wrong number of top token logprobs")
                                     t = sample["id"]
                                 elif sample is not None:
@@ -1292,6 +1314,8 @@ class Service:
                                 and run_last.get("reused") is not None:
                             reused0 = min(int(run_last["reused"]), len(ids))    # later passes extend this reply
                         if not (wrap or opens or ended_thinking) or cancel.is_set():
+                            if guarded and finish == "length" and isinstance(run_last, dict) and run_last is not before:
+                                finish = run_last.get("finish", finish)
                             if (scored and finish == "length" and isinstance(run_last, dict)
                                     and run_last is not leg_last and run_last.get("finish") == "cancel"):
                                 finish = "cancel"

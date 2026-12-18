@@ -1,4 +1,5 @@
 #include <algorithm>
+#include "basalt/models/qwen4exp/decode/rollback.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
@@ -106,6 +107,93 @@ bool equal(const ConversationKv& a,const ConversationKv& b) {
     return a.k==b.k && a.v==b.v && a.k_scale==b.k_scale && a.v_scale==b.v_scale && a.pooled==b.pooled;
 }
 
+void rollback_branches(SessionState& ss, const ModelGeometry& g, const ConversationStateSizes& sizes) {
+    DecodeRollback ring;
+    std::string err;
+    const auto limit = std::numeric_limits<size_t>::max();
+    const size_t per = sizes.gdn + sizes.ple + sizes.tail + sizes.dead + sizes.block_pos;
+    check(!ring.reserve(ss,g,0,7,limit,err), "zero checkpoint stride refused");
+    check(!ring.reserve(ss,g,1,limit,limit,err), "checkpoint count overflow refused");
+    check(!ring.reserve(ss,g,3,7,5*per-1,err) && !ring.bytes(), "prompt anchor included in budget");
+    if (ss.qsa_states[0].kv_mode==2) {
+        check(!ring.reserve(ss,g,3,7,limit,err), "ring KV refused");
+        return;
+    }
+    check(ring.reserve(ss,g,3,7,5*per,err) && ring.bytes()==5*per, "bounded rollback allocation");
+    auto& st = ss.qsa_states[0];
+    auto fill = [&](int value) {
+        cuda_check(cudaMemset(ss.gdn_state,value,sizes.gdn));
+        cuda_check(cudaMemset(ss.ple_hist,value+1,sizes.ple));
+        cuda_check(cudaMemset(st.idx_tail,value+2,sizes.tail));
+        cuda_check(cudaMemset(st.idx_dead,value+3,sizes.dead));
+        cuda_check(cudaMemset(st.idx_block_pos,value+4,sizes.block_pos));
+        cuda_check(cudaMemset(st.idx_pooled,0,st.idx_pooled_rows*sizes.dead));
+        cuda_check(cudaDeviceSynchronize());
+    };
+    std::vector<int32_t> ids{1,2,3}, pending{999};
+    ConversationCheckpoint base, first, second;
+    auto record = [&](int value, ConversationCheckpoint* reference) {
+        fill(value);
+        check(ring.record(ids.size(),err), "record consumed prefix");
+        if (reference) {
+            reference->ids=ids;
+            check(conversation_checkpoint_save(*reference,ss,g,err), "capture independent host reference");
+        }
+    };
+    auto verify = [&](const ConversationCheckpoint& ref) {
+        ConversationCheckpoint actual;
+        actual.ids=ids;
+        check(conversation_checkpoint_save(actual,ss,g,err), "read back restored branch");
+        check(ids==ref.ids && actual.state_a==ref.state_a && actual.state_b==ref.state_b &&
+              actual.state_c==ref.state_c && actual.state_d==ref.state_d && actual.state_e==ref.state_e,
+              "rollback matches host checkpoint bytes");
+        check(ss.ple_prev[0]==ids[ids.size()-2] && ss.ple_prev[1]==ids.back(), "restored PLE IDs");
+        std::vector<uint8_t> spare(sizes.dead);
+        cuda_check(cudaMemcpy(spare.data(),st.idx_pooled+(ids.size()/g.idx_block)*g.idx_key_dim,
+                              sizes.dead,cudaMemcpyDeviceToHost));
+        check(std::equal(spare.begin(),spare.end(),ref.state_d.begin()), "restored moving pooled row");
+    };
+    record(3,&base);
+    check(!ring.record(5,err), "skipped anchor refused");
+    for (int i=4;i<=21;++i) {
+        ids.push_back(i);
+        record(i,i==12 ? &first : nullptr);
+    }
+    check(ring.oldest()==14, "fast rollback floor after wraparound");
+    check(ring.replace(10,0,42,ids,pending,err) &&
+          pending==std::vector<int32_t>({4,5,6,7,8,9,10,42}), "deep rewind replays from prompt");
+    verify(base);
+    for (auto id:pending) {
+        ids.push_back(id);
+        record((int)ids.size(),ids.size()==12 ? &first : nullptr);
+    }
+    for (int i=12;i<=21;++i) {
+        ids.push_back(i);
+        record(i,i==12 ? &first : nullptr);
+    }
+    pending = {999};
+    check(!ring.replace(14,15,42,ids,pending,err), "released token protected");
+    check(!ring.replace(22,0,42,ids,pending,err) && ids.size()==21 && pending==std::vector<int32_t>{999},
+          "invalid rewind leaves journal untouched");
+    check(ring.replace(14,14,42,ids,pending,err) && pending==std::vector<int32_t>{13,14,42},
+          "wraparound retains anchor before release boundary");
+    verify(first);
+    check(!ring.replace(18,14,43,ids,pending,err), "discarded future is inaccessible");
+    for (auto id:pending) {
+        ids.push_back(id);
+        record(50+(int)ids.size(),ids.size()==15 ? &second : nullptr);
+    }
+    ids.push_back(55);
+    record(66,nullptr);
+    check(ring.replace(15,15,77,ids,pending,err) && pending==std::vector<int32_t>{77},
+          "exact anchor replacement needs no replay");
+    verify(second);
+    check(!ring.replace(14,0,78,ids,pending,err), "release boundary cannot move backwards");
+    check(ring.replace(15,15,79,ids,pending,err) && pending==std::vector<int32_t>{79},
+          "replace the same unconsumed head again");
+    verify(second);
+}
+
 void full_session(int fmt, int mode, int experts) {
     Fixture main(fmt,mode), draft(fmt==3?kKvInt8:fmt,2);
     auto& g=main.g;
@@ -135,6 +223,7 @@ void full_session(int fmt, int mode, int experts) {
                               main.state.idx_dead,sizes.dead,cudaMemcpyDeviceToDevice));
         cuda_check(cudaDeviceSynchronize());
     };
+    rollback_branches(ss,g,sizes);
     fill(13);
     ConversationCheckpoint checkpoint;
     checkpoint.ids.assign(ids.begin(),ids.begin()+3);

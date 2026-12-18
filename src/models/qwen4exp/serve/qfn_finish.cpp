@@ -10,6 +10,17 @@ Flow QfnRequest::complete_begin() {
         std::printf("ERR %s\n", runtime_.err.c_str());
         return Flow::error;
     }
+    if (!cancelled && steer_decode_only() && (int64_t) consumed.size() > n && runtime_.o.prompt_cache > 0) {
+        runtime_.ckd_finish();
+        const auto end = std::find_if(runtime_.checks.begin(), runtime_.checks.end(),
+            [&](const ConvCheckpoint& c) { return (int64_t) c.ids.size() == n - 1; });
+        if (end != runtime_.checks.end() && checkpoint_mount(*end)) {
+            consumed.resize((size_t) (n - 1));
+        } else {
+            consumed.clear();
+            runtime_.checks.clear();
+        }
+    }
     if (runtime_.pipe_on)
         basalt::log::info("basalt serve", "pipelined windows: %lld launched, %lld held", (long long) pair_runs,
                           (long long) pair_holds);
@@ -76,10 +87,11 @@ bool QfnRequest::slot_draft_keep(int slot) {
 void QfnRequest::slot_set_sampling(int slot) { runtime_.ver.set_slot_sampling(slot, req_sp); }
 
 void QfnRequest::slot_init(BSlot& sl) {
+    if (steer_decode_only()) sl.cvec_from = n;
     sl.script = std::move(runtime_.bscript[(size_t) runtime_.admit_slot].first);
     sl.rng.seed(runtime_.bscript[(size_t) runtime_.admit_slot].second);
     runtime_.bscript[(size_t) runtime_.admit_slot].first.clear();
-    if (runtime_.batch_spec && runtime_.o.suffix_draft > 0) {
+    if (sl.score_ids.empty() && runtime_.batch_spec && runtime_.o.suffix_draft > 0) {
         sl.sfx = std::make_unique<basalt::spec::SuffixDrafter>(std::max(1, runtime_.o.suffix_draft), 64,
                                                                (size_t) runtime_.o.max_context + 4096);
         for (int32_t t : runtime_.live) sl.sfx->append(t);

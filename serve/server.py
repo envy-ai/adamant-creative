@@ -21,6 +21,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))   # also runnable as a script
+from serve.api.sessions import Registry  # noqa: E402
 from serve import ROOT, service  # noqa: E402
 from serve.config import (build_parser, check_engine_flags,  # noqa: E402
                           engine_flags_of, grammar_words, model_line, model_settings, sampling_defaults_from_config,
@@ -233,7 +234,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
         engine, vision, sampling_defaults = MockEngine(tok, a.script or [
             "Thinking about it.</think>\n\nHello from the mock engine."], batch=a.parallel or 0), None, dict(a.sampling_launch)
     # the model's exported template, else the bundled one
-    dialect = dialect_for(cfg.get("arch"))
+    dialect = dialect_for(cfg.get("arch"), getattr(tok, "pre", None))
     template = files["chat_template.jinja"].decode("utf-8") if "chat_template.jinja" in files else \
         (ROOT / "serve/chat_template.jinja").read_text(encoding="utf-8")
     if a.chat_template:
@@ -245,6 +246,19 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
                   model_name=cfg.get("model_name", "basalt"), vision=vision,
                   sampling_defaults=sampling_defaults, fit_max_tokens=a.fit_max_tokens, grammar=a.grammar,
                   grammar_engine=bool(a.mock_engine or has_grammar), dialect=dialect)
+    svc.guard_worker = None
+    if a.slop_log_dir or a.slop_log_rules:
+        from serve.slop import configure
+        try:
+            configure(svc, a.slop_log_dir, a.slop_log_rules)
+        except (OSError, ValueError) as exc:
+            fail(f"slop logging: {exc}")
+    if a.generation_guard_worker:
+        import shutil
+        path = Path(a.generation_guard_worker)
+        if not path.is_absolute() or not path.is_file() or not shutil.which("node"):
+            fail("--generation-guard-worker requires an absolute worker file and node on PATH")
+        svc.guard_worker = str(path)
     svc.logs = logs
     svc.idle_unload_s = a.idle_unload or 0
     svc.idle_sleep_s = a.idle_sleep or 0
@@ -312,6 +326,11 @@ def main() -> int:
         c["shared_items"], c["name_width"] = shared, width
     services = [build_model(m[0], cfg, logs, multi, known) for m, cfg in zip(settings, cfgs)]
     check_models(services)
+    if a.session_cache_mib:
+        registry = Registry(max_bytes=a.session_cache_mib << 20, max_sessions=a.session_cache_count,
+                            ttl=a.session_idle_seconds)
+        for model in services:
+            model.sessions = registry
     router = Router(services)
     svc = router.front
     svc.image_sources = image_sources

@@ -6,7 +6,9 @@
 
 #include "request.hpp"
 #include "reply_rows.hpp"
+#include "decision_scores.hpp"
 #include "basalt/kernels/logprobs.hpp"
+#include "token_scores.hpp"
 
 namespace basalt::program::serve {
 
@@ -32,7 +34,10 @@ Flow Request::decode_loop(B& b) {
     if (cancelled) finish = "cancel";
 
     const bool score_reply = B::kLogprobs && req_logprobs >= 0;
+    const bool decision = !req_score_ids.empty();
     std::vector<basalt::kernels::LogprobItem> scores;
+    std::vector<float> raw_logits;
+    std::vector<double> decision_scores;
     const std::vector<int64_t>& eos_ids = runtime_.o.eos_ids;
     while (!cancelled && produced_n < max_new && (!in_slot || solo_req)) {   // (a batch slot's first token comes from the batch window)
         int T = 1;
@@ -87,10 +92,14 @@ Flow Request::decode_loop(B& b) {
         } else if constexpr (kSpec) {
             a = b.accept_drafts(T);
         }
-        if (gguard != nullptr && gguard->on()) {
+        if (guard_pending.empty() && gguard != nullptr && gguard->on()) {
             // the first sampled token the grammar refuses is drawn again under the grammar's mask, and the window ends there
             const int miss = gguard->scan(outv.data(), a + 1);
             if (miss >= 0) {
+                if (guard_draw_masked) {
+                    std::printf("ERR generation guards: masked token violates grammar\n");
+                    return Flow::error;
+                }
                 gguard->mask_bias(req_bias, grammar_bias);
                 int32_t gtok = 0;
                 if (!b.resample_row(miss, p, grammar_bias, gtok, runtime_.err)) {
@@ -125,11 +134,27 @@ Flow Request::decode_loop(B& b) {
         const Clock::time_point tw1 = Clock::now();
         // the picks this window sends and the rows it keeps: a window that ends the reply keeps no row past its
         // last pick, and that pick is the next token, as at any window's end
-        const ReplyRows rr = reply_rows(outv.data(), e0, a, produced_n, max_new, eos_ids, ppl != nullptr);
+        const bool forced = !guard_pending.empty();
+        if (forced) {
+            outv[e0] = guard_pending.back();
+            guard_pending.pop_back();
+        }
+        const ReplyRows rr = decision ? ReplyRows{0, true, T}
+                                      : reply_rows(outv.data(), e0, a, produced_n, max_new, eos_ids, ppl != nullptr);
+        if (decision) {
+            std::vector<float> logits((size_t) runtime_.n_vocab);
+            if (!b.copy_logits(e0, logits.data()) ||
+                !score_decision_row(logits, req_score_ids, req_score_logprobs, decision_scores)) {
+                std::printf("ERR reading the decision logits failed\n");
+                return Flow::error;
+            }
+        }
         if constexpr (B::kLogprobs) {
-            if (score_reply && rr.emit > 0) {
+            if (!forced && score_reply && rr.emit > 0) {
                 scores.resize((size_t) rr.emit * (req_logprobs + 1));
-                if (!b.score_tokens(e0, rr.emit, outv.data() + e0, scores.data(), runtime_.err)) {
+                if (req_raw_logit) raw_logits.resize(rr.emit);
+                if (!b.score_tokens(e0, rr.emit, outv.data() + e0, scores.data(), runtime_.err,
+                                    req_raw_logit ? raw_logits.data() : nullptr)) {
                     std::printf("ERR %s\n", runtime_.err.c_str());
                     return Flow::error;
                 }
@@ -154,13 +179,15 @@ Flow Request::decode_loop(B& b) {
             after_ran = true;
             commit_ok = hold ? true : b.commit(keep, cerr, 1);
             if (!hold) tier.after_commit();
-            for (int i = e0; i <= a && produced_n < max_new && !eos; ++i) {
+            for (int i = e0; i < e0 + rr.emit; ++i) {
+                if (forced) {
+                    ++produced_n;
+                    basalt::core::progress_beat();
+                    continue;
+                }
                 if (score_reply) {
                     const auto* row = scores.data() + (size_t) (i - e0) * (req_logprobs + 1);
-                    std::printf("TL %d %.9g", (int) row[0].id, (double) row[0].logprob);
-                    for (int k = 1; k <= req_logprobs; ++k)
-                        std::printf(" %d:%.9g", (int) row[k].id, (double) row[k].logprob);
-                    std::printf("\n");
+                    emit_token_logprobs(-1, row, req_logprobs, req_raw_logit ? &raw_logits[i - e0] : nullptr);
                 } else {
                     std::printf("T %d\n", (int) outv[(size_t) i]);
                 }
@@ -199,6 +226,29 @@ Flow Request::decode_loop(B& b) {
             if (timed_round && !eos) b.observe_policy(from_sfx, T, a, sfx_match, round0);
         }
         b.mark_loop_end();
+        if (decision) {
+            p += keep;
+            if (runtime_.halted()) finish = "cancel";
+            else emit_decision_scores(-1, decision_scores);
+            break;
+        }
+        if constexpr (requires { b.guard_step(false, false, eos); }) {
+            if (req_guard) {
+                x = outv[(size_t) keep - 1];
+                p += keep;
+                bool ended = false;
+                if (!b.guard_step(forced, eos, ended)) {
+                    b.decode_end();
+                    std::printf("ERR generation guards: %s\n", runtime_.err.c_str());
+                    return Flow::error;
+                }
+                if (ended) break;
+                if (runtime_.halted()) { finish = "cancel"; break; }
+                b.shed_low();
+                b.stamp_loop_end();
+                continue;
+            }
+        }
         if (eos) { finish = "stop"; break; }
         b.shed_low();
         if (runtime_.halted()) { finish = "cancel"; break; }

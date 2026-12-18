@@ -7,7 +7,7 @@
 - [设置如何给出](#设置如何给出) · [自动设置](#自动设置) · [服务器](#服务器) · [模型与 GPU](#模型与-gpu)
 - [上下文与 KV](#上下文与-kv-缓存) · [专家缓存](#专家缓存与内存) · [提示词](#提示词处理) · [drafting](#drafting)
 - [槽位](#并行槽位) · [会话缓存](#会话缓存) · [视觉](#视觉) · [控制向量](#控制向量)
-- 页面：[模型与路由](models.md)、[采样](sampling.md)、[自适应层](adaptive.md)、[示例](examples.md)、[诊断](diagnostics.md)
+- 页面：[模型与路由](models.md)、[采样](sampling.md)、[自适应层](adaptive.md)、[示例](examples.md)、[诊断](diagnostics.md)、[TinyBrain 会话](sessions.md)
 
 ## 设置如何给出
 
@@ -56,7 +56,7 @@ bin/basalt serve MODEL.basalt [--python PY] [options]
 | --- | --- | --- | --- | --- |
 | `model` | 模型条目 | 路径 | 必填 | `.basalt` 文件：权重、分词器、chat 模板、drafter、vision projector 和默认采样。 |
 | `alias` | 模型条目 | 字符串 | 文件中的名字 | API 报告的模型名。 |
-| `chat-template` | 服务器 | 路径 | 无 | 用此 Jinja 文件渲染提示，代替模型自带的聊天模板。 |
+| `chat-template` | 服务器或模型条目 | 路径 | 无 | 用此 Jinja 文件渲染提示。模型条目可覆盖该模型的服务器设置。 |
 | `host` | server | 地址 | `127.0.0.1` | 监听地址。`0.0.0.0` 对外服务；绝不要不带 `api-key` 这样用。 |
 | `port` | server | 整数 | `8080` | TCP 端口。 |
 | `api-key` | 命令行 | 字符串 | 无 | 要求 `/v1/*` 带上这个 key（`Authorization: Bearer` 或 `x-api-key`）。仅命令行。 |
@@ -70,6 +70,8 @@ bin/basalt serve MODEL.basalt [--python PY] [options]
 | `min-free-vram-mib` | 条目 | 整数 | 关闭 | 只有空闲 VRAM 达到这个量才加载未加载的模型；否则 503。 |
 | `grammar` | 条目 | 开关（`--no-grammar`） | 开启 | 在引擎内把工具调用和 JSON 格式（`json_object`、`json_schema`）约束到 schema。关闭时其他 JSON 格式以 400 拒绝。 |
 | `max-payload-mib` | server | MiB | `256` | 服务器读取的最大请求体；更大的得到 413。 |
+| `slop-log-dir` | server | 目录 | 关闭 | 允许按请求在此目录下生成[套话报告](../slop-benchmark.md)。 |
+| `slop-log-rules` | server | JSON 文件 | 未设置 | 默认观察规则。需要 `slop-log-dir`。 |
 | `debug` | server | 开关 | 关闭 | 每个请求一行日志，并输出模型的原始文本。 |
 | `request-lines` | server | 开关 | 关闭 | 在 stdout 回显逐请求摘要。 |
 | `temperature`、`top-p`、`top-k`、`min-p`、`presence-penalty`、`frequency-penalty`、`repetition-penalty`、`penalty-last-n`、`seed` | 条目 | 数字（`top-k`、`penalty-last-n`、`seed` 为整数） | 模型文件的 `sampling`，否则引擎的 | 请求未给出该字段时的默认值。见[采样](sampling.md)。 |
@@ -189,5 +191,18 @@ bin/basalt serve MODEL.basalt [--python PY] [options]
 | `control-vector` | engine | 文件 | 关闭 | 仅 Flash-Next。缩放为 1 的向量。 |
 | `control-vector-scaled` | engine | `FILE:SCALE[,...]` | 关闭 | 仅 Flash-Next。带各自缩放的向量。 |
 | `control-vector-layer-range` | engine | `A B` | 1 到最后一层 | 仅 Flash-Next。生效的层，含两端。 |
+| `cvec-decode-only` | 引擎 | 开关 | 关闭 | 仅对生成的 token 引导。提示词的最后一个 token 在不引导的情况下产生回复的第一个 token。 |
 | `cvec-mode` | engine | `add`、`project` | `add` | 仅 Flash-Next。`add`：h += s v。`project`：h -= s (h.v) v。 |
 | `cvec-dir` | engine | `per-layer`、`single:L` | `per-layer` | 仅 Flash-Next。每层用自己的方向，或处处用第 L 层的方向。 |
+
+### 提取控制向量
+
+```sh
+bin/basalt --model MODEL.basalt --extract-control-vector positive.txt negative.txt direction.gguf
+```
+
+两个文件均为 UTF-8 文本，每行一条原始提示词，空行跳过。提取器在单张 GPU 上运行，采集最后一个 token
+经过各个可操控层后的残差。它先对残差流取平均，再对每个文件中的提示词等权取平均，最后将正向文件的均值
+减去负向文件的均值。两个列表的长度可以不同。输出为未归一化的 GGUF 文件，适用于同一模型，可通过
+`--control-vector` 或 `--control-vector-scaled` 加载。请使用不存在的输出路径。如果最长的提示词需要
+更大的上下文，可设置 `--max-context`。提取器直接读取纯文本，不套用聊天模板。

@@ -41,7 +41,7 @@ public:
     /// Feeds out[0..rows) in order and returns the first row the grammar does not allow, or -1. The state has then
     /// advanced over every row before it.
     int scan(const int32_t* out, int rows);
-    /// After a miss from scan(): bias[id] = user_bias[id] where the grammar allows id, else -inf. `user_bias` may be empty.
+    /// In the current state: bias[id] = user_bias[id] where the grammar allows id, else -inf. `user_bias` may be empty.
     void mask_bias(const std::vector<float>& user_bias, std::vector<float>& bias);
     /// The token drawn under mask_bias(). False (and the guard turns itself off) if it is not allowed after all.
     bool take(int32_t token);

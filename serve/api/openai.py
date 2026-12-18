@@ -7,13 +7,21 @@ import uuid
 
 from serve.frontend import Event
 from serve.service import Service
+from serve.slop import SLOP_KEY
 
 
-def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, force=None):
+def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, force=None, *, session=None):
     cid, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
     model = svc.model
 
     scored = req.get("logprobs") is True
+    report = req.get(SLOP_KEY)
+    internal_scores = bool(report and report.confidence)
+    if internal_scores:
+        req = {**req, "logprobs": True}
+        if report.raw:
+            from serve.api.logprobs import SLOP_RAW_KEY
+            req[SLOP_RAW_KEY] = True
 
     def chunk(delta, finish=None, scores=None):
         choice = {"index": 0, "delta": delta, "finish_reason": finish}
@@ -23,19 +31,26 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
                 "choices": [choice]}
 
     yield chunk({"role": "assistant", "content": ""})
+    reply = [] if session is not None else None
     calls = 0
     streamed = {}                                  # tool call id -> index, for calls sent piece by piece
     finished = set()                               # ... and the ones whose final tool_call came
-    for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel, force=force, scored=scored):
+    for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel, force=force, scored=scored or internal_scores):
         if kind == "ping":
-            yield None
+            yield x if req.get("stream") else None
         elif kind == "event":
             ev: Event = x
             if ev.kind == "reasoning" and ev.text:
                 yield chunk({"reasoning_content": ev.text})
             elif ev.kind == "content" and ev.text:
+                if reply is not None:
+                    reply.append(ev.text)
                 record = ev.logprob
-                scores = ({"content": [record]} if record is not None
+                if report:
+                    report.content(ev.text, record)
+                    if record and ("raw_logit" in record or "guard_forced" in record):
+                        record = {k: v for k, v in record.items() if k not in ("raw_logit", "guard_forced")}
+                scores = ({"content": [record]} if scored and record is not None
                           and (record["id"] is not None or not req.get("stream")) else None)
                 yield chunk({"content": ev.text}, scores=scores)
             elif ev.kind == "tool_start":
@@ -64,6 +79,14 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
                              "prompt_tokens_details": {"cached_tokens": min(x.get("reused") or 0, len(ids))}}
             if x.get("timings"):
                 last["timings"] = x["timings"]          # llama.cpp's field: the speed its clients show
+            if report and x["finish"] != "cancel" and not cancel.is_set():
+                last["slop_log"] = report.finish(finish, last["usage"])
+            if session is not None and x["finish"] in ("stop", "length") and not cancel.is_set():
+                # Only a plain visible reply can be omitted from a later request.
+                assistant = {"role": "assistant", "content": "".join(reply)} if reply and not calls else None
+                metadata = session.commit(assistant)
+                if metadata is not None:
+                    last["adamant_session"] = metadata
             yield last
 
 
@@ -110,6 +133,10 @@ def openai_collect(chunks) -> dict:
            "usage": last["usage"]}
     if records or terminal is not None:
         out["choices"][0]["logprobs"] = {"content": records, "terminal": terminal}
+    if "adamant_session" in last:
+        out["adamant_session"] = last["adamant_session"]
+    if "slop_log" in last:
+        out["slop_log"] = last["slop_log"]
     if last.get("timings"):
         out["timings"] = last["timings"]
     return out

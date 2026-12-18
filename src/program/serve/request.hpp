@@ -22,6 +22,12 @@ protected:
     float req_top_p{};
     int req_top_k{};
     int req_logprobs{};
+    bool req_raw_logit{};
+    bool req_guard{};
+    bool guard_draw_masked{};
+    std::vector<int32_t> guard_pending;   // reversed, next forced head last
+    std::vector<int64_t> req_score_ids{};
+    bool req_score_logprobs = false;
     unsigned long long req_seed{};
     bool req_seed_given{};
     float req_min_p{};

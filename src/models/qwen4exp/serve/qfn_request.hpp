@@ -4,6 +4,7 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "../../../program/serve/request.hpp"
 #include "qfn_state.hpp"
+#include "basalt/models/qwen4exp/decode/rollback.hpp"
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -15,6 +16,9 @@ public:
     static constexpr bool kLogprobs = true;
     // ---- the window loop's calls; defined in the one file that instantiates it
     Flow decode_begin();
+    std::unique_ptr<basalt::core::DecodeRollback> rollback;
+    int64_t guard_left = 0;
+    bool guard_step(bool forced, bool eos, bool& ended);
     void seed_tiers();
     void decode_state_begin();
     void decode_stats_begin();
@@ -62,8 +66,8 @@ public:
     }
     bool copy_logits(int row, float* out) { return cv->copy_logits(row, out); }
     bool score_tokens(int first, int rows, const int32_t* chosen, basalt::kernels::LogprobItem* out,
-                      std::string& e) {
-        return cv->logprobs(first, rows, chosen, req_logprobs, out, e);
+                      std::string& e, float* selected_raw) {
+        return cv->logprobs(first, rows, chosen, req_logprobs, out, e, selected_raw);
     }
     bool after_accept(int T, int& a, int e0, bool from_sfx, bool held_run, bool paired, bool& hold);
     void note_draft_probs(bool from_sfx);
@@ -92,6 +96,7 @@ public:
 
 private:
     QfnRuntime& runtime_;
+    std::vector<int32_t> guard_allowed;
     bool try_pair{};
     bool do_adapt{};
     bool adapt_ok{true};
@@ -211,6 +216,7 @@ private:
     void slot_init(BSlot& sl) override;
     bool slot_leave() override;
     void report_request(const DoneCounts& dc) override;
+    bool steer_decode_only() const;
     bool cvec_wanted() const override;
     void set_cvec() override;
     void select_view() override;
