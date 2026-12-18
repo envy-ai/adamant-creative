@@ -12,6 +12,7 @@
 #include "basalt/program/pcie_balance.hpp"
 #include "basalt/program/community_row.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
+#include "basalt/models/qwen4exp/decode/rollback.hpp"
 #include "basalt/core/logit_bias.hpp"
 #include "basalt/program/grammar/guard.hpp"
 #include "basalt/core/device.hpp"
@@ -167,6 +168,7 @@ public:
     }
     bool supports_prefix_pin() const override { return o.batch <= 0 && o.prompt_cache >= 3; }
     void at_exit() override;
+    void tandem_command(const std::string& line) override;
     bool windows_in_flight() override;
     bool next_batch_window() override;
     bool drain_windows() override;
@@ -180,6 +182,11 @@ public:
     int64_t slot_context(int slot) const override { return slot_cap[(size_t) slot]; }
 
 private:
+    int tandem_cache = 0;
+    std::unique_ptr<basalt::core::DecodeRollback> tandem_saved[2], tandem_scratch[2];
+    bool tandem_failed = false;
+    bool tandem_step(int slot, float multiplier, size_t keep, const std::vector<int32_t>& inputs, int32_t& pick);
+    bool tandem_end();
     friend class QfnRequest;
     using Context::o;
     using Context::model_file;

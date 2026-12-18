@@ -142,6 +142,7 @@ void usage() {
                  "                       difference to a new GGUF (one prompt per line in each input file)\n"
                  "  --control-vector-scaled FILE:SCALE[,...]  a control vector GGUF on the residual stream (llama.cpp's\n"
                  "                       format; --control-vector FILE = scale 1).  --serve: requests switch it (cvec=0|1)\n"
+                 "  --tandem-vector FILE:SCALE  an additive vector reserved for tandem requests (requires --batch 2)\n"
                  "  --cvec-decode-only   steer generated tokens only, after the first token is sampled\n"
                  "  --control-vector-layer-range A B  the layers it follows (inclusive; default 1 .. the last)\n"
                  "  --cvec-mode add|project  h += s v (default) or h -= s (h.v) v with v unit\n"

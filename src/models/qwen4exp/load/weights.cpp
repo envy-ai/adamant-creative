@@ -1,3 +1,4 @@
+#include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
 
@@ -150,6 +151,7 @@ int weights(Context& context) {
             return 2;
         }
     }
+    if (o.tandem_vector) basalt::kernels::cvec_set_enabled(false);
     if (o.max_context < (int64_t) o.tokens.size() + o.max_new) {
         basalt::log::error("basalt generate", "--max-context %lld cannot hold %zu prompt + %lld new tokens",
                      (long long) o.max_context, o.tokens.size(), (long long) o.max_new);

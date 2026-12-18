@@ -233,3 +233,9 @@ of experts outside VRAM, and so does the error. The bare defaults are not measur
 ## Decode-only control vectors
 
 With `--cvec-decode-only`, the residual addition or projection starts when the first generated token is fed back into the model. The full prompt, including the token that produces the first prediction, runs without steering. Prompt checkpoints can be reused for steered and unsteered requests in this mode. The cache discards steered state before reusing those tokens as a later prompt. Disk snapshots for this mode have a separate identity.
+
+## Tandem decoding
+
+[Tandem editing](../tandem.md) uses the existing batch verifier with up to eight rows. Each context independently selects its multiplier for the prediction at its cursor. Scaling multiplies the original additive direction by a float32 factor on the host whenever the nonzero factor changes. Zero disables the addition. The writer and editor use separate slot state, including separate sampling parameters. The editor runs greedily.
+
+Only the chosen prefix remains valid after a temporary window. Longer branches and early vetoes restore recurrent state, PLE history and indexer tails and rewind the valid token count. Replayed input can take a different verifier window shape. The parameter formats and the underlying kernels are unchanged. Use fresh controls on the same batch path when comparing sampled text.

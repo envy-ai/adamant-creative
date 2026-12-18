@@ -7,6 +7,7 @@
 #include "basalt/models/qwen4exp/options.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <sstream>
 #include <string>
@@ -123,10 +124,18 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
         o.cvec_extract = ControlVectorFiles{args.next(a.c_str()), args.next(a.c_str()), args.next(a.c_str())};
         o.generates = false;
     }
-    else if (a == "--control-vector") o.cvec_files.push_back({args.next("--control-vector"), 1.0f});
-    else if (a == "--control-vector-scaled") {
+    else if (a == "--control-vector") {
+        if (o.tandem_vector) { basalt::log::error("basalt", "control vectors cannot be combined with --tandem-vector"); code = 2; return true; }
+        o.cvec_files.push_back({args.next("--control-vector"), 1.0f});
+    }
+    else if (a == "--control-vector-scaled" || a == "--tandem-vector") {
+        const bool tandem = a == "--tandem-vector";
+        if (o.tandem_vector || (tandem && !o.cvec_files.empty())) {
+            basalt::log::error("basalt", "--tandem-vector requires its own control vector"); code = 2; return true;
+        }
+        o.tandem_vector = tandem;
         // FILE:SCALE, comma-separated; the LAST colon splits
-        std::stringstream list(args.next("--control-vector-scaled"));
+        std::stringstream list(args.next(a.c_str()));
         std::string item;
         while (std::getline(list, item, ',')) {
             const size_t colon = item.rfind(':');
@@ -194,6 +203,12 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
 }
 
 std::optional<int> finish_flags(Options& o) {
+    if (o.tandem_vector && ((!o.gpu_plan && (!o.serve || o.batch != 2 || o.spec > 1)) || o.cvec_files.size() != 1 ||
+                            o.cvec_mode != 1 || o.cvec_decode_only || o.cvec_single >= 0 ||
+                            !std::isfinite(o.cvec_files[0].second))) {
+        basalt::log::error("basalt", "--tandem-vector requires --serve --batch 2 --spec 0 and one additive full-prompt vector");
+        return 2;
+    }
     if (o.cvec_extract && (o.serve || o.batch > 0 || o.graph_only || o.gpu_plan || !o.tokens.empty() ||
                           !o.cvec_files.empty() || (o.prefill_given && o.prefill_chunk <= 0))) {
         basalt::log::error("basalt", "--extract-control-vector requires offline prefill with unsteered prompts from files");

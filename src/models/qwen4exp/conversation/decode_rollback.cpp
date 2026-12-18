@@ -26,7 +26,7 @@ DecodeRollback::~DecodeRollback() {
 
 bool DecodeRollback::reserve(SessionState& ss, const ModelGeometry& g, size_t stride,
                              size_t window, size_t budget, std::string& error) {
-    if (buffer_ || !stride || !window || g.qsa_interval <= 0 || g.idx_block <= 0 ||
+    if (buffer_ || !stride || g.qsa_interval <= 0 || g.idx_block <= 0 ||
         g.idx_block != basalt::kernels::qsa_real_shapes().idx_block)
         return fail(error, "invalid configuration");
     ConversationStateSizes z;
@@ -39,8 +39,8 @@ bool DecodeRollback::reserve(SessionState& ss, const ModelGeometry& g, size_t st
             !(ss.qsa_states[j].kv_mode == 1 && ss.qsa_states[j].host.present()))
             return fail(error, "requires positional KV");
 
-    size_t slots = (window - 1) / stride, per = 0, total = 0;
-    if (!conversation_detail::add(slots, 3) || !snapshot_bytes(ss, z, per) || !per ||
+    size_t slots = window ? (window - 1) / stride : 0, per = 0, total = 0;
+    if (!conversation_detail::add(slots, window ? 3 : 1) || !snapshot_bytes(ss, z, per) || !per ||
         !conversation_detail::product(total, {slots, per}) || total > budget)
         return fail(error, "checkpoint storage exceeds budget");
     cudaStream_t stream = nullptr;
@@ -100,6 +100,28 @@ bool DecodeRollback::transfer(size_t pos, bool save, std::string& error) {
     if (status == cudaSuccess) return true;
     session_ = nullptr;
     return fail(error, cudaGetErrorString(status));
+}
+
+bool DecodeRollback::save_point(size_t pos, std::string& error) {
+    if (!session_ || window_ || pos > (size_t) session_->max_cells)
+        return fail(error, "invalid checkpoint position");
+    base_ = pos;
+    saved_ple_prev_[0] = session_->ple_prev[0];
+    saved_ple_prev_[1] = session_->ple_prev[1];
+    saved_ple_token_ = session_->ple_token;
+    started_ = transfer(pos, true, error);
+    return started_;
+}
+
+bool DecodeRollback::restore_point(std::vector<int32_t>& consumed, std::string& error) {
+    if (!session_ || window_ || !started_ || consumed.size() < base_)
+        return fail(error, "invalid checkpoint restore");
+    if (!transfer(base_, false, error)) return false;
+    consumed.resize(base_);
+    session_->ple_prev[0] = saved_ple_prev_[0];
+    session_->ple_prev[1] = saved_ple_prev_[1];
+    session_->ple_token = saved_ple_token_;
+    return true;
 }
 
 bool DecodeRollback::record(size_t pos, std::string& error) {

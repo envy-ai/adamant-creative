@@ -15,6 +15,9 @@ public:
 
     bool reserve(SessionState& session, const ModelGeometry& geometry, size_t stride,
                  size_t window, size_t byte_budget, std::string& error);
+    // One immutable point for a branch; tokens below it must remain unchanged.
+    bool save_point(size_t position, std::string& error);
+    bool restore_point(std::vector<int32_t>& consumed, std::string& error);
     size_t bytes() const { return bytes_; }
 
     // Observe each consumed prefix in order, starting at the first sampled head.
@@ -37,6 +40,7 @@ private:
     size_t stride_ = 0, window_ = 0, slots_ = 0, slot_bytes_ = 0, bytes_ = 0;
     size_t base_ = 0, floor_ = 0, released_ = 0, last_ = 0;
     bool started_ = false;
+    int32_t saved_ple_prev_[2] = {-1, -1}, saved_ple_token_ = -1;
 };
 
 } // namespace basalt::core

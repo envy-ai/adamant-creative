@@ -8,11 +8,13 @@ bool QfnRequest::steer_decode_only() const { return basalt::kernels::cvec().deco
 
 bool QfnRequest::cvec_wanted() const {
     const auto& cvec = basalt::kernels::cvec();
+    if (runtime_.o.tandem_vector && !runtime_.tandem_active) return false;
     return !cvec.loaded() || (!cvec.decode_only && req_cvec != 0);
 }
 void QfnRequest::set_cvec() {
     const auto& cvec = basalt::kernels::cvec();
-    if (cvec.loaded() && !cvec.decode_only) basalt::kernels::cvec_set_enabled(want_cvec);
+    if (runtime_.tandem_active) basalt::kernels::cvec_set_multiplier(want_cvec ? 1.0f : 0.0f, runtime_.err);
+    else if (cvec.loaded() && !cvec.decode_only) basalt::kernels::cvec_set_enabled(want_cvec);
 }
 void QfnRequest::select_view() { rview = &(runtime_.rviews[(size_t) std::max(slot_b, 0)]); }
 bool QfnRequest::slot_draft_in(int slot) {
