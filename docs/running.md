@@ -50,6 +50,8 @@ is refused with a 400 that names the length. `--slot-full-context` gives every s
 
 Each slot keeps two checkpoints (end of the system prompt, last turn), so requests that share a long system prompt read it once.
 
+Two slots can also run [tandem pattern editing](tandem.md) on a single answer when enabled explicitly.
+
 ### Prompts beside decoding slots
 
 A prompt of up to 16,384 tokens is read at once, and the slots wait a few seconds. A longer one is read beside them, on its own thread,

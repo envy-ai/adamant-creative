@@ -14,6 +14,8 @@ Protocol (one line each):
     `BTL <slot> <id> <logprob> ...`.
   * solo in a slot (INFO solo_any_slot=1): `SGEN <slot> <max_new> [k=v ...] <ids>` (SGENI with embeddings) is a GEN on
     that slot's own state, answered like a GEN.
+  * tandem (INFO tandem=1): `TBEGIN` -> `TREADY`, `BGEN` -> `BADM <slot> 2`, `TSTEP <slot> <multiplier> <keep> <ids>`
+    -> `TPICK <id> <position>`, `TSAVE <slot>` or `TRESTORE <slot>` -> `TPOS <position>`, `TEND` -> `TENDED`.
   * `VRAM [mib]` -> `VRAM k=v ...`; `QUIT` ends the engine.
   * `ENC <image> <out> [<image> <out> ...]` (--vision): one `ENC OK <n> <nx> <ny> <ms>` per image, or `ENC ERR`.
   * Requests share one pipe, serialized by the service FIFO (batch: by the `ctl` lock).
@@ -30,6 +32,7 @@ import signal
 import subprocess
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY, engine_key as grammar_key
@@ -39,8 +42,9 @@ from serve.api.logprobs import SLOP_RAW_KEY, parse_sample
 from serve.api.prefix import REQUEST_KEY as PREFIX_KEY, supported as prefix_supported
 from serve.engine import lifeline, suspend
 from serve.engine.flags import flag_value
-from serve.engine.errors import EngineDied, EngineError, EngineSilent, EngineStartError, EngineStuck
+from serve.engine.errors import ClientGone, EngineDied, EngineError, EngineSilent, EngineStartError, EngineStuck
 from serve.engine.slots import AdmissionQueue
+from serve.engine.tandem import TandemPair
 from serve.prompt import PromptText
 from serve.util.console import tagged
 from serve.engine.progress import (engine_crashed, engine_exit_words, narrate_start, server_line, start_errors,
@@ -112,7 +116,8 @@ def relay_auto_flags(line: str) -> bool:
 # First words of the stdout lines the server reads (or knowingly ignores); any other line is the engine talking to
 # its log, such as a device-side trap message.
 PROTOCOL_LINES = (AUTO_FLAGS, "INFO ", "READY", "T ", "TL ", "GUARD ", "SCORE ", "PP ", "PL ", "PT ", "RESUME ", "REUSED ", "DONE", "ERR", "BADM ",
-                  "BT ", "BTL ", "BSCORE ", "BDONE ", "YIELDED ", "VRAM ", "ENC ")
+                  "BT ", "BTL ", "BSCORE ", "BDONE ", "YIELDED ", "VRAM ", "ENC ",
+                  "TREADY", "TPICK ", "TPOS ", "TDIG ", "TENDED")
 
 
 def log_unparsed(line: str, log) -> None:
@@ -244,6 +249,8 @@ class ProcessEngine:
         self.proc, self.pump, self.log = None, None, None
         if "slot_cv" not in self.__dict__:               # restart() wakes waiters even when the start failed
             self.slot_cv = threading.Condition()
+            self._batch_requests = self._batch_gate_waiters = self._tandem_waiting = 0
+            self._tandem_active = False
         if "sleep_lock" not in self.__dict__:            # sleep, wake and close never overlap, across restarts too
             self.sleep_lock = threading.RLock()
         self.ended, self.unloaded = True, True
@@ -427,7 +434,7 @@ class ProcessEngine:
                 except OSError:
                     pass
                 break                                   # publish EOF, never the trailing DONE
-            if line.startswith(("BT ", "BTL ", "BSCORE ", "BDONE ")) and slot_q:
+            if line.startswith(("BT ", "BTL ", "BSCORE ", "BDONE ")) and slot_q and not self._tandem_active:
                 try:
                     slot_q[int(line.split()[1])].put(line)
                     continue
@@ -996,7 +1003,92 @@ class ProcessEngine:
             return (sum(1 for b in self.slot_busy if not b) >= free and
                     any(e[0] * 2 <= plen for e in self.wait_lens))
 
+    @contextmanager
+    def tandem(self, cancel):
+        """Claim the two slots and control stream for one manual decoding session."""
+        if getattr(self, "batch", 0) != 2 or self.info.get("tandem") != 1:
+            raise ValueError("tandem requires an engine with two slots and --tandem-vector")
+        with self.slot_cv:
+            self._tandem_waiting += 1
+            try:
+                while True:
+                    if cancel.is_set():
+                        raise ClientGone
+                    if not self.alive():
+                        raise EngineDied("the engine stopped while tandem waited")
+                    if not (self._tandem_active or self._batch_requests or any(self.slot_busy)):
+                        self._tandem_active = True
+                        break
+                    self.slot_cv.wait(timeout=0.5)
+            finally:
+                self._tandem_waiting -= 1
+                self.slot_cv.notify_all()
+        holding, busy = False, None
+        try:
+            while not holding:
+                if cancel.is_set():
+                    raise ClientGone
+                if not self.alive():
+                    raise EngineDied("the engine stopped while tandem waited")
+                holding = self.ctl.acquire(timeout=0.5)
+            if cancel.is_set():
+                raise ClientGone
+            if not self.alive():
+                raise EngineDied("the engine stopped while tandem waited")
+            with self.slot_cv:
+                busy, held, used = self.slot_busy, self.slot_held, self.slot_used
+                busy[:] = [True, True]
+                held[:] = [[], []]
+            pair = TandemPair(self, cancel, request_err)
+            try:
+                pair.begin()
+                yield pair
+            finally:
+                pair.close()
+        finally:
+            if holding:
+                self.ctl.release()
+            with self.slot_cv:
+                if busy is not None:
+                    busy[:] = [False, False]
+                    held[:] = [[], []]
+                    used[:] = [time.time()] * 2
+                self._tandem_active = False
+                self.slot_cv.notify_all()
+
     def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None):
+        """Hold a normal batch request through all its admissions and continuations."""
+        if self.info.get("tandem") != 1:
+            yield from self._generate_batched(ids, max_new, sampling, cancel, embeddings)
+            return
+        beat = time.monotonic()
+        with self.slot_cv:
+            self._batch_gate_waiters += 1
+        try:
+            while True:
+                with self.slot_cv:
+                    if not self.alive() and not getattr(self, "starting", False):
+                        raise EngineDied("the engine stopped while this request waited; it was not sent")
+                    if cancel.is_set():
+                        return
+                    if not (self._tandem_waiting or self._tandem_active):
+                        self._batch_requests += 1
+                        break
+                    self.slot_cv.wait(timeout=0.5)
+                if time.monotonic() - beat >= 10.0:
+                    beat = time.monotonic()
+                    yield None
+        finally:
+            with self.slot_cv:
+                self._batch_gate_waiters -= 1
+        try:
+            yield from self._generate_batched(ids, max_new, sampling, cancel, embeddings)
+        finally:
+            with self.slot_cv:
+                self._batch_requests -= 1
+                self.slot_cv.notify_all()
+
+    def _generate_batched(self, ids, max_new, sampling, cancel, embeddings=None):
         """--batch: run solo (GEN) while alone, move to a batch slot (BGEN) when others arrive, and return to solo
         when left alone. Prompt reads and admissions take the control lines one at a time; a long read may give way
         to a much shorter waiting one (BYIELD). An early-leaving consumer is STOPped/BSTOPped and drained."""
@@ -1309,7 +1401,7 @@ class ProcessEngine:
     def queue_depth(self) -> int:
         """Requests waiting for the engine or a free slot."""
         with self.slot_cv:
-            return self.waiting + len(self.admission)
+            return self.waiting + len(self.admission) + self._batch_gate_waiters + self._tandem_waiting
 
     def pick_slot(self, prompt: list[int]) -> int | None:
         """A free slot for `prompt` (caller holds slot_cv): longest held prefix, else an empty one, then the least
