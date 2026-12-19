@@ -510,6 +510,42 @@ void test_sdsa(KvFmt fmt) {
 }
 
 // ---- 4. the vision glue ---------------------------------------------------------------------------------------------
+void test_unfold_f32(int gx, int gy, int w) {
+    auto x = rnd((size_t) gx * gy * w, -2, 2, 67);
+    std::vector<float> ref(x.size());
+    for (int y = 0; y < gy / 2; ++y)
+        for (int col = 0; col < gx / 2; ++col)
+            for (int c = 0; c < w; ++c)
+                for (int dy = 0; dy < 2; ++dy)
+                    for (int dx = 0; dx < 2; ++dx)
+                        ref[((size_t) y * (gx / 2) + col) * 4 * w + c * 4 + dy * 2 + dx] =
+                            x[((size_t) (2 * y + dy) * gx + 2 * col + dx) * w + c];
+    float* d_x = dev(x);
+    float* d_out = zeros<float>(x.size());
+    auto run = [&] { v_unfold2_f32(d_x, gx, gy, w, d_out, nullptr); };
+    run();
+    expect(host(d_out, x.size()) == ref, "FP32 unfold2 CPU parity");
+    std::vector<uint16_t> b(x.size());
+    for (size_t i = 0; i < x.size(); ++i) {
+        uint32_t bits;
+        std::memcpy(&bits, &x[i], sizeof(bits));
+        b[i] = (uint16_t) (bits >> 16);
+        x[i] = bf16(b[i]);
+    }
+    uint16_t* d_b = dev(b);
+    uint16_t* d_bout = zeros<uint16_t>(b.size());
+    cudaMemcpy(d_x, x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice);
+    run();
+    v_unfold2(d_b, gx, gy, w, d_bout, nullptr);
+    const auto got = host(d_out, x.size());
+    const auto old = host(d_bout, b.size());
+    bool equal = true;
+    for (size_t i = 0; i < got.size(); ++i) equal = equal && got[i] == bf16(old[i]);
+    expect(equal, "FP32 unfold2 widened BF16 parity");
+    std::printf("bench FP32 unfold2 %dx%d, width %d: %.2f us (power limit: supply at run)\n", gx, gy, w, time_us(run));
+    cudaFree(d_x); cudaFree(d_out); cudaFree(d_b); cudaFree(d_bout);
+}
+
 void test_vision() {
     const int gx = 6, gy = 4, rows = gx * gy, heads = 2, hd = 64;
     const float theta = 10000.f;
@@ -739,6 +775,8 @@ int main() {
         test_sdsa(KvFmt::Fp8);
         test_sdsa(KvFmt::Int8);
         test_vision();
+        test_unfold_f32(6, 4, 8);
+        test_unfold_f32(110, 110, 2048);
     } catch (const std::exception& e) {
         std::printf("FAIL %s\n", e.what());
         return 1;

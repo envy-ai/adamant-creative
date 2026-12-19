@@ -1,4 +1,4 @@
-"""Lossless packing of a NemoChonk text GGUF into the mistral5 adapter's layout."""
+"""Lossless packing of NemoChonk text and Pixtral GGUF weights into the mistral5 adapter's layout."""
 from __future__ import annotations
 
 import json
@@ -22,7 +22,7 @@ def _require(ok, message):
         raise ConvertError(message)
 
 
-class Plan:
+class TensorPlan:
     def __init__(self, source):
         self.source = source
         self.gguf = GGUFFile(source)
@@ -30,11 +30,57 @@ class Plan:
         _require(len(self.tensors) == len(self.gguf.tensors), "duplicate GGUF tensor names")
         self.used = set()
         self.items = []
+
+    def check_used(self):
+        _require(self.used == self.tensors.keys(),
+                 f"unhandled tensors in {self.source}: {sorted(self.tensors.keys() - self.used)}")
+
+    def check_payload(self):
+        end = max(self.gguf.data_start + t.offset + t.expected_bytes() for t in self.tensors.values())
+        _require(self.source.stat().st_size >= end, f"{self.source}: truncated GGUF weights")
+
+    def take(self, name, shape, types):
+        t = self.tensors.get(name)
+        shape = list(shape)
+        _require(t is not None and name not in self.used, f"missing or repeated tensor {name}")
+        _require(t.shape[:len(shape)] == shape and all(d == 1 for d in t.shape[len(shape):]) and
+                 t.type_id in types and t.expected_bytes() is not None,
+                 f"{name}: expected shape {shape} and types {types}, got {t.shape} {t.type_name}")
+        self.used.add(name)
+        return t
+
+    def region(self, t):
+        return self.source, self.gguf.data_start + t.offset, t.expected_bytes()
+
+    def copy(self, dest, src, shape, types):
+        t = self.take(src, shape, types)
+        self.items.append((dest, t.type_id, shape, self.region(t)))
+
+    def concat(self, dest, src, width, sizes, types):
+        tensors = [self.take(name, (width, rows), types) for name, rows in zip(src, sizes)]
+        typ = tensors[0].type_id
+        _require(all(t.type_id == typ for t in tensors), f"{dest}: concatenated rows need a common stored format")
+        chunks = (b for t in tensors for b in self.read_region(*self.region(t)))
+        self.items.append((dest, typ, (width, sum(sizes)), Stream(sum(t.expected_bytes() for t in tensors), chunks)))
+
+    @staticmethod
+    def read_region(path, offset, size):
+        with open(path, "rb") as f:
+            f.seek(offset)
+            while size:
+                data = f.read(min(size, 8 << 20))
+                _require(data, f"{path}: truncated tensor at {f.tell()}")
+                size -= len(data)
+                yield data
+
+
+class Plan(TensorPlan):
+    def __init__(self, source):
+        super().__init__(source)
         self.experts = []
         self.kv = self.metadata()
         self.build()
-        _require(self.used == self.tensors.keys(),
-                 f"unhandled NemoChonk tensors: {sorted(self.tensors.keys() - self.used)}")
+        self.check_used()
 
     def metadata(self):
         md = self.gguf.metadata
@@ -97,40 +143,6 @@ class Plan:
         }
         kv.update({"mistral5." + key: value for key, value in geometry.items()})
         return kv
-
-    def take(self, name, shape, types):
-        t = self.tensors.get(name)
-        shape = list(shape)
-        _require(t is not None and name not in self.used, f"missing or repeated tensor {name}")
-        _require(t.shape[:len(shape)] == shape and all(d == 1 for d in t.shape[len(shape):]) and
-                 t.type_id in types and t.expected_bytes() is not None,
-                 f"{name}: expected shape {shape} and types {types}, got {t.shape} {t.type_name}")
-        self.used.add(name)
-        return t
-
-    def region(self, t):
-        return self.source, self.gguf.data_start + t.offset, t.expected_bytes()
-
-    def copy(self, dest, src, shape, types):
-        t = self.take(src, shape, types)
-        self.items.append((dest, t.type_id, shape, self.region(t)))
-
-    def concat(self, dest, src, width, sizes, types):
-        tensors = [self.take(name, (width, rows), types) for name, rows in zip(src, sizes)]
-        typ = tensors[0].type_id
-        _require(all(t.type_id == typ for t in tensors), f"{dest}: concatenated rows need a common stored format")
-        chunks = (b for t in tensors for b in self.read_region(*self.region(t)))
-        self.items.append((dest, typ, (width, sum(sizes)), Stream(sum(t.expected_bytes() for t in tensors), chunks)))
-
-    @staticmethod
-    def read_region(path, offset, size):
-        with open(path, "rb") as f:
-            f.seek(offset)
-            while size:
-                data = f.read(min(size, 8 << 20))
-                _require(data, f"{path}: truncated tensor at {f.tell()}")
-                size -= len(data)
-                yield data
 
     def indexer_kw(self, dest, src):
         key = self.take(src + "indexer.attn_k.weight", (self.E, self.idx_dim), (BF16,))
@@ -231,22 +243,75 @@ class Plan:
         return "".join(lines).encode(), offset
 
 
+class PixtralPlan(TensorPlan):
+    def __init__(self, source, text):
+        super().__init__(source)
+        md = self.gguf.metadata
+        k = lambda name: md["clip.vision." + name]
+        _require(md.get("general.architecture") == "clip" and md.get("general.type") == "mmproj" and
+                 md.get("clip.projector_type") == "pixtral" and
+                 md.get("clip.has_vision_encoder") and md.get("clip.use_silu") and
+                 k("projection_dim") == text.E and k("image_resize_algo") == "bicubic_opencv",
+                 f"{source}: expected a compatible Pixtral vision projector")
+        W, F, heads, layers = (k("embedding_length"), k("feed_forward_length"),
+                               k("attention.head_count"), k("block_count"))
+        patch, merge, image = k("patch_size"), k("spatial_merge_size"), k("image_size")
+        eps, theta = k("attention.layer_norm_epsilon"), md["clip.rope.freq_base"]
+        _require(0 < W <= 8192 and W % 256 == 0 and F > 0 and heads > 0 and W == heads * 128 and layers > 0 and
+                 patch == 14 and merge == 2 and 0 < image <= 1540 and k("preproc_image_size") == image and
+                 0 < eps and 0 < theta and
+                 np.allclose(k("image_mean"), [0.48145466, 0.4578275, 0.40821073], rtol=0, atol=1e-7) and
+                 np.allclose(k("image_std"), [0.26862954, 0.26130258, 0.27577711], rtol=0, atol=1e-7),
+                 f"{source}: unsupported Pixtral geometry or preprocessing")
+        tokens = text.kv["tokenizer.ggml.tokens"]
+        token_ids = {k: tokens.index(k) for k in ("[IMG]", "[IMG_BREAK]", "[IMG_END]")}
+        self.kv = {"block_count": layers, "embedding_length": W, "feed_forward_length": F,
+                   "head_count": heads, "patch_size": patch, "image_size": image, "spatial_merge_size": merge,
+                   "rope.freq_base": theta, "layer_norm_rms_epsilon": eps,
+                   "image_token_id": token_ids["[IMG]"], "image_break_token_id": token_ids["[IMG_BREAK]"],
+                   "image_end_token_id": token_ids["[IMG_END]"]}
+        self.copy("v.patch_embd", "v.patch_embd.weight", (patch, patch, 3, W), (F32, BF16))
+        self.copy("v.ln_pre", "v.pre_ln.weight", (W,), (F32,))
+        self.copy("v.pre_proj_norm", "mm.input_norm.weight", (W,), (F32,))
+        self.copy("v.merger", "mm.patch_merger.weight", (W * merge * merge, W), (F32, BF16))
+        self.copy("v.adapter_in", "mm.1.weight", (W, text.E), (BF16,))
+        self.copy("v.adapter_out", "mm.2.weight", (text.E, text.E), (BF16,))
+        self.copy("v.img_break", "v.token_embd.img_break", (text.E,), (F32,))
+        for layer in range(layers):
+            b = f"v.blk.{layer}."
+            self.concat(b + "attn_qkv", [b + "attn_" + p + ".weight" for p in ("q", "k", "v")], W, (W, W, W), (BF16,))
+            self.copy(b + "attn_out", b + "attn_out.weight", (W, W), (BF16,))
+            self.concat(b + "ffn_gate_up", [b + "ffn_gate.weight", b + "ffn_up.weight"], W, (F, F), (BF16,))
+            self.copy(b + "ffn_down", b + "ffn_down.weight", (F, W), (BF16,))
+            self.copy(b + "attn_norm", b + "ln1.weight", (W,), (F32,))
+            self.copy(b + "ffn_norm", b + "ln2.weight", (W,), (F32,))
+        self.check_used()
+
+
 def build(a, Job, DryWriter, source_record, json_safe, die):
-    if len(a.gguf) != 1 or any((a.mmproj, a.mtp_source, a.mtp_dense, a.draft_vocab, a.sections_from,
+    if len(a.gguf) != 1 or any((a.mtp_source, a.mtp_dense, a.draft_vocab, a.sections_from,
                                a.compat_bf16, a.checkpoint)):
-        die("NemoChonk GGUF conversion takes one text GGUF, --out, --name, --no-vision, --dry-run and --force")
+        die("NemoChonk GGUF conversion takes one text GGUF, optional --mmproj, --out, --name, --no-vision, --dry-run and --force")
     source, out = Path(a.gguf[0]), Path(a.out)
-    if source.resolve() == out.resolve() or (out.exists() and os.path.samefile(source, out)):
-        die("--out must differ from --gguf")
+    if a.mmproj and a.no_vision:
+        die("--mmproj and --no-vision are mutually exclusive")
+    sources = [source] + ([Path(a.mmproj)] if a.mmproj else [])
+    for p in sources:
+        if p.resolve() == out.resolve() or (out.exists() and p.is_file() and os.path.samefile(p, out)):
+            die("--out must differ from the input GGUF files")
     if out.exists() and not a.force:
         die(f"{out} exists (use --force to overwrite)")
     partial = None
     w = None
     try:
         plan = Plan(source)
+        projector = PixtralPlan(sources[1], plan) if a.mmproj else None
+        if projector:
+            plan.kv.update({"mistral5.vision." + k: v for k, v in projector.kv.items()})
         if not a.dry_run:
-            end = max(plan.gguf.data_start + t.offset + t.expected_bytes() for t in plan.tensors.values())
-            _require(source.stat().st_size >= end, f"{source}: truncated GGUF weights")
+            plan.check_payload()
+            if projector:
+                projector.check_payload()
             fd, temp = tempfile.mkstemp(prefix=f".{out.name}.", suffix=".partial", dir=out.parent)
             os.close(fd)
             partial = Path(temp)
@@ -262,14 +327,15 @@ def build(a, Job, DryWriter, source_record, json_safe, die):
             job.chunks("experts", plan.expert_chunks(), size=expert_bytes)
             job.bytes("experts.layout", layout)
             t = time.time()
-            offsets = w.add_parts("gguf", [p for _, _, _, p in plan.items], TENSOR_ALIGN)
+            items = plan.items + (projector.items if projector else [])
+            offsets = w.add_parts("gguf", [p for _, _, _, p in items], TENSOR_ALIGN)
             job._report("gguf", w.entries[-1][2], time.time() - t)
             tensors = {}
-            for (n, typ, shape, part), offset in zip(plan.items, offsets):
+            for (n, typ, shape, part), offset in zip(items, offsets):
                 size = part.size if isinstance(part, Stream) else part[2]
                 tensors[n] = {"type": GGML_TYPES[typ], "type_id": typ, "shape": list(shape), "bytes": size, "offset": offset}
             meta = {"format": "basalt", "version": 2, "arch": "mistral5", "name": name,
-                    "sources": [source_record(source)], "converter": {"tool": "tools/convert/convert.py"},
+                    "sources": [source_record(p) for p in sources], "converter": {"tool": "tools/convert/convert.py"},
                     "gguf_kv": {k: json_safe(v) for k, v in plan.kv.items()}, "tensors": tensors}
             job.bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode())
         w.close()

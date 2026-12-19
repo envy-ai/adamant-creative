@@ -152,6 +152,7 @@ void v_swiglu(const float* gu, int rows, int f, uint16_t* out, void* stream);
 /// The 2x2 merge's input: rows [gy * gx][w] (BF16) to [(gy / 2) * (gx / 2)][w * 4], a merged row holding each channel's
 /// four patches (dy, dx) in order, as F.unfold lays them.
 void v_unfold2(const uint16_t* x, int gx, int gy, int w, uint16_t* out, void* stream);
+void v_unfold2_f32(const float* x, int gx, int gy, int w, float* out, void* stream);
 /// gelu (tanh form) of fp32 rows to BF16.
 void v_gelu_bf16(const float* x, int64_t count, uint16_t* out, void* stream);
 

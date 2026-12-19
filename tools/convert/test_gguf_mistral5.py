@@ -21,9 +21,11 @@ class NemoChonkGGUFTest(unittest.TestCase):
         g.add("general.architecture", "nemochonk")
         g.add("tokenizer.ggml.model", "gpt2")
         g.add("tokenizer.ggml.pre", "tekken-num3")
-        g.add("tokenizer.ggml.tokens", list("abcdefghijklmnop"))
+        tokens = list("abcdefghijklmnop")
+        tokens[10], tokens[12], tokens[13] = "[IMG]", "[IMG_BREAK]", "[IMG_END]"
+        g.add("tokenizer.ggml.tokens", tokens)
         g.add("tokenizer.ggml.merges", [], "array:string")
-        g.add("tokenizer.ggml.token_type", [1] * 16)
+        g.add("tokenizer.ggml.token_type", [3 if t.startswith("[IMG") else 1 for t in tokens])
         g.add("tokenizer.chat_template", "{{ messages }}")
         E, heads, gdp_heads, N = 256, 1, 4, 32
         for key, value in {
@@ -42,10 +44,10 @@ class NemoChonkGGUFTest(unittest.TestCase):
         rng = np.random.default_rng(0)
         raw = {}
 
-        def add(name, shape, typ="F32"):
+        def add(name, shape, typ="F32", writer=g):
             block, size = BLOCK_GEOMETRY[typ]
             data = rng.bytes(math.prod(shape) // block * size)
-            g.add_raw(name, list(shape), typ, data)
+            writer.add_raw(name, list(shape), typ, data)
             raw[name] = data
 
         add("token_embd.weight", (E, 16), "Q8_0")
@@ -89,6 +91,41 @@ class NemoChonkGGUFTest(unittest.TestCase):
                     add(b + f"ffn_{p}.weight", (E, E), "Q8_0")
                 for p in ("up", "down"):
                     add(b + f"ffn_{p}_exps.weight", (E, E, N), "MXFP4")
+        projector = GGUFWriter()
+        projector.add("general.architecture", "clip")
+        projector.add("general.type", "mmproj")
+        projector.add("clip.has_vision_encoder", True)
+        projector.add("clip.use_silu", True)
+        projector.add("clip.projector_type", "pixtral")
+        projector.add("clip.rope.freq_base", 10000.0)
+        W, F = 256, 512
+        for key, value in {
+            "projection_dim": E, "image_resize_algo": "bicubic_opencv", "embedding_length": W,
+            "feed_forward_length": F, "attention.head_count": 2, "block_count": 1, "patch_size": 14,
+            "spatial_merge_size": 2, "image_size": 56, "preproc_image_size": 56,
+            "attention.layer_norm_epsilon": 1e-5,
+            "image_mean": [0.48145466, 0.4578275, 0.40821073], "image_std": [0.26862954, 0.26130258, 0.27577711],
+        }.items():
+            projector.add("clip.vision." + key, value)
+        for name, shape, typ in (
+            ("v.patch_embd.weight", (14, 14, 3, W), "F32"),
+            ("v.pre_ln.weight", (W,), "F32"),
+            ("mm.input_norm.weight", (W,), "F32"),
+            ("mm.patch_merger.weight", (W * 4, W), "F32"),
+            ("mm.1.weight", (W, E), "BF16"),
+            ("mm.2.weight", (E, E), "BF16"),
+            ("v.token_embd.img_break", (E,), "F32"),
+            ("v.blk.0.attn_q.weight", (W, W), "BF16"),
+            ("v.blk.0.attn_k.weight", (W, W), "BF16"),
+            ("v.blk.0.attn_v.weight", (W, W), "BF16"),
+            ("v.blk.0.attn_out.weight", (W, W), "BF16"),
+            ("v.blk.0.ffn_gate.weight", (W, F), "BF16"),
+            ("v.blk.0.ffn_up.weight", (W, F), "BF16"),
+            ("v.blk.0.ffn_down.weight", (F, W), "BF16"),
+            ("v.blk.0.ln1.weight", (W,), "F32"),
+            ("v.blk.0.ln2.weight", (W,), "F32"),
+        ):
+            add(name, shape, typ, projector)
         with tempfile.TemporaryDirectory() as tmp:
             source = g.write(Path(tmp) / "source.gguf")
             out = Path(tmp) / "out.basalt"
@@ -125,3 +162,33 @@ class NemoChonkGGUFTest(unittest.TestCase):
             bad = subprocess.run(cmd + [str(source), "--force"], capture_output=True)
             self.assertNotEqual(bad.returncode, 0)
             self.assertEqual(source.stat().st_size, before)
+            self.assertNotIn("mistral5.vision.block_count", meta["gguf_kv"])
+
+            mmproj = projector.write(Path(tmp) / "mmproj.gguf")
+            out_vision = Path(tmp) / "vision.basalt"
+            vision_args = ["--mmproj", str(mmproj)]
+            subprocess.run(cmd + [str(out_vision)] + vision_args, check=True, capture_output=True)
+            m = ModelFile(str(out_vision))
+            meta = json.loads(m.read("meta"))
+            pool = m.read("gguf")
+            self.assertEqual(len(meta["sources"]), 2)
+            self.assertEqual(meta["gguf_kv"]["mistral5.vision.block_count"], 1)
+            self.assertEqual(meta["gguf_kv"]["mistral5.vision.image_break_token_id"], 12)
+            self.assertEqual(packed("token_embd", "Q8_0"), raw["token_embd.weight"])
+            for dest, src, typ in (
+                ("v.patch_embd", "v.patch_embd.weight", "F32"),
+                ("v.merger", "mm.patch_merger.weight", "F32"),
+                ("v.img_break", "v.token_embd.img_break", "F32"),
+                ("v.adapter_in", "mm.1.weight", "BF16"),
+                ("v.adapter_out", "mm.2.weight", "BF16"),
+            ):
+                self.assertEqual(packed(dest, typ), raw[src])
+            self.assertEqual(packed("v.blk.0.attn_qkv", "BF16"),
+                             b"".join(raw[f"v.blk.0.attn_{p}.weight"] for p in ("q", "k", "v")))
+            self.assertEqual(packed("v.blk.0.ffn_gate_up", "BF16"), raw["v.blk.0.ffn_gate.weight"] + raw["v.blk.0.ffn_up.weight"])
+            before = mmproj.stat().st_size
+            bad = subprocess.run(cmd + [str(mmproj), "--force"] + vision_args, capture_output=True)
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertEqual(mmproj.stat().st_size, before)
+            bad = subprocess.run(cmd + [str(out_vision), "--force", "--no-vision"] + vision_args, capture_output=True)
+            self.assertNotEqual(bad.returncode, 0)

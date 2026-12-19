@@ -90,7 +90,6 @@ public:
     const std::vector<BlockWeights>& blocks() const { return blocks_; }
     const MtpWeights* mtp() const { return mtp_ ? &mtp_w_ : nullptr; }
     const void* embedding() const { return embd_dev_; }
-    const void* embedding_host() const { return embd_host_; }   ///< null when the table is in VRAM
     int embedding_type() const { return embd_type_; }
     size_t embedding_row_bytes() const { return embd_row_bytes_; }
     const Projection& head() const { return head_; }

@@ -3,7 +3,7 @@
 
 
 #include <algorithm>
-#include <cstring>
+#include <exception>
 
 namespace basalt::models::mistral5 {
 
@@ -47,24 +47,23 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
     ImageEncoder& enc = m_.encoder();
     if (!enc.staged()) return {model::Status::NotImplemented, "mistral5: started without --vision"};
     const int E = g_.n_embd;
-    std::vector<float> brk((size_t) E), end((size_t) E);
-    std::vector<uint16_t> raw((size_t) E);
-    for (int t = 0; t < 2; ++t) {
-        const int64_t id = t == 0 ? g_.img_break : g_.img_end;
-        if (const auto* h = static_cast<const uint16_t*>(m_.embedding_host())) {
-            std::copy(h + (size_t) id * E, h + (size_t) (id + 1) * E, raw.begin());
-        } else if (cudaMemcpy(raw.data(), static_cast<const uint16_t*>(m_.embedding()) + (size_t) id * E, (size_t) E * 2, cudaMemcpyDeviceToHost) !=
-                   cudaSuccess) {
-            return {model::Status::Error, "mistral5: reading the image tokens' embeddings failed"};
-        }
-        float* o = t == 0 ? brk.data() : end.data();
-        for (int i = 0; i < E; ++i) {
-            const uint32_t u = (uint32_t) raw[(size_t) i] << 16;
-            std::memcpy(o + i, &u, 4);
-        }
+    std::vector<float> embeddings((size_t) 2 * E);
+    const int32_t ids[] = {g_.img_break, g_.img_end};
+    try {
+        if (cudaMemcpyAsync(w_.io, ids, sizeof(ids), cudaMemcpyHostToDevice, stream_) != cudaSuccess)
+            return {model::Status::Error, "mistral5: copying image token ids failed"};
+        gather_embedding(w_.io, 2, w_.hn);
+        const auto copy = cudaMemcpyAsync(embeddings.data(), w_.hn, embeddings.size() * sizeof(float), cudaMemcpyDeviceToHost, stream_);
+        const auto synced = cudaStreamSynchronize(stream_);
+        if (copy != cudaSuccess || synced != cudaSuccess)
+            return {model::Status::Error, "mistral5: reading image token embeddings failed"};
+        std::string err;
+        if (!enc.encode(data, bytes, embeddings.data(), embeddings.data() + E, rows, n_rows, err))
+            return {model::Status::Error, "mistral5: " + err};
+    } catch (const std::exception& e) {
+        cudaStreamSynchronize(stream_);
+        return {model::Status::Error, "mistral5: " + std::string(e.what())};
     }
-    std::string err;
-    if (!enc.encode(data, bytes, brk.data(), end.data(), rows, n_rows, err)) return {model::Status::Error, "mistral5: " + err};
     nx = n_rows;
     ny = 1;
     return {};

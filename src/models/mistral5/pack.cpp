@@ -103,6 +103,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         g.v_image = (int) num("vision.image_size");
         g.v_merge = (int) num("vision.spatial_merge_size");
         g.v_theta = (float) num("vision.rope.freq_base");
+        g.v_eps = (float) opt("vision.layer_norm_rms_epsilon", 1e-5);
         g.img_token = (int) num("vision.image_token_id");
         g.img_break = (int) num("vision.image_break_token_id");
         g.img_end = (int) num("vision.image_end_token_id");
@@ -121,8 +122,8 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         err = path + ": a Mistral 5 geometry this engine does not run";
         return false;
     }
-    if (g.vision && (g.v_width <= 0 || g.v_width % 256 || g.v_ff <= 0 || g.v_layers <= 0 || g.v_heads <= 0 ||
-                     g.v_width / g.v_heads != 128 || g.v_merge != 2 || g.v_patch <= 0 || g.v_image <= 0 ||
+    if (g.vision && (g.v_width <= 0 || g.v_width > 8192 || g.v_width % 256 || g.v_ff <= 0 || g.v_layers <= 0 || g.v_heads <= 0 ||
+                     g.v_width % g.v_heads || g.v_width / g.v_heads != 128 || g.v_eps <= 0 || g.v_merge != 2 || g.v_patch <= 0 || g.v_image <= 0 ||
                      g.img_token < 0 || g.img_token >= g.n_vocab || g.img_break < 0 || g.img_break >= g.n_vocab ||
                      g.img_end < 0 || g.img_end >= g.n_vocab)) {
         err = path + ": a vision tower this engine does not run";

@@ -12,7 +12,7 @@ expert weights are already MXFP4. The reference must use those experts and the r
 | Router, latent projections, embedding | BF16 weights and FP32 activations; FP32 dot products. |
 | DeltaProduct state and residual streams | FP32. |
 | Sparse attention | FP8 KV by default, int8 KV optionally; FP8 indexer keys, FP32 accumulation. MTP's KV rows are BF16. |
-| Vision | BF16 weights and activations for matrix products, FP32 accumulation. |
+| Vision | BF16 matrix products with FP32 accumulation. Patch embedding uses FP32; the GGUF merger also uses FP32 weights and products. |
 
 The NemoChonk Quality GGUF's MXFP4, Q6_K and Q8_0 weight blocks are copied byte for byte. The Q6_K and Q8_0
 matrix products use existing native kernels with Q8_1 activations and FP32 sums. The Q8_0 embedding is gathered to FP32.
@@ -20,6 +20,11 @@ The router and indexer head-weight matrix are FP32, with the indexer key's BF16 
 these projections use the fixed-order FP32 MMVF kernel. Its residual coefficients and mixing matrices are already in linear form,
 and its DeltaProduct stores signed decay coefficients and step-major K/V/beta rows. The adapter computes directly from
 that representation. The GGUF's numerical quality requires comparison against the same fine-tuned GGUF in a reference engine.
+
+The GGUF's Pixtral projector keeps its FP32 patch embedding, patch-merger and image-break tensors as stored, and its BF16
+transformer and adapter weights as BF16. The FP32 patch and merger products use full FP32 arithmetic. The merger normalizes and
+rearranges FP32 inputs and rounds the output activations to BF16 for the next projection. The projector supplies the
+FP32 `[IMG_BREAK]` row, and `[IMG_END]` is gathered from the text embedding in its stored format.
 
 The port preserves all source weight values. The Ada/Ampere port uses the same window path for prompt and decode. RAM and peer experts are staged onto the main GPU,
 so their arithmetic follows the same MXFP4 kernel as resident experts. Whole accepted windows keep the computed FP32 DeltaProduct state; partial

@@ -4,6 +4,7 @@
 #include "models/mistral5/vision.hpp"
 
 #include "basalt/kernels/row_norm.hpp"
+#include "basalt/kernels/elementwise.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/platform/file.hpp"
 #include "models/mistral5/pack.hpp"
@@ -129,6 +130,8 @@ struct LayerSlices {
 struct ImageEncoder::Impl {
     int W = 0, F = 0, heads = 0, hd = 0, patch = 0, image = 0, layers = 0, E = 0;
     float theta = 1e4f, eps = 1e-5f, text_eps = 1e-5f;
+    bool patch_f32 = false, merger_f32 = false;
+    std::vector<float> image_break;
     LayerSlices ls;
     // the global tensors' offsets in `globals`
     uint64_t g_patch = 0, g_ln_pre = 0, g_pre_proj = 0, g_merger = 0, g_ad_in = 0, g_ad_out = 0, g_bytes = 0;
@@ -165,10 +168,11 @@ struct ImageEncoder::Impl {
         r.h = (uint16_t*) take((uint64_t) n * W * 2);
         r.q = (uint16_t*) take((uint64_t) n * W * 2);
         r.k = (uint16_t*) take((uint64_t) n * W * 2);
-        r.v = (uint16_t*) take((uint64_t) n * W * 2);
+        r.v = (uint16_t*) take((uint64_t) n * std::max<uint64_t>(W, ((uint64_t) E + 3) / 4) * 2);
         r.big_bytes = std::max<uint64_t>((uint64_t) n * 3 * W * 4, (uint64_t) heads * std::min(n, kQueryBlock) * n * 6);
         r.big_bytes = std::max<uint64_t>(r.big_bytes, (uint64_t) n * 3 * patch * patch * 4 * 2);
         r.big_bytes = std::max<uint64_t>(r.big_bytes, (uint64_t) n * (E + 1024) * 4);
+        r.big_bytes = std::max<uint64_t>(r.big_bytes, (uint64_t) F * 10);
         r.big = take(r.big_bytes);
         r.globals = take(g_bytes);
         r.layer[0] = take(ls.bytes);
@@ -198,12 +202,22 @@ bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err) {
     m->layers = g.v_layers;
     m->E = g.n_embd;
     m->theta = g.v_theta;
-    m->text_eps = g.rms_eps;
+    m->eps = g.v_eps;
+    m->text_eps = g.direct_residual ? g.v_eps : g.rms_eps;
     if (m->patch * g.v_merge != kCell || m->hd % 4) {
         err = "an image encoder of another patch or head size";
         return false;
     }
     const int W = m->W, F = m->F, E = m->E, pp = 3 * m->patch * m->patch;
+    const TensorRef* patch = pack.find("v.patch_embd");
+    const TensorRef* merger = pack.find("v.merger");
+    if (!patch || (patch->type != kTypeF32 && patch->type != kTypeBF16) ||
+        !merger || (merger->type != kTypeF32 && merger->type != kTypeBF16)) {
+        err = "missing or unsupported patch embedding or merger format";
+        return false;
+    }
+    m->patch_f32 = patch->type == kTypeF32;
+    m->merger_f32 = merger->type == kTypeF32;
     struct Want {
         std::string name;
         int type;
@@ -211,10 +225,10 @@ bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err) {
         uint64_t* at;
     };
     std::vector<Want> globals = {
-        {"v.patch_embd", kTypeBF16, (uint64_t) W * pp * 2, &m->g_patch},
+        {"v.patch_embd", patch->type, (uint64_t) W * pp * (m->patch_f32 ? 4 : 2), &m->g_patch},
         {"v.ln_pre", kTypeF32, (uint64_t) W * 4, &m->g_ln_pre},
         {"v.pre_proj_norm", kTypeF32, (uint64_t) W * 4, &m->g_pre_proj},
-        {"v.merger", kTypeBF16, (uint64_t) W * W * 4 * 2, &m->g_merger},
+        {"v.merger", merger->type, (uint64_t) W * W * 4 * (m->merger_f32 ? 4 : 2), &m->g_merger},
         {"v.adapter_in", kTypeBF16, (uint64_t) E * W * 2, &m->g_ad_in},
         {"v.adapter_out", kTypeBF16, (uint64_t) E * E * 2, &m->g_ad_out},
     };
@@ -222,7 +236,7 @@ bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err) {
     uint64_t o = 0;
     for (Want& w : globals) {
         *w.at = o;
-        o += align(w.name == "v.patch_embd" ? w.bytes * 2 : w.bytes);
+        o += align(w.name == "v.patch_embd" && !m->patch_f32 ? w.bytes * 2 : w.bytes);
     }
     m->g_bytes = o;
     LayerSlices& ls = m->ls;
@@ -257,7 +271,7 @@ bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err) {
     for (const Want& w : globals) {
         uint8_t* dst = m->host + *w.at;
         if (!read(w.name, w.type, w.bytes, dst)) return false;
-        if (w.name == "v.patch_embd") {   // widen in place, from the end
+        if (w.name == "v.patch_embd" && !m->patch_f32) {   // widen in place, from the end
             const uint64_t n = w.bytes / 2;
             const uint16_t* s = (const uint16_t*) dst;
             float* d = (float*) dst;
@@ -266,6 +280,14 @@ bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err) {
                 std::memcpy(d + i, &u, 4);
             }
         }
+    }
+    if (pack.find("v.img_break")) {
+        m->image_break.resize(E);
+        if (!read("v.img_break", kTypeF32, (uint64_t) E * 4, reinterpret_cast<uint8_t*>(m->image_break.data())))
+            return false;
+    } else if (g.direct_residual) {
+        err = "missing v.img_break";
+        return false;
     }
     for (int l = 0; l < m->layers; ++l) {
         uint8_t* base = m->host + m->g_bytes + (uint64_t) l * ls.bytes;
@@ -308,10 +330,11 @@ bool ImageEncoder::encode(const uint8_t* data, size_t bytes, const float* brk, c
     n_rows = p.block_rows();
     rows.resize((size_t) n_rows * E);
     float* o = rows.data();
+    const float* row_break = impl_->image_break.empty() ? brk : impl_->image_break.data();
     for (int y = 0; y < p.rows; ++y) {
         std::memcpy(o, cells.data() + (size_t) y * p.cols * E, (size_t) p.cols * E * 4);
         o += (size_t) p.cols * E;
-        std::memcpy(o, y + 1 == p.rows ? end : brk, (size_t) E * 4);
+        std::memcpy(o, y + 1 == p.rows ? end : row_break, (size_t) E * 4);
         o += E;
     }
     return true;
@@ -348,7 +371,9 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
     auto linear = [&](const void* X, const void* Wt, void* Y, int rows_, int in, int outn, cudaDataType in_t,
                       cudaDataType out_t, bool accumulate) {
         ok = ok && blas_ok(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, outn, rows_, in, &one, Wt, in_t, in, X, in_t, in,
-                                          accumulate ? &one : &zero, Y, out_t, outn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
+                                          accumulate ? &one : &zero, Y, out_t, outn,
+                                          in_t == CUDA_R_32F ? CUBLAS_COMPUTE_32F_PEDANTIC : CUBLAS_COMPUTE_32F,
+                                          CUBLAS_GEMM_DEFAULT),
                              "an encoder product", err);
         return ok;
     };
@@ -371,7 +396,8 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
             ok = ok && cuda_ok(cudaMemcpyAsync(pl, planar.data(), planar.size() * 4, cudaMemcpyHostToDevice, s), "the picture", err);
             if (ok) v_patches(pl, gx, gy, m.patch, rowsf, s);
             ok = ok && blas_ok(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, W, n, pp, &one, r.globals + m.g_patch, CUDA_R_32F, pp,
-                                            rowsf, CUDA_R_32F, pp, &zero, pl, CUDA_R_32F, W, CUBLAS_COMPUTE_32F,
+                                            rowsf, CUDA_R_32F, pp, &zero, pl, CUDA_R_32F, W,
+                                            m.patch_f32 ? CUBLAS_COMPUTE_32F_PEDANTIC : CUBLAS_COMPUTE_32F,
                                             CUBLAS_GEMM_DEFAULT),
                                "the patch embedding", err);
             if (ok) kernels::rms_norm_rows(pl, (const float*) (r.globals + m.g_ln_pre), n, W, m.eps, r.x, s);
@@ -420,10 +446,21 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
         }
         if (ok) {
             // the 2x2 merge, then the adapter: gelu(x . in^T) . out^T
-            v_rms_bf16(r.x, (const float*) (r.globals + m.g_pre_proj), n, W, m.text_eps, r.h, s);
-            v_unfold2(r.h, gx, gy, W, r.q, s);
-            linear(r.q, r.globals + m.g_merger, r.k, nm, 4 * W, W, CUDA_R_16BF, CUDA_R_16BF, false);
             float* a = (float*) r.big;
+            if (m.merger_f32) {
+                // Normalize and rearrange the FP32 stream before the FP32 merger product.
+                const int64_t elements = (int64_t) n * W;
+                float* unfolded = a + elements;
+                float* merged = unfolded + elements;
+                kernels::rms_norm_rows(r.x, (const float*) (r.globals + m.g_pre_proj), n, W, m.text_eps, a, s);
+                v_unfold2_f32(a, gx, gy, W, unfolded, s);
+                if (linear(unfolded, r.globals + m.g_merger, merged, nm, 4 * W, W, CUDA_R_32F, CUDA_R_32F, false))
+                    kernels::f32_to_bf16_bulk(merged, r.k, (int64_t) nm * W, s);
+            } else {
+                v_rms_bf16(r.x, (const float*) (r.globals + m.g_pre_proj), n, W, m.text_eps, r.h, s);
+                v_unfold2(r.h, gx, gy, W, r.q, s);
+                linear(r.q, r.globals + m.g_merger, r.k, nm, 4 * W, W, CUDA_R_16BF, CUDA_R_16BF, false);
+            }
             linear(r.k, r.globals + m.g_ad_in, a, nm, W, E, CUDA_R_16BF, CUDA_R_32F, false);
             if (ok) v_gelu_bf16(a, (int64_t) nm * E, r.v, s);
             float* y = a + (size_t) nm * E;

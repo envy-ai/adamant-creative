@@ -45,7 +45,7 @@ struct Geometry {
     // vision
     bool vision = false;
     int v_layers = 0, v_width = 0, v_ff = 0, v_heads = 0, v_patch = 0, v_image = 0, v_merge = 0;
-    float v_theta = 10000.f;
+    float v_theta = 10000.f, v_eps = 1e-5f;
     int img_token = 10, img_break = 12, img_end = 13;
 
     int sdsa_layers() const {

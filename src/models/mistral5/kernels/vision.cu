@@ -114,7 +114,8 @@ __global__ void swiglu_kernel(const float* gu, int f, uint16_t* out) {
     }
 }
 
-__global__ void unfold2_kernel(const uint16_t* x, int gx, int w, uint16_t* out) {
+template <typename T>
+__global__ void unfold2_kernel(const T* x, int gx, int w, T* out) {
     const int mr = blockIdx.x, mx = gx / 2, by = mr / mx, bx = mr % mx;
     for (int i = threadIdx.x; i < 4 * w; i += blockDim.x) {
         const int c = i / 4, ky = (i % 4) / 2, kx = i % 2;
@@ -161,6 +162,11 @@ void v_swiglu(const float* gu, int rows, int f, uint16_t* out, void* stream) {
 void v_unfold2(const uint16_t* x, int gx, int gy, int w, uint16_t* out, void* stream) {
     unfold2_kernel<<<(gx / 2) * (gy / 2), kThreads, 0, (cudaStream_t) stream>>>(x, gx, w, out);
     check("v_unfold2");
+}
+
+void v_unfold2_f32(const float* x, int gx, int gy, int w, float* out, void* stream) {
+    unfold2_kernel<<<(gx / 2) * (gy / 2), kThreads, 0, (cudaStream_t) stream>>>(x, gx, w, out);
+    check("v_unfold2_f32");
 }
 
 void v_gelu_bf16(const float* x, int64_t count, uint16_t* out, void* stream) {

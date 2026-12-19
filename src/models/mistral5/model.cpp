@@ -173,7 +173,7 @@ model::Result Mistral5Model::open(const model::LoadRequest& req) {
     // The card gathers the embedding rows from mapped host memory or VRAM.
     {
         const TensorRef* t = pack_.find("token_embd");
-        if (!t || (t->type != BF16 && t->type != Q8_0) || (g.vision && t->type != BF16) ||
+        if (!t || (t->type != BF16 && t->type != Q8_0) ||
             t->shape != std::vector<uint64_t>{(uint64_t) E, (uint64_t) V} || t->bytes != matrix_bytes(t->type, V, E))
             return fail("token_embd: unsupported format or shape");
         embd_type_ = t->type;
