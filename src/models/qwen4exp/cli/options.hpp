@@ -21,6 +21,8 @@ std::vector<std::string> shipped_profiles(const std::string& key);
 // Resolve defaults after the model's sections and GPU roles are known.
 std::optional<int> resolve_model_options(Options& o, bool multi_gpu);
 
+std::optional<int> resolve_lora_options(Options& o, bool no_spec, bool multiple_cards);
+
 // Supply the server's seed prompt and check the token input, PLE options and KV format.
 std::optional<int> prepare_input_options(Options& o);
 

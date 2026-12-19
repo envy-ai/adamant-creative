@@ -760,6 +760,10 @@ target_include_directories(gdn_chunk_a3b_parity PRIVATE ${CMAKE_SOURCE_DIR}/incl
 basalt_gpu_test(NAME gdn_chunk_a3b_parity COMMAND gdn_chunk_a3b_parity)
 # the hyper-connection reads and prompt-path products on matrices held only as 8-bit copies
 # against the bf16 ones (GPU, synthetic, no model; --bench adds timings)
+add_executable(lora_options_test tests/models/qwen4exp/cli/lora_options_test.cpp)
+target_link_libraries(lora_options_test PRIVATE model_qwen4exp)
+add_test(NAME lora_options_test COMMAND lora_options_test)
+
 add_executable(lora_quant_parity tests/models/qwen4exp/kernels/lora_quant_parity.cpp src/models/qwen4exp/load/lora_quant.cpp)
 target_link_libraries(lora_quant_parity PRIVATE ggml_quants)
 add_test(NAME lora_quant_parity COMMAND lora_quant_parity)

@@ -71,6 +71,24 @@ std::optional<int> resolve_model_options(Options& o, bool multi_gpu) {
     return std::nullopt;
 }
 
+std::optional<int> resolve_lora_options(Options& o, bool no_spec, bool multiple_cards) {
+    if (o.lora.empty() && (o.lora_scale_given || o.lora_merge)) {
+        basalt::log::error("basalt", "--lora-scale and --lora-merge require --lora");
+        return 2;
+    }
+    if (!o.lora.empty() && o.lora_scale != 0) {
+        if (!o.serve || o.batch > 0 || !no_spec || multiple_cards ||
+            o.peer_device >= 1 || !o.cvec_files.empty() || o.vision || (!o.lora_merge && !o.resident_pin) ||
+            o.route_tail_skip || o.route_prior != 0) {
+            basalt::log::error("basalt", "--lora needs one GPU, --serve --spec 0, pinned experts, default routing, no batch, vision or CV");
+            return 2;
+        }
+        o.conversation_cache_disk_mib = 0;
+        o.conversation_cache_dir.clear();
+    }
+    return std::nullopt;
+}
+
 std::optional<int> prepare_input_options(Options& o) {
     bool have_tokens = !o.tokens.empty();
     if (o.prefill_auto && o.expert_profile.empty()) {

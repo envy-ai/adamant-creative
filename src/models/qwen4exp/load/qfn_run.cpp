@@ -243,22 +243,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     if (const auto code = cli::validate_kv_streaming(o)) return *code;
     basalt::core::qsa_set_kv_resident(o.kv_resident);
     const bool no_spec = cli::normalize_speculation_options(o);
-    if (o.lora.empty() && (o.lora_scale_given || o.lora_merge)) {
-        basalt::log::error("basalt", "--lora-scale and --lora-merge require --lora");
-        return 2;
-    }
-    if (!o.lora.empty() && o.lora_scale != 0) {
-        if (!o.serve || o.batch > 0 || !no_spec || multi_gpu || chosen_cards.size() > 1 ||
-            o.peer_device >= 1 || !o.cvec_files.empty() || o.vision || (!o.lora_merge && !o.resident_pin) ||
-            o.route_tail_skip || o.route_prior != 0) {
-            basalt::log::error("basalt", "--lora needs one GPU, --serve --spec 0, pinned experts, default routing, no batch, vision or CV");
-            return 2;
-        }
-        o.conversation_cache_disk_mib = 0;
-        o.conversation_cache_dir.clear();
-        o.adapt_every = o.adapt_swaps = 0;
-        o.adapt_every_given = true;
-    }
+    if (const auto code = cli::resolve_lora_options(o, no_spec, multi_gpu || chosen_cards.size() > 1)) return *code;
     basalt::core::layer_set_shared_early(true);
     {
         // the source tensors hold the PLE table
