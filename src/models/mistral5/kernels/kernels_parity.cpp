@@ -711,8 +711,12 @@ void test_fp32_projection(int width, int height, int rows) {
     cudaMemcpy(d_w, w.data(), w.size() * sizeof(float), cudaMemcpyHostToDevice);
     run();
     const auto widened = host(d_y, ref.size());
+    cudaMemset(d_y, 0xff, ref.size() * sizeof(float));
     k::bf16_gemv_fp32_mmvf_cols(d_x, d_bf, d_y, width, height, rows, nullptr);
     expect(host(d_y, ref.size()) == widened, "FP32 projection exactly widened BF16 parity");
+    for (int r = 0; r < rows; ++r)
+        k::bf16_gemv_fp32_mmvf(d_x + (size_t) r * width, d_bf, d_y + (size_t) r * height, width, height, nullptr);
+    expect(host(d_y, ref.size()) == widened, "BF16 projection window identity");
     std::printf("bench FP32 projection %dx%d, %d rows: %.2f us (power limit: supply at run)\n",
                 height, width, rows, time_us(run));
     cudaFree(d_w); cudaFree(d_x); cudaFree(d_y); cudaFree(d_bf);
@@ -867,7 +871,8 @@ int main() {
     try {
         test_fp32_projection(256, 48, 3);
         test_fp32_projection(3072, 512, 9);
-        test_fp32_projection(3072, 144, 9);
+        test_fp32_projection(3072, 144, 187);
+        test_fp32_projection(256, 48, 2048);
         test_prompt_product(8, 4096);
         test_prompt_product(14, 4608);
         test_mx8(128, 16);

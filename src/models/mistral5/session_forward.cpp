@@ -19,13 +19,6 @@
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
 
-static void bf16_rows(const float* x, int64_t ldx, const uint16_t* weights, float* y, int64_t ldy,
-                      int64_t n_in, int64_t n_out, int rows, void* stream) {
-    for (int row = 0; row < rows; row += 8)
-        bk::bf16_gemv_fp32_mmvf_multi(x + row * ldx, ldx, weights, y + row * ldy, ldy, n_in, n_out,
-                                     std::min(8, rows - row), stream);
-}
-
 // A call's tokens and positions (pos0..) to the card.
 void Session::stage(Work& w, const int32_t* tokens, int rows, int64_t pos0) {
     const int slot = (int) (stage_n_++ % kStage);
@@ -103,7 +96,7 @@ void Session::gather_embedding(const int32_t* tokens, int rows, float* out) {
 
 void Session::projection(Work& w, const Projection& m, const float* x, int rows, float* y) {
     if (m.type == BF16) {
-        bf16_rows(x, m.K, reinterpret_cast<const uint16_t*>(m.w), y, m.rows, m.K, m.rows, rows, stream_);
+        bk::bf16_gemv_fp32_mmvf_cols(x, reinterpret_cast<const uint16_t*>(m.w), y, m.K, m.rows, rows, stream_);
         return;
     }
     if (m.type == F32) {
@@ -135,7 +128,7 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window) {
     const size_t sf = (size_t) s.heads * kGdpV * kGdpK;
     projection(w, b.gdp.in, w.xa, rows, w.proj);
     float* ab = window ? rec_ab_ + (size_t) b.state * kRows * abw : w.ab;
-    bf16_rows(w.xa, E, b.gdp.ab.w, ab, abw, E, abw, rows, stream_);
+    bk::bf16_gemv_fp32_mmvf_cols(w.xa, b.gdp.ab.w, ab, E, abw, rows, stream_);
     float* st = gs_ + (size_t) b.state * sf;
     float* cst = gconv_ + (size_t) b.state * (s.conv - 1) * cc;
     if (window) {
