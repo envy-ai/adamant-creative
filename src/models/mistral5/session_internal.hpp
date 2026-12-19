@@ -1,16 +1,14 @@
 // src/models/mistral5/session_internal.hpp - one conversation of Mistral 5: its caches (each sparse attention layer's rows
 // by position, the MTP block's), the DeltaProduct layers' states and the forward of a decode window.
 //
-// A row's result does not depend on the other rows of its call: the products take a fixed reduction order per column, the
-// experts compute per (row, slot) entry, the recurrence runs the rows in order with the arithmetic of one row at a time,
-// the attention splits a row's keys by its own key count and the glue runs a block per row. A window does not write the
-// DeltaProduct states: it reads the kept state and leaves its own after its last row beside it, with its rows' inputs;
-// the next call, whose position says how many rows were kept, moves the kept state on by those rows (settle).
+// Prompt chunks commit the recurrence in order. A decode window keeps the previous state until the next
+// position says how many rows to accept. Sparse attention always masks keys by the query's position.
 #pragma once
 
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
 #include "models/mistral5/model.hpp"
 
@@ -26,7 +24,7 @@ constexpr int kStage = 4;   // pinned staging slots for a call's tokens and posi
 
 /// The forward's scratch for `R` rows (a decode window's, or a prompt slice's).
 struct Work {
-    int R = 0;
+    int R = 0, slice = 0;
     float *streams = nullptr;                                   // [R][kStreams][E]
     float *xa = nullptr, *xr = nullptr, *xf = nullptr;          // the mixer's, the routed experts' and the shared expert's input
     float *upd = nullptr, *routed = nullptr, *hn = nullptr;     // [R][E]
@@ -41,10 +39,10 @@ struct Work {
     void* exq = nullptr;
     float* ex_hidden = nullptr;
     void* ex_hidden_q = nullptr;
-    float* scores = nullptr;                                    // [kRows][context]
-    int32_t* sel = nullptr;                                     // [kRows][top_k]
+    float* scores = nullptr;                                    // [slice][context]
+    int32_t* sel = nullptr;                                     // [slice][top_k]
     void* attn_scr = nullptr;
-    int32_t* io = nullptr;                                      // tokens [R], positions [R]
+    int32_t* io = nullptr;                                      // tokens then positions, each of the active row count
 };
 
 /// The MTP block's chain: its scratch (one row), its inputs and draft count.
@@ -123,7 +121,8 @@ private:
     cudaStream_t stream_ = nullptr;
     std::vector<void*> bufs_;
     std::vector<void*> pinned_;
-    Work w_;                                  // a window's
+    Work w_;
+    std::unique_ptr<prefill::mmq::Context> mmq_;
     std::vector<SdsaCache> caches_;           // [sparse attention layer]
     SdsaCache mtp_cache_;
     // the DeltaProduct states: kept ([layer][heads][V][K]), a window's after its last row, its convolution histories

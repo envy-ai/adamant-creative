@@ -35,14 +35,14 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a) {
     w.att = f((int64_t) R * g.n_head * g.head_dim);
     const int64_t wide = std::max<int64_t>({g.n_ff, g.n_ff_exp, g.n_latent, (int64_t) g.n_head * g.head_dim, g.gdp.out_cols(), 2 * E});
     w.ffh = f(R * wide);
-    w.xq = a(q8_bytes(R, wide));
+    w.xq = a(R > kRows ? std::max(q8_bytes(R, wide), prefill::mmq::q8_bytes(R, wide)) : q8_bytes(R, wide));
     w.rlog = f((int64_t) R * g.n_expert), w.rw = f(P), w.lat = f((int64_t) R * g.n_latent), w.latn = f((int64_t) R * g.n_latent);
     w.ids = (int32_t*) a((size_t) P * 4);
     w.exq = a(q8_bytes(R, g.n_latent));
     w.ex_hidden = f(P * g.n_ff_exp);
     w.ex_hidden_q = a(q8_bytes(P, g.n_ff_exp));
     w.ex_rows = f(P * g.n_latent);
-    const int slice = std::min(R, kRows);
+    const int slice = w.slice = std::min(R, 128);
     w.scores = f((int64_t) slice * context);
     w.sel = (int32_t*) a((size_t) slice * g.top_k * 4);
     w.attn_scr = a(attn_scratch_bytes(slice, g.n_head, std::min<int64_t>(context, g.top_k)));
@@ -96,7 +96,7 @@ void lay_drafts(Drafts& d, const Geometry& g, int64_t context, A&& a) {
 
 }  // namespace
 
-uint64_t session_bytes(const Geometry& g, int64_t context, KvFmt kv, bool mtp) {
+uint64_t session_bytes(const Geometry& g, int64_t context, KvFmt kv, bool mtp, int rows) {
     uint64_t sum = 0;
     alignas(16) static uint8_t mark[16];
     const auto count = [&](size_t bytes) -> void* {
@@ -104,7 +104,7 @@ uint64_t session_bytes(const Geometry& g, int64_t context, KvFmt kv, bool mtp) {
         return mark;
     };
     Work w;
-    lay_work(w, g, kRows, context, count);
+    lay_work(w, g, rows, context, count);
     Own o;
     lay_own(o, g, context, kv, mtp, count);
     if (mtp) {
@@ -150,7 +150,7 @@ bool Session::init(std::string& err) {
             err = "cannot create an event";
             return false;
         }
-    if (!work_init(w_, kRows, err)) return false;
+    if (!work_init(w_, m_.prompt_rows(), err)) return false;
     bool ok = true;
     const auto a = [&](size_t b) { return alloc(b, ok); };
     Own o;
@@ -179,13 +179,13 @@ bool Session::init(std::string& err) {
     cudaMemsetAsync(gs_, 0, gs_floats_ * 4, stream_);
     cudaMemsetAsync(gconv_, 0, (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4, stream_);
     void* h = nullptr;
-    if (cudaHostAlloc(&h, (size_t) kStage * 2 * kRows * 4 + 32 * 4, cudaHostAllocDefault) != cudaSuccess) {
+    if (cudaHostAlloc(&h, (size_t) kStage * 2 * w_.R * 4 + 32 * 4, cudaHostAllocDefault) != cudaSuccess) {
         err = "cannot pin the staging";
         return false;
     }
     pinned_.push_back(h);
     io_h_ = (int32_t*) h;
-    pick_h_ = io_h_ + (size_t) kStage * 2 * kRows;
+    pick_h_ = io_h_ + (size_t) kStage * 2 * w_.R;
     if (m_.mtp()) {
         if (cudaHostAlloc(&h, 64 * 4 + (size_t) kMaxDrafts * sizeof(bk::LogprobItem), cudaHostAllocDefault) != cudaSuccess) {
             err = "cannot pin the drafter's staging";

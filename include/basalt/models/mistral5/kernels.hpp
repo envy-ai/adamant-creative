@@ -52,8 +52,6 @@ void add(const float* a, const float* b, float* y, int64_t n, void* stream);
 void mtp_concat(const float* e, const float* h, const float* we, const float* wh, float eps, int rows, int width,
                 float* out, void* stream);
 
-constexpr int kMoePairs = kRows * 16;
-
 // ---- the gated DeltaProduct ---------------------------------------------------------------------------------------------
 
 /// The shapes of one DeltaProduct layer.

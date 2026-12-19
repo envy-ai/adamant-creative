@@ -17,7 +17,7 @@ namespace basalt::models::mistral5 {
 
 constexpr int64_t kDefaultContext = 32768;
 /// Rows of a prompt chunk on the prompt path.
-constexpr int kChunk = 1024;
+constexpr int kChunk = 2048;
 /// MTP drafts after an anchor at most (the pack's depth caps it).
 constexpr int kMaxDrafts = 3;
 
@@ -98,6 +98,7 @@ public:
     KvFmt kv_fmt() const { return kv_; }
     int device() const { return device_; }
     const model::LoadRequest& flags() const { return flags_; }
+    int prompt_rows() const { return prompt_rows_; }
     int drafts() const { return drafts_; }   ///< the MTP's drafts after an anchor (0: no drafting)
     TierExperts* experts() const { return experts_.get(); }
     uint64_t weight_bytes() const { return weight_bytes_; }
@@ -118,7 +119,7 @@ private:
     std::vector<BlockWeights> blocks_;
     MtpWeights mtp_w_;
     bool mtp_ = false;
-    int drafts_ = 0;
+    int drafts_ = 0, prompt_rows_ = kRows;
     std::vector<void*> dev_;
     void* embd_host_ = nullptr;
     void* embd_dev_ = nullptr;
@@ -139,6 +140,6 @@ private:
 /// A session over `model`; null with `err` set.
 std::unique_ptr<model::ModelSession> make_session(Mistral5Model& model, std::string& err);
 /// The device bytes a session takes for `context` positions beside the weights: its caches, its states and its scratch.
-uint64_t session_bytes(const Geometry& g, int64_t context, KvFmt kv, bool mtp);
+uint64_t session_bytes(const Geometry& g, int64_t context, KvFmt kv, bool mtp, int rows);
 
 }  // namespace basalt::models::mistral5

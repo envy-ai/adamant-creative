@@ -10,6 +10,7 @@
 #include "basalt/kernels/row_norm.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "models/mistral5/experts.hpp"
+#include "prompt_product.hpp"
 
 #include <cmath>
 #include <algorithm>
@@ -29,12 +30,12 @@ static void bf16_rows(const float* x, int64_t ldx, const uint16_t* weights, floa
 void Session::stage(Work& w, const int32_t* tokens, int rows, int64_t pos0) {
     const int slot = (int) (stage_n_++ % kStage);
     cudaEventSynchronize(stage_ev_[slot]);
-    int32_t* io = io_h_ + (size_t) slot * 2 * kRows;
+    int32_t* io = io_h_ + (size_t) slot * 2 * w_.R;
     for (int i = 0; i < rows; ++i) {
         io[i] = tokens ? tokens[i] : 0;
-        io[w.R + i] = (int32_t) (pos0 + i);
+        io[rows + i] = (int32_t) (pos0 + i);
     }
-    cudaMemcpyAsync(w.io, io, (size_t) 2 * w.R * 4, cudaMemcpyHostToDevice, stream_);
+    cudaMemcpyAsync(w.io, io, (size_t) 2 * rows * 4, cudaMemcpyHostToDevice, stream_);
     cudaEventRecord(stage_ev_[slot], stream_);
 }
 
@@ -47,8 +48,7 @@ bool Session::check(std::string& err) {
     return true;
 }
 
-// A window of `rows` rows at pos0 (rows <= kRows): its graph by shape, launched once its staging is out. `embeds`
-// (device rows) stand in for the tokens' embeddings, launched direct.
+// A short call leaves a reversible window. A long prompt commits the recurrence in place.
 bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err) {
     stage(w_, tokens, rows, pos0);
     const int64_t keys = keys_of(pos0 + rows - 1);
@@ -60,7 +60,29 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
             gather_embedding(w_.io, rows, w_.hn);
             replicate_streams(w_.hn, rows, g_.n_embd, w_.streams, stream_);
         }
-        body(w_, rows, head, keys, true);
+        const bool window = rows <= kRows;
+        body(w_, rows, head, keys, window);
+        if (!window) {
+            if (m_.mtp()) {
+                std::vector<int32_t> next;
+                if (!tokens) {
+                    next.assign((size_t) rows, g_.img_token);
+                    tokens = next.data();
+                }
+                if (pos0 > 0 && mtp_next_ == pos0 - 1 &&
+                    !mtp_history(w_, pos0 - 1, 1, tokens, h_last_, err)) return false;
+                if (!mtp_history(w_, pos0, rows - 1, tokens + 1, w_.hn, err)) return false;
+                if (cudaMemcpyAsync(h_last_, w_.hn + (size_t) (rows - 1) * g_.n_embd, g_.n_embd * sizeof(float),
+                                    cudaMemcpyDeviceToDevice, stream_) != cudaSuccess) {
+                    err = "cannot keep the last prompt row";
+                    return false;
+                }
+                mtp_next_ = pos0 + rows - 1;
+            }
+            win_pos_ = pos0 + rows;
+            win_rows_ = 0;
+            return check(err);
+        }
     } catch (const std::exception& e) {
         err = e.what();
         return false;
@@ -86,6 +108,11 @@ void Session::projection(Work& w, const Projection& m, const float* x, int rows,
     }
     if (m.type == F32) {
         bk::f32_gemv_mmvf_cols(x, reinterpret_cast<const float*>(m.w), y, m.K, m.rows, rows, stream_);
+        return;
+    }
+    if (rows > kRows && (m.type == Q6_K || m.type == Q8_0) && prefill::mmq::fits(m.type, m.rows)) {
+        if (!mmq_) mmq_ = std::make_unique<prefill::mmq::Context>();
+        prompt_product(*mmq_, m.type, m.w, m.K, m.rows, x, rows, w.xq, y, stream_);
         return;
     }
     bk::quantize_q8_1_rows(x, rows, m.K, w.xq, stream_);
@@ -151,8 +178,8 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
     const int64_t qd = (int64_t) g_.n_head * g_.head_dim, ld = s.qkv.rows;
     const int H = g_.idx_heads;
     const float scale = 1.0f / std::sqrt((float) g_.head_dim);
-    for (int r0 = 0; r0 < rows; r0 += kRows) {   // the scores' scratch holds kRows rows
-        const int n = std::min(kRows, rows - r0);
+    for (int r0 = 0; r0 < rows; r0 += w.slice) {
+        const int n = std::min(w.slice, rows - r0);
         idx_scores(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, n, H, g_.top_k, c, keys, w.scores, keys,
                    stream_);
         idx_topk(w.scores, keys, pos + r0, n, g_.top_k, keys, w.sel, stream_);
@@ -198,7 +225,7 @@ void Session::shared_expert(Work& w, const MoeWeights& mw, const float* x, int r
 void Session::body(Work& w, int rows, int head, int64_t keys, bool window) {
     const int E = g_.n_embd;
     const float eps = g_.rms_eps;
-    const int32_t* pos = w.io + w.R;
+    const int32_t* pos = w.io + rows;
     for (const BlockWeights& b : m_.blocks()) {
         if (b.b.kind == Kind::Mlp) {
             read_norm(w.streams, b.ffn.read, b.ffn_norm, eps, rows, E, w.xf, stream_, g_.direct_residual);

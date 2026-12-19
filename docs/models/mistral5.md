@@ -14,8 +14,8 @@ bin/basalt serve --model models/Mistral-5-Nano-Preview-MXFP4.basalt --gpu 0 --ex
 ```
 
 For image input add `--vision dynamic`. For one peer expert storage card use `--gpu 0,1`. The primary card computes both
-resident experts and selected expert blobs staged from mapped RAM or the peer card. Prompt reading uses the same CUDA
-windows as decode. The model currently supports one conversation slot, with up to three MTP proposals (`--spec 4`).
+resident experts and selected expert blobs staged from mapped RAM or the peer card. Text and image prompts run in chunks of up to 2,048 rows. The loader reduces
+the chunk size when VRAM is tight. Each layer stages a selected expert once per chunk. Decode uses short windows. The model currently supports one conversation slot, with up to three MTP proposals (`--spec 4`).
 Conversation parking, prompt checkpoints and expert-cache sleep/wake are unavailable. `--spec 0` runs without MTP.
 
 The checkpoint converter accepts the consolidated release directly:

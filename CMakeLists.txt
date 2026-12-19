@@ -193,7 +193,7 @@ add_library(model_mistral5 STATIC
   src/models/mistral5/vision.cpp src/models/mistral5/kernels/ops.cu src/models/mistral5/kernels/sdsa.cu
   src/models/mistral5/kernels/vision.cu)
 target_include_directories(model_mistral5 PRIVATE src src/program/tokenizer ${_gpu_include_directories})
-target_link_libraries(model_mistral5 PUBLIC model tokenizer kernels tiers core vision_core ${_gpu_runtime_target} CUDA::cublas)
+target_link_libraries(model_mistral5 PUBLIC model tokenizer kernels tiers core vision_core mmq ${_gpu_runtime_target} CUDA::cublas)
 target_link_libraries(models PUBLIC model_mistral5)
 if(BUILD_TESTING)
   add_executable(mistral5_kernels_parity src/models/mistral5/kernels/kernels_parity.cpp)

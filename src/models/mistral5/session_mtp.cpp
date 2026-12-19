@@ -26,7 +26,7 @@ bool Session::mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, 
         mtp_concat(w.xr, h + (size_t) r0 * E, mt.enorm, mt.hnorm, g_.rms_eps, n, E, w.ffh, stream_);
         projection(w, mt.eh, w.ffh, n, w.xf);
         bk::rms_norm_rows(w.xf, mt.attn_norm, n, E, g_.rms_eps, w.xa, stream_);
-        sdsa_keys(w, mt.sdsa, mtp_cache_, w.xa, n, w.io + w.R, true);
+        sdsa_keys(w, mt.sdsa, mtp_cache_, w.xa, n, w.io + n, true);
     }
     return check(err);
 }

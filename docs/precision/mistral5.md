@@ -26,7 +26,10 @@ transformer and adapter weights as BF16. The FP32 patch and merger products use 
 rearranges FP32 inputs and rounds the output activations to BF16 for the next projection. The projector supplies the
 FP32 `[IMG_BREAK]` row, and `[IMG_END]` is gathered from the text embedding in its stored format.
 
-The port preserves all source weight values. The Ada/Ampere port uses the same window path for prompt and decode. RAM and peer experts are staged onto the main GPU,
+The port preserves all source weight values. Prompt chunks larger than 16 rows use MMQ for supported Q6_K and Q8_0 projections.
+MMQ packs Q8_1 activations for tiled products. Its scale handling and FP32 reduction order can change rounding and token
+choices relative to decode MMVQ. The router stays FP32 on the GGUF. Prompt chunks commit the recurrent state in order.
+RAM and peer experts are staged onto the main GPU,
 so their arithmetic follows the same MXFP4 kernel as resident experts. Whole accepted windows keep the computed FP32 DeltaProduct state; partial
 acceptance replays the accepted prefix from the previous state. The MXFP4 reduction order differs from Basalt's
 Blackwell kernels. The `mistral5_kernels_parity` program includes scalar references and real-geometry microbenchmarks.

@@ -238,6 +238,7 @@ model::Result Mistral5Model::open(const model::LoadRequest& req) {
         mtp_ = true;
         drafts_ = std::min({req.spec - 1, g.mtp_depth, kMaxDrafts});
     }
+    if (g.n_moe < 1) return fail("missing routed expert layers");
     for (const ExpertLayer& el : pack_.experts)
         if (el.blob_bytes != (uint64_t) g.n_ff_exp * (g.n_latent / 32) * 17 + (uint64_t) g.n_latent * (g.n_ff_exp / 32) * 17)
             return fail("experts.layout: a blob is not an MXFP4 [up | down] expert of the geometry");
@@ -258,16 +259,24 @@ model::Result Mistral5Model::open(const model::LoadRequest& req) {
         return fail("--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length));
     size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return fail("cannot read free GPU memory");
-    const uint64_t need = session_bytes(g, want, kv_, mtp_) + vision_room;
     reserve_mib_ = req.vram_reserve_mib > 0 ? req.vram_reserve_mib : 512;
     const uint64_t reserve = (uint64_t) reserve_mib_ * kMiB;
-    if (need + reserve > free_b) return fail("insufficient device memory for the context and session");
+    // Size the prompt workspace and one copy of each distinct staged expert before filling the cache.
+    uint64_t need = 0;
+    const uint64_t slot = (pack_.experts.front().blob_bytes + 255) / 256 * 256;
+    for (prompt_rows_ = want < kChunk ? kChunk / 2 : kChunk; ; prompt_rows_ /= 2) {
+        need = session_bytes(g, want, kv_, mtp_, prompt_rows_) + vision_room;
+        const int staged = std::min(g.n_expert, prompt_rows_ * g.n_used);
+        if (need + reserve + slot * staged <= free_b) break;
+        if (prompt_rows_ == kRows) return fail("insufficient device memory for the context and session");
+    }
     ctx_ = want;
     experts_ = std::make_unique<TierExperts>();
-    if (!experts_->open(pack_, req, g.n_moe + (mtp_ ? 1 : 0), free_b - need - reserve, err)) return fail(err);
+    if (!experts_->open(pack_, req, g.n_moe + (mtp_ ? 1 : 0), prompt_rows_, free_b - need - reserve, err)) return fail(err);
     basalt::log::info("basalt mistral5", "weights: %.2f GiB on the card, %lld expert slots, %lld peer slots, context %lld, %s KV, %d drafts",
                       (double) weight_bytes_ / kGiB, (long long) experts_->slots(), (long long) experts_->peer_slots(), (long long) ctx_,
                       kv_ == KvFmt::Fp8 ? "fp8" : "int8", drafts_);
+    basalt::log::info("basalt mistral5", "prompt chunk: %d rows", prompt_rows_);
     return {};
 }
 

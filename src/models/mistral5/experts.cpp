@@ -22,10 +22,12 @@ const uint8_t* TierExperts::blob(int layer, int expert) const {
     return view_.data() + e.offset + (size_t) expert * e.blob_bytes;
 }
 
-bool TierExperts::open(const Pack& pack, const model::LoadRequest& req, int layers, uint64_t room, std::string& err) {
+bool TierExperts::open(const Pack& pack, const model::LoadRequest& req, int layers, int rows, uint64_t room, std::string& err) {
     if (cudaGetDevice(&main_device_) != cudaSuccess) { err = "cannot find the main card"; return false; }
     pack_ = &pack;
     layers_ = layers;
+    max_pairs_ = rows * pack.geo.n_used;
+    staging_slots_ = std::min(max_pairs_, pack.geo.n_expert);
     frozen_ = req.diag_tier_frozen;
     auto mapped = platform::MappedFile::open_ro(pack.experts_range.path, &err,
                                                 {pack.experts_range.offset, pack.experts_range.bytes, false});
@@ -44,9 +46,9 @@ bool TierExperts::open(const Pack& pack, const model::LoadRequest& req, int laye
         return false;
     }
     if (cudaMalloc(&staging_, staging_bytes()) != cudaSuccess ||
-        cudaMalloc(&pointers_, kMoePairs * sizeof(*pointers_)) != cudaSuccess ||
-        cudaHostAlloc(&host_ids_, kMoePairs * sizeof(*host_ids_), cudaHostAllocDefault) != cudaSuccess ||
-        cudaHostAlloc(&host_ptrs_, kMoePairs * sizeof(*host_ptrs_), cudaHostAllocDefault) != cudaSuccess) {
+        cudaMalloc(&pointers_, max_pairs_ * sizeof(*pointers_)) != cudaSuccess ||
+        cudaHostAlloc(&host_ids_, max_pairs_ * sizeof(*host_ids_), cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc(&host_ptrs_, max_pairs_ * sizeof(*host_ptrs_), cudaHostAllocDefault) != cudaSuccess) {
         err = "cannot allocate routed expert staging";
         return false;
     }
@@ -112,8 +114,8 @@ bool TierExperts::fill_profile(const std::string& path, std::string& err) {
 
 bool TierExperts::prepare(int layer, const int32_t* ids, int pairs, cudaStream_t stream, std::string& err) {
     if (!error_.empty()) { err = error_; return false; }
-    if (layer < 0 || layer >= layers_ || pairs < 1 || pairs > kMoePairs) {
-        err = "invalid routed expert window";
+    if (layer < 0 || layer >= layers_ || pairs < 1 || pairs > max_pairs_) {
+        err = "invalid routed expert batch";
         return false;
     }
     if (cudaMemcpyAsync(host_ids_, ids, pairs * sizeof(*ids), cudaMemcpyDeviceToHost, stream) != cudaSuccess ||

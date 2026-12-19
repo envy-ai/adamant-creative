@@ -7,6 +7,7 @@
 //   4. the vision glue: v_qkv_rope, v_softmax_bf16, v_unfold2, v_swiglu
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "../prompt_product.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/mxfp4_experts.hpp"
 #include "basalt/kernels/f16_bits.hpp"
@@ -629,6 +630,59 @@ float q8_value(const std::vector<uint8_t>& raw, size_t i) {
     return basalt::kernels::f32_from_f16(scale) * (int8_t) b[4 + i % 32];
 }
 
+// Exact power-of-two scales isolate the row layout and integer products from scale rounding.
+void test_prompt_product(int type, int height) {
+    namespace mmq = basalt::prefill::mmq;
+    namespace k = basalt::kernels;
+    constexpr int width = 3072, rows = 187;
+    if (!mmq::fits(type, height)) return;
+    std::mt19937 rng(127);
+    std::vector<float> x(rows * width);
+    for (size_t i = 0; i < x.size(); ++i) x[i] = i % 32 ? (int) (rng() % 127) - 63 : 127;
+    std::vector<uint8_t> weights(mmq::matrix_bytes(type, height, width));
+    std::vector<int8_t> codes((size_t) width * height);
+    const uint16_t scale = k::f16_from_f32(1.f / 1024);
+    for (size_t i = 0; i < codes.size(); ++i) {
+        const int v = (int) (rng() % 64) - 32;
+        codes[i] = (int8_t) v;
+        if (type == 8) {
+            auto* b = weights.data() + i / 32 * 34;
+            if (i % 32 == 0) std::memcpy(b, &scale, 2);
+            b[2 + i % 32] = (uint8_t) v;
+        } else {
+            auto* b = weights.data() + i / 256 * 210;
+            if (i % 256 == 0) {
+                std::fill_n(b + 192, 16, 1);
+                std::memcpy(b + 208, &scale, 2);
+            }
+            const int half = (i / 128) % 2, part = (i / 32) % 4;
+            b[half * 64 + i % 64] |= ((v + 32) & 15) << (part / 2 * 4);
+            b[128 + half * 32 + i % 32] |= ((v + 32) >> 4) << (part * 2);
+        }
+    }
+    auto* w = dev(weights);
+    auto* in = dev(x);
+    auto* q = zeros<uint8_t>(mmq::q8_bytes(rows, width));
+    auto* y = zeros<float>((size_t) rows * height);
+    mmq::Context ctx;
+    auto run = [&] { prompt_product(ctx, type, w, width, height, in, rows, q, y, nullptr); };
+    run();
+    const auto got = host(y, (size_t) rows * height);
+    k::quantize_q8_1_rows(in, rows, width, q, nullptr);
+    for (int i = 0; i < rows; i += 8)
+        k::native_mmvq(type, w, q + (size_t) i * width / 32 * 36, y + i * height, width, height, std::min(8, rows - i), nullptr);
+    expect(got == host(y, got.size()), "prompt MMQ and window MMVQ with exact scales");
+    for (int r : {0, 16, 127, rows - 1}) {
+        for (int h : {0, 33, height - 1}) {
+            int sum = 0;
+            for (int i = 0; i < width; ++i) sum += codes[h * width + i] * (int) x[r * width + i];
+            expect(got[r * height + h] == sum / 1024.f, "prompt MMQ scalar product");
+        }
+    }
+    std::printf("prompt MMQ type %d %dx%d x %d: %.0f us\n", type, width, height, rows, time_us(run, 5));
+    cudaFree(w); cudaFree(in); cudaFree(q); cudaFree(y);
+}
+
 void test_fp32_projection(int width, int height, int rows) {
     namespace k = basalt::kernels;
     auto w = rnd((size_t) width * height, -1, 1, 101);
@@ -766,6 +820,8 @@ int main() {
         test_fp32_projection(256, 48, 3);
         test_fp32_projection(3072, 512, 9);
         test_fp32_projection(3072, 144, 9);
+        test_prompt_product(8, 4096);
+        test_prompt_product(14, 4608);
         test_mx8(128, 16);
         test_mx8(3072, 4608);
         test_mx4(256, 256, 2);
