@@ -15,6 +15,8 @@ TierExperts::~TierExperts() {
     if (pointers_) cudaFree(pointers_);
     if (host_ids_) cudaFreeHost(host_ids_);
     if (host_ptrs_) cudaFreeHost(host_ptrs_);
+    if (groups_) cudaFree(groups_);
+    if (host_groups_) cudaFreeHost(host_groups_);
 }
 
 const uint8_t* TierExperts::blob(int layer, int expert) const {
@@ -46,7 +48,9 @@ bool TierExperts::open(const Pack& pack, const model::LoadRequest& req, int laye
         return false;
     }
     if (cudaMalloc(&staging_, staging_bytes()) != cudaSuccess ||
-        cudaMalloc(&pointers_, max_pairs_ * sizeof(*pointers_)) != cudaSuccess ||
+        cudaMalloc(&groups_, max_pairs_ * sizeof(*groups_)) != cudaSuccess ||
+        cudaHostAlloc(&host_groups_, max_pairs_ * sizeof(*host_groups_), cudaHostAllocDefault) != cudaSuccess ||
+        cudaMalloc(&pointers_, kRows * pack.geo.n_used * sizeof(*pointers_)) != cudaSuccess ||
         cudaHostAlloc(&host_ids_, max_pairs_ * sizeof(*host_ids_), cudaHostAllocDefault) != cudaSuccess ||
         cudaHostAlloc(&host_ptrs_, max_pairs_ * sizeof(*host_ptrs_), cudaHostAllocDefault) != cudaSuccess) {
         err = "cannot allocate routed expert staging";
@@ -124,6 +128,7 @@ bool TierExperts::prepare(int layer, const int32_t* ids, int pairs, cudaStream_t
         return false;
     }
     std::array<const uint8_t*, 512> selected{};
+    std::array<bool, 512> cached{};
     int staged = 0;
     const size_t bytes = pack_->experts[layer].blob_bytes;
     for (int p = 0; p < pairs; ++p) {
@@ -133,16 +138,23 @@ bool TierExperts::prepare(int layer, const int32_t* ids, int pairs, cudaStream_t
             return false;
         }
         ++lookups_;
+        if (selected[e]) {
+            hits_ += cached[e];
+            host_ptrs_[p] = selected[e];
+            continue;
+        }
         const int32_t resident = cache_.slot_of(layer, e);
         if (resident >= 0) {
             ++hits_;
             selected[e] = cache_.device_slot(resident);
-        } else if (!selected[e]) {
+            cached[e] = true;
+        } else {
             const int32_t peer_slot = peer_cache_.slot_of(layer, e);
             const int32_t slot = peer_slot < 0 && cache_.valid() && !frozen_ ? cache_.admit(layer, e) : -1;
             if (slot >= 0) {
                 if (!cache_.fill_slot(slot, blob(layer, e), stream, err, bytes)) { error_ = err; return false; }
                 selected[e] = cache_.device_slot(slot);
+                cached[e] = true;
             } else {
                 uint8_t* dest = staging_ + (size_t) staged++ * slot_bytes_;
                 const cudaError_t copied = peer_slot >= 0
@@ -158,7 +170,11 @@ bool TierExperts::prepare(int layer, const int32_t* ids, int pairs, cudaStream_t
         }
         host_ptrs_[p] = selected[e];
     }
-    if (cudaMemcpyAsync(pointers_, host_ptrs_, pairs * sizeof(*host_ptrs_), cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+    group_count_ = pairs > kRows * pack_->geo.n_used ? kernels::group_mxfp4(host_ids_, host_ptrs_, pairs, host_groups_) : 0;
+    const auto sent = group_count_ > 0
+        ? cudaMemcpyAsync(groups_, host_groups_, group_count_ * sizeof(*groups_), cudaMemcpyHostToDevice, stream)
+        : cudaMemcpyAsync(pointers_, host_ptrs_, pairs * sizeof(*host_ptrs_), cudaMemcpyHostToDevice, stream);
+    if (sent != cudaSuccess) {
         err = "cannot stage routed expert pointers";
         return false;
     }

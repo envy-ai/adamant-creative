@@ -1,5 +1,6 @@
 #pragma once
 #include "basalt/core/expert_cache.hpp"
+#include "basalt/kernels/mxfp4_experts.hpp"
 #include "basalt/platform/mapped_file.hpp"
 #include "basalt/model/adapter.hpp"
 #include "models/mistral5/pack.hpp"
@@ -15,6 +16,8 @@ public:
     bool open(const Pack& pack, const model::LoadRequest& req, int layers, int rows, uint64_t room, std::string& err);
     bool prepare(int layer, const int32_t* ids, int pairs, cudaStream_t stream, std::string& err);
     const uint8_t* const* pointers() const { return pointers_; }
+    const kernels::Mxfp4Group* groups() const { return groups_; }
+    int group_count() const { return group_count_; }
     int64_t slots() const { return cache_.slots(); }
     int64_t peer_slots() const { return peer_cache_.slots(); }
     int64_t hits() const { return hits_; }
@@ -37,6 +40,8 @@ private:
     const uint8_t** pointers_ = nullptr;
     int32_t* host_ids_ = nullptr;
     const uint8_t** host_ptrs_ = nullptr;
+    kernels::Mxfp4Group *groups_ = nullptr, *host_groups_ = nullptr;
+    int group_count_ = 0;
     int64_t hits_ = 0, lookups_ = 0;
     bool frozen_ = false;
 };

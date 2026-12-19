@@ -29,8 +29,9 @@ FP32 `[IMG_BREAK]` row, and `[IMG_END]` is gathered from the text embedding in i
 The port preserves all source weight values. Prompt chunks larger than 16 rows use MMQ for supported Q6_K and Q8_0 projections.
 MMQ packs Q8_1 activations for tiled products. Its scale handling and FP32 reduction order can change rounding and token
 choices relative to decode MMVQ. The router stays FP32 on the GGUF. Prompt chunks commit the recurrent state in order.
-RAM and peer experts are staged onto the main GPU,
-so their arithmetic follows the same MXFP4 kernel as resident experts. Whole accepted windows keep the computed FP32 DeltaProduct state; partial
+RAM and peer experts are staged onto the main GPU. Prompt groups share each MXFP4 block across up to four routed pairs.
+The kernel expands each code to twice its signed value in an INT8 register and halves the block scale. Packed integer
+dots keep the same FP32 accumulation order and original pair indices as the decode kernel. Whole accepted windows keep the computed FP32 DeltaProduct state; partial
 acceptance replays the accepted prefix from the previous state. The MXFP4 reduction order differs from Basalt's
 Blackwell kernels. The `mistral5_kernels_parity` program includes scalar references and real-geometry microbenchmarks.
 

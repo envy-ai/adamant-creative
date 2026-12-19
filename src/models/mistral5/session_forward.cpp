@@ -110,7 +110,7 @@ void Session::projection(Work& w, const Projection& m, const float* x, int rows,
         bk::f32_gemv_mmvf_cols(x, reinterpret_cast<const float*>(m.w), y, m.K, m.rows, rows, stream_);
         return;
     }
-    if (rows > kRows && (m.type == Q6_K || m.type == Q8_0) && prefill::mmq::fits(m.type, m.rows)) {
+    if (rows > kRows && m.K % 256 == 0 && (m.type == Q6_K || m.type == Q8_0) && prefill::mmq::fits(m.type, m.rows)) {
         if (!mmq_) mmq_ = std::make_unique<prefill::mmq::Context>();
         prompt_product(*mmq_, m.type, m.w, m.K, m.rows, x, rows, w.xq, y, stream_);
         return;
@@ -189,27 +189,29 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
     projection(w, s.out, w.att, rows, out);
 }
 
-// The routed experts of the rows' inputs `x` (normed) into `out`: the router, the latent projection, the experts on the
-// card from the tier's table (and those off it through the doorbell, `ring`), their weighted sum's norm and the projection
-// back.
-void Session::moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, float* out) {
+// Route normalized rows, then combine the expert outputs in latent space before projecting back.
+void Session::moe(Work& w, const MoeWeights& mw, const float* x, int rows, float* out) {
     const int LT = g_.n_latent, k = g_.n_used;
     projection(w, mw.router, x, rows, w.rlog);
     bk::router_select(w.rlog, mw.bias, rows, g_.n_expert, k, g_.routed_scale, w.ids, w.rw, stream_);
     projection(w, mw.lat_down, x, rows, w.lat);
-    decode_experts(w, mw, rows, ring);
+    routed_experts(w, mw, rows);
     latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);
     projection(w, mw.lat_up, w.latn, rows, out);
 }
 
-// A window's experts: the card's from the tier's table, those off it through the doorbell.
-void Session::decode_experts(Work& w, const MoeWeights& mw, int rows, bool ring) {
+// Prompt groups reuse weight reads while retaining the router's output order.
+void Session::routed_experts(Work& w, const MoeWeights& mw, int rows) {
     const int LT = g_.n_latent, k = g_.n_used;
-    (void) ring;
     bk::quantize_q8_1_rows(w.lat, rows, LT, w.exq, stream_);
     std::string err;
     TierExperts& ex = *m_.experts();
     if (!ex.prepare(mw.layer, w.ids, rows * k, stream_, err)) throw std::runtime_error(err);
+    if (ex.group_count() > 0) {
+        bk::mxfp4_prompt(ex.groups(), ex.group_count(), w.exq, rows * k, k, LT, g_.n_ff_exp, g_.clamp,
+                         w.ex_hidden, w.ex_hidden_q, w.ex_rows, stream_);
+        return;
+    }
     bk::mxfp4_experts(ex.pointers(), w.exq, rows * k, k, LT, g_.n_ff_exp, g_.clamp,
                       w.ex_hidden, w.ex_hidden_q, w.ex_rows, stream_);
 }
@@ -242,7 +244,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window) {
         write_streams(w.streams, w.upd, b.attn.write, b.attn.retain, g_.max_forget, rows, E, stream_, g_.direct_residual);
         if (b.moe.layer < 0) continue;
         read_norm(w.streams, b.ffn.read, b.ffn_norm, eps, rows, E, w.xf, stream_, g_.direct_residual);
-        moe(w, b.moe, w.xr, rows, true, w.routed);
+        moe(w, b.moe, w.xr, rows, w.routed);
         shared_expert(w, b.moe, w.xf, rows, w.upd);
         add(w.routed, w.upd, w.upd, (int64_t) rows * E, stream_);
         write_streams(w.streams, w.upd, b.ffn.write, b.ffn.retain, g_.max_forget, rows, E, stream_, g_.direct_residual);

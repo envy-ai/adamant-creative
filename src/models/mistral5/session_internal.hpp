@@ -108,8 +108,8 @@ private:
               float* out);
     void sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos,
                    bool keys_only);
-    void moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, float* out);
-    void decode_experts(Work& w, const MoeWeights& mw, int rows, bool ring);
+    void moe(Work& w, const MoeWeights& mw, const float* x, int rows, float* out);
+    void routed_experts(Work& w, const MoeWeights& mw, int rows);
     void shared_expert(Work& w, const MoeWeights& mw, const float* x, int rows, float* out);
     const int32_t* draw(const model::DecodeRequest& r, int t0, int rows, std::string& err);
     // session_mtp.cpp

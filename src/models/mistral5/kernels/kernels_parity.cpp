@@ -805,6 +805,54 @@ void test_mx4(int width, int hidden, int top_k) {
     expect(rel_err(got_h, ref_h, 1.0) < 2e-4, "MXFP4 up and gate CPU parity");
     expect(rel_err(got, ref, 1.0) < 2e-4, "MXFP4 down CPU parity");
     for (int p = 1; p < top_k; ++p) expect(std::equal(got.begin(), got.begin() + width, got.begin() + p * width), "MXFP4 slot identity");
+    // Interleaved experts and a partial last group exercise the output permutation and activation strides.
+    constexpr int rows = 37;
+    const int pairs = rows * top_k;
+    auto other = blob;
+    for (size_t at = 1; at < other.size(); at += 17) other[at] ^= 0x5a;
+    auto* alt = dev(other);
+    std::vector<const uint8_t*> all(pairs);
+    std::vector<int32_t> ids(pairs);
+    std::vector<k::Mxfp4Group> groups(pairs);
+    for (int i = 0; i < pairs; ++i) {
+        ids[i] = (i + i / top_k) % (top_k + 3);
+        all[i] = ids[i] % 2 ? alt : blob_d;
+    }
+    ids.back() = 511;
+    all.back() = alt;
+    const int count = k::group_mxfp4(ids.data(), all.data(), pairs, groups.data());
+    groups.resize(count);
+    std::vector<int> seen(pairs);
+    for (const auto& group : groups) {
+        for (int i : group.pair) {
+            if (i < 0) continue;
+            expect(i < pairs && group.blob == all[i], "MXFP4 group weight");
+            if (i < pairs) ++seen[i];
+        }
+    }
+    expect(std::all_of(seen.begin(), seen.end(), [](int n) { return n == 1; }), "MXFP4 group coverage");
+    auto* dg = dev(groups);
+    auto** dp = dev(all);
+    auto inputs = rnd((size_t) width * rows, -1, 1, 125);
+    std::copy(x.begin(), x.end(), inputs.begin());
+    auto* dx = dev(inputs);
+    auto* dq = zeros<uint8_t>(qb * rows);
+    auto* dh = zeros<float>((size_t) pairs * hidden);
+    auto* dhq = zeros<uint8_t>(hb * rows);
+    auto* dy = zeros<float>((size_t) pairs * width);
+    k::quantize_q8_1_rows(dx, rows, width, dq, nullptr);
+    auto grouped = [&] { k::mxfp4_prompt(dg, count, dq, pairs, top_k, width, hidden, 16.f, dh, dhq, dy, nullptr); };
+    grouped();
+    const auto gh = host(dh, (size_t) pairs * hidden), gy = host(dy, (size_t) pairs * width);
+    const auto ghq = host(dhq, hb * rows);
+    expect(rel_err(gh, ref_h, 1.0) < 2e-4 && rel_err(gy, ref, 1.0) < 2e-4, "MXFP4 group CPU parity");
+    auto individual = [&] { k::mxfp4_experts(dp, dq, pairs, top_k, width, hidden, 16.f, dh, dhq, dy, nullptr); };
+    individual();
+    expect(host(dhq, ghq.size()) == ghq, "MXFP4 grouped Q8_1 bytes");
+    expect(host(dh, gh.size()) == gh && host(dy, gy.size()) == gy, "MXFP4 grouped and individual pairs agree");
+    std::printf("MXFP4 prompt %dx%d top-%d x %d: individual %.2f us, grouped %.2f us\n",
+                width, hidden, top_k, rows, time_us(individual, 3), time_us(grouped, 3));
+    cudaFree(alt); cudaFree(dg); cudaFree(dp); cudaFree(dx); cudaFree(dq); cudaFree(dh); cudaFree(dhq); cudaFree(dy);
     cudaFree(x_d); cudaFree(blob_d); cudaFree(ptr_d); cudaFree(q); cudaFree(hq); cudaFree(h); cudaFree(y);
 }
 
