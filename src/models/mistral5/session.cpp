@@ -177,7 +177,7 @@ bool Session::init(std::string& err) {
         cudaMemsetAsync(mtp_cache_.idx, 0, (size_t) m_.context() * kIdxRowBytes, stream_);
     }
     cudaMemsetAsync(gs_, 0, gs_floats_ * 4, stream_);
-    cudaMemsetAsync(gconv_, 0, (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4, stream_);
+    cudaMemsetAsync(gconv_, 0, conv_bytes(), stream_);
     void* h = nullptr;
     if (cudaHostAlloc(&h, (size_t) kStage * 2 * w_.R * 4 + 32 * 4, cudaHostAllocDefault) != cudaSuccess) {
         err = "cannot pin the staging";
@@ -223,7 +223,7 @@ bool Session::settle(int64_t pos, std::string& err) {
         win_pos_ = 0;
         mtp_next_ = 0;
         cudaMemsetAsync(gs_, 0, gs_floats_ * 4, stream_);
-        cudaMemsetAsync(gconv_, 0, (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4, stream_);
+        cudaMemsetAsync(gconv_, 0, conv_bytes(), stream_);
         return true;
     }
     if (win_rows_ == 0) {

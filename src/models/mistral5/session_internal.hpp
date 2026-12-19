@@ -81,6 +81,10 @@ public:
     model::Result draft_begin(int32_t anchor, int64_t pos) override;
     model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n) override;
 
+    size_t running_bytes() const override;
+    model::Result save_running(uint8_t* host, int64_t pos) override;
+    model::Result restore_running(const uint8_t* host, int64_t pos) override;
+
     // session_prompt.cpp
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
     model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
@@ -95,6 +99,9 @@ private:
     void* alloc(size_t bytes, bool& ok);
     bool work_init(Work& w, int R, std::string& err);
     bool settle(int64_t pos, std::string& err);
+    size_t conv_bytes() const {
+        return (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * sizeof(float);
+    }
     int64_t keys_of(int64_t last) const;
     // session_forward.cpp
     void stage(Work& w, const int32_t* tokens, int rows, int64_t pos0);

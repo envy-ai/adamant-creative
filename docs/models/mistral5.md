@@ -16,7 +16,17 @@ bin/basalt serve --model models/Mistral-5-Nano-Preview-MXFP4.basalt --gpu 0 --ex
 For image input add `--vision dynamic`. For one peer expert storage card use `--gpu 0,1`. The primary card computes both
 resident experts and selected expert blobs staged from mapped RAM or the peer card. Text and image prompts run in chunks of up to 2,048 rows. The loader reduces
 the chunk size when VRAM is tight. Each layer stages a selected expert once per chunk. Decode uses short windows. The model currently supports one conversation slot, with up to three MTP proposals (`--spec 4`).
-Conversation parking, prompt checkpoints and expert-cache sleep/wake are unavailable. `--spec 0` runs without MTP.
+Conversation parking and expert-cache sleep/wake are unavailable. `--spec 0` runs without MTP.
+
+The running server keeps six prompt checkpoints by default. An identical request reuses all but the last token.
+An edited prompt can resume at the latest matching checkpoint, including a shared system prefix before `[INST]`
+when it reaches `--prompt-cache-root` (default 2,048 tokens). The cache holds one chain of prefixes.
+Images must match by position and embedding content. Restarting clears the cache.
+
+Use `--prompt-cache N` to change the checkpoint count or `--prompt-cache 0` to disable reuse.
+`--prompt-cache-every N` adds checkpoints every 16,384 fresh tokens by default, keeping image blocks whole.
+Set the interval to zero to keep only boundary checkpoints. Each APEX Quality snapshot uses about 30.2 MiB of
+host RAM plus token and image metadata. Attention rows stay in the existing device buffers.
 
 The checkpoint converter accepts the consolidated release directly:
 

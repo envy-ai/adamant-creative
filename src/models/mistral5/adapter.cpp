@@ -66,7 +66,6 @@ public:
             log::error("basalt mistral5", "one slot; conversation parking unavailable");
             return 2;
         }
-        o.prompt_cache = 0;
         return std::nullopt;
     }
 };

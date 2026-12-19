@@ -178,8 +178,6 @@ struct Options : CommonOptions {
     bool cvec_decode_only = false;
     int cvec_mode = 1;                     ///< 0 = project, 1 = add (llama.cpp's default)
     int cvec_single = -1;                  ///< --cvec-dir single:L (project mode): layer L's direction everywhere
-    /// --serve: also keep a checkpoint every N freshly read prompt tokens (0 = only at the last turn boundary)
-    int64_t prompt_cache_every = 16384;
 };
 
 }  // namespace basalt::models::qwen4exp

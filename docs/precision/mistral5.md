@@ -35,6 +35,11 @@ dots keep the same FP32 accumulation order and original pair indices as the deco
 acceptance replays the accepted prefix from the previous state. The MXFP4 reduction order differs from Basalt's
 Blackwell kernels. The `mistral5_kernels_parity` program includes scalar references and real-geometry microbenchmarks.
 
+Prompt checkpoints commit the last prompt window and copy the FP32 DeltaProduct state, convolution history and
+optional MTP hidden row byte for byte. Resuming discards later window and draft state. No weights or KV rows are
+converted. Chunk boundaries and reuse of previously decoded rows can affect rounding relative to a cold read.
+`mistral5_prompt_cache_test` checks greedy replay and reuse counts on a model pack.
+
 Validation is pending on actual GPUs. Record the enforced power limit for every profile, repeat greedy decoding at
 multiple window widths, and measure PPL, KLD and top-1 agreement against the release reference through the decode path.
 The upstream scorer's reference and corpus are in [Basalt's quality dataset](https://huggingface.co/datasets/jesdga/basalt-quality-v2).

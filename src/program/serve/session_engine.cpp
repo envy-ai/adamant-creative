@@ -676,6 +676,8 @@ Flow SessionRequest::prepare_image() {
 Flow SessionRequest::read_to(int64_t to) {
     if (at == read_from)
         for (next_block_ = 0; next_block_ < blocks_.size() && blocks_[next_block_].at < at;) ++next_block_;
+    const int64_t interval = runtime_.o.prompt_cache > 0 ? runtime_.o.prompt_cache_every : 0;
+    int64_t last = at;
     while (at < to) {
         const bool image = next_block_ < blocks_.size() && blocks_[next_block_].at == at;
         basalt::model::Result r;
@@ -684,13 +686,14 @@ Flow SessionRequest::read_to(int64_t to) {
             r = rt_.session().prefill_embeddings(b.rows.data(), b.n_rows, b.nx, b.ny, at);
             at += b.n_rows;
         } else {
-            const int64_t end = next_block_ < blocks_.size() ? std::min(to, blocks_[next_block_].at) : to;
+            int64_t end = next_block_ < blocks_.size() ? std::min(to, blocks_[next_block_].at) : to;
+            if (interval > 0 && end - last > interval) end = last + interval;
             basalt::model::PrefillRequest pr;
             pr.tokens = ids32.data() + at;
             pr.n_tokens = (int) (end - at);
             pr.pos = at;
             pr.total_tokens = (int) (n - 1 - at);
-            pr.rows_after = to - end;
+            pr.rows_after = interval > 0 ? 0 : to - end;
             pr.more = end < n - 1;
             const int64_t base = at;
             pr.progress = [this, base](int k) { progress_line("PP", base + k); basalt::core::progress_beat(); };
@@ -712,11 +715,16 @@ Flow SessionRequest::read_to(int64_t to) {
         }
         if (runtime_.halted()) { cancelled = true; return Flow::quit; }
         progress_line("PP", at);
-    }
-    if ((to == turn_at || to == root_at) &&
-        !rt_.checkpoint_at(to, to == root_at ? ConvCheckpoint::kRoot : ConvCheckpoint::kTurnEnd, ids)) {
-        std::printf("ERR saving a conversation checkpoint failed: %s\n", runtime_.err.c_str());
-        return Flow::error;
+        // Keep image blocks whole even when they span an interval boundary.
+        if (at == root_at || at == turn_at || (interval > 0 && at - last >= interval)) {
+            const auto source = at == root_at ? ConvCheckpoint::kRoot :
+                                at == turn_at ? ConvCheckpoint::kTurnEnd : ConvCheckpoint::kPeriodic;
+            if (!rt_.checkpoint_at(at, source, ids)) {
+                std::printf("ERR saving a conversation checkpoint failed: %s\n", runtime_.err.c_str());
+                return Flow::error;
+            }
+            last = at;
+        }
     }
     return Flow::proceed;
 }

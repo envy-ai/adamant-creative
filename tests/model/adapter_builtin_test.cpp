@@ -2,6 +2,7 @@
 // Linking the models needs the CUDA runtime, so this runs where that is installed; no GPU work.
 #include "basalt/model/adapter.hpp"
 #include "basalt/models/builtin.hpp"
+#include "basalt/program/options.hpp"
 
 #include <cstdio>
 #include <memory>
@@ -17,6 +18,14 @@ int main() {
     models::register_builtin_models();
     check(model::find_adapter("qwen4exp") != nullptr, "the qwen4exp adapter is registered");
     check(model::find_adapter("mistral5") != nullptr, "the mistral5 adapter is registered");
+    if (const auto* nano = model::find_adapter("mistral5")) {
+        for (int slots : {0, 1, 6}) {
+            program::CommonOptions o;
+            o.serve = true;
+            o.prompt_cache = slots;
+            check(!nano->finish_flags(o) && o.prompt_cache == slots, "mistral5 honors the prompt checkpoint budget");
+        }
+    }
     const size_t expected = model::find_adapter("qwen35moe") ? 3 : 2;
     check(model::adapter_names().size() == expected, "registering twice keeps one adapter per name");
     if (const model::ModelAdapter* qw = model::find_adapter("qwen4exp")) {

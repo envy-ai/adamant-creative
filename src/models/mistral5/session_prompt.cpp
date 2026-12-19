@@ -7,6 +7,56 @@
 
 namespace basalt::models::mistral5 {
 
+// The position-indexed attention and indexer rows stay in the session. Only the recurrent
+// state, convolution history and optional last hidden row need copies at a prefix boundary.
+size_t Session::running_bytes() const {
+    return gs_floats_ * sizeof(float) + conv_bytes() + (m_.mtp() ? g_.n_embd * sizeof(float) : 0);
+}
+
+model::Result Session::save_running(uint8_t* host, int64_t pos) {
+    if (stale_) return stale();
+    if (!host || pos <= 0 || pos > (int64_t) hist_.size())
+        return {model::Status::Error, "mistral5: invalid prompt checkpoint"};
+    stale_ = true;
+    std::string err;
+    if (!settle(pos, err)) return {model::Status::Error, "mistral5: " + err};
+    if (m_.mtp() && mtp_next_ != pos - 1)
+        return {model::Status::Error, "mistral5: incomplete draft history"};
+    auto save = [&](const float* src, size_t bytes) {
+        const auto rc = cudaMemcpyAsync(host, src, bytes, cudaMemcpyDeviceToHost, stream_);
+        host += bytes;
+        return rc == cudaSuccess;
+    };
+    const bool ok = save(gs_, gs_floats_ * sizeof(float)) && save(gconv_, conv_bytes()) &&
+                    (!m_.mtp() || save(h_last_, g_.n_embd * sizeof(float)));
+    if (cudaStreamSynchronize(stream_) != cudaSuccess || !ok)
+        return {model::Status::Error, "mistral5: saving prompt state failed"};
+    stale_ = false;
+    return {};
+}
+
+model::Result Session::restore_running(const uint8_t* host, int64_t pos) {
+    if (!host || pos <= 0 || pos > (int64_t) hist_.size())
+        return {model::Status::Error, "mistral5: invalid prompt checkpoint"};
+    stale_ = true;
+    auto restore = [&](float* dst, size_t bytes) {
+        const auto rc = cudaMemcpyAsync(dst, host, bytes, cudaMemcpyHostToDevice, stream_);
+        host += bytes;
+        return rc == cudaSuccess;
+    };
+    const bool ok = restore(gs_, gs_floats_ * sizeof(float)) && restore(gconv_, conv_bytes()) &&
+                    (!m_.mtp() || restore(h_last_, g_.n_embd * sizeof(float)));
+    if (cudaStreamSynchronize(stream_) != cudaSuccess || !ok)
+        return {model::Status::Error, "mistral5: restoring prompt state failed"};
+    hist_.resize((size_t) pos);
+    win_pos_ = pos;
+    win_rows_ = head_rows_ = ds_.pending = 0;
+    win_tok_.clear();
+    mtp_next_ = m_.mtp() ? pos - 1 : 0;
+    stale_ = false;
+    return {};
+}
+
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (stale_ && r.pos > 0) return stale();
     if (r.pos < 0 || r.n_tokens < 0 || r.pos > m_.context() || r.n_tokens > m_.context() - r.pos)
