@@ -9,6 +9,7 @@ class Dialect:
     name = ""
     stop_texts: tuple[str, ...] = ()        # texts that end the model's turn
     reasoning_close = ""                    # closes thinking the model left open, or that reached its budget or repeats one token
+    call_newlines = 2
     forced_call_ends_reply = False          # a named tool_choice ends the reply after its one call
     nothink_lead = ""                       # text between a no-thinking prompt and a forced call's opening
     image_pad = "<|image_pad|>"             # the prompt token that stands for one row of an image's embeddings
@@ -22,6 +23,9 @@ class Dialect:
         if isinstance(level, int):
             raise ValueError(f"unknown reasoning effort {level!r}: use none, low, medium, high or max")
         return "xhigh" if level in ("high", "max") else level
+
+    def format_kwargs(self, response_format):
+        return {}
 
     def template(self, source: str):
         """The prompt renderer: an object with `render(messages, tools=, add_generation_prompt=, **kwargs)` and

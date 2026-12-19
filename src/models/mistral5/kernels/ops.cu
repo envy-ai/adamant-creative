@@ -109,14 +109,14 @@ __global__ void __launch_bounds__(kThreads) write_kernel(float* __restrict__ str
     }
 }
 
-__global__ void relu2_kernel(const float* __restrict__ x, float* __restrict__ y, int64_t n, float cap) {
+__global__ void relu2_kernel(const float* x, float* y, int64_t n, float cap) {
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
         const float v = fmaxf(cap * tanhf(x[i] / cap), 0.0f);
         y[i] = v * v;
     }
 }
 
-__global__ void add_kernel(const float* __restrict__ a, const float* __restrict__ b, float* __restrict__ y, int64_t n) {
+__global__ void add_kernel(const float* a, const float* b, float* y, int64_t n) {
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
         y[i] = a[i] + b[i];
 }
@@ -193,8 +193,8 @@ __global__ void gdp_conv_commit_kernel(const float* __restrict__ in, int64_t ld,
 constexpr int kScanWarps = 8;
 __global__ void __launch_bounds__(kScanWarps * 32) gdp_scan_kernel(const float* __restrict__ conv, const float* __restrict__ ab,
                                                                    int64_t ld_ab, const float* __restrict__ a_log,
-                                                                   const float* __restrict__ dt_bias, const float* __restrict__ state,
-                                                                   float* __restrict__ state_out, int rows, int heads, int n,
+                                                                   const float* __restrict__ dt_bias, const float* state,
+                                                                   float* state_out, int rows, int heads, int n,
                                                                    float* __restrict__ out) {
     const int lane = threadIdx.x & 31;
     const int gw = blockIdx.x * kScanWarps + (threadIdx.x >> 5);   // head * kGdpV + v

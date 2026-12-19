@@ -208,21 +208,15 @@ const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, st
     if (!r.sampling) sp.temperature = 0.f;
     sp.counter += (uint64_t) t0;
     sp.logit_bias = bias_.empty() ? nullptr : d_bias_;
-    history_len_ = r.history != nullptr ? r.history_len : 0;
-    if (history_len_ > 0) {
-        const size_t n = (size_t) kRows * history_len_;
-        if (d_hist_len_ < n) {
-            bool ok = true;
-            d_hist_ = (int32_t*) alloc(n * 4, ok);
-            if (!ok) {
-                cudaGetLastError();
-                err = "out of device memory for the sampling history";
-                return nullptr;
-            }
-            d_hist_len_ = n;
-        }
-        cudaMemcpyAsync(d_hist_, r.history + (size_t) (t0 + (r.row_tokens ? 0 : std::max(0, r.n_tokens - t0 - rows))) * history_len_, (size_t) rows * history_len_ * 4, cudaMemcpyHostToDevice,
-                        stream_);
+    if (r.history_len < 0 || r.history_len > kMaxHistory || (r.history_len > 0 && !r.history)) {
+        err = "invalid sampling history";
+        return nullptr;
+    }
+    history_len_ = r.history_len;
+    if (history_len_ > 0 && cudaMemcpyAsync(d_hist_, r.history + (size_t) t0 * history_len_,
+                                            (size_t) rows * history_len_ * 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
+        err = "sampling history copy failed";
+        return nullptr;
     }
     sampling_ = sp;
     bk::sample_tokens(logits_, rows, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sp, pick_, stream_);

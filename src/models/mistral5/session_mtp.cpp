@@ -34,7 +34,7 @@ bool Session::mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, 
 // `n` drafts in a chain (launches only): step j at position io[j] embeds token io[kMaxDrafts + j] beside the state (the
 // model's at the anchor's row before for the first step, the block's own after), runs the block and draws its pick
 // greedily with its log probability.
-void Session::draft_chain(int n) {
+void Session::draft_chain(int n, int64_t first_pos) {
     const MtpWeights& mt = *m_.mtp();
     Work& w = ds_.w;
     const int E = g_.n_embd;
@@ -50,7 +50,7 @@ void Session::draft_chain(int n) {
         projection(w, mt.eh, ds_.cat, 1, ds_.x);
         bk::rms_norm_rows(ds_.x, mt.moe.norm, 1, E, eps, w.xr, stream_);
         bk::rms_norm_rows(ds_.x, mt.attn_norm, 1, E, eps, w.xa, stream_);
-        sdsa(w, mt.sdsa, mtp_cache_, w.xa, 1, pos, m_.context(), w.upd);
+        sdsa(w, mt.sdsa, mtp_cache_, w.xa, 1, pos, keys_of(first_pos + j), w.upd);
         add(ds_.x, w.upd, ds_.res, E, stream_);
         bk::rms_norm_rows(ds_.res, mt.ffn_norm, 1, E, eps, w.xf, stream_);
         shared_expert(w, mt.moe, w.xf, 1, w.upd);
@@ -69,21 +69,32 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos) {
     ds_.pending = 0;
     if (!m_.mtp()) return {model::Status::NotImplemented, "mistral5: drafting is off (--spec below 2)"};
     const int n = std::min(m_.drafts(), kMaxDrafts);
-    if (n < 1 || pos < 1 || pos + n > m_.context()) return {};
+    if (anchor < 0 || anchor >= g_.n_vocab) return {model::Status::Error, "mistral5: invalid draft anchor"};
+    if (n < 1 || pos < 1 || pos > m_.context() || n > m_.context() - pos) return {};
     std::string err;
-    if (stale_ || !settle(pos, err)) return {};   // the next window reports what is wrong
+    if (stale_) return stale();
+    stale_ = true;
+    if (!settle(pos, err)) return {model::Status::Error, "mistral5: " + err};
+    stale_ = false;
     if (mtp_next_ != pos - 1) return {};          // no state for the row before the anchor
     for (int j = 0; j < kMaxDrafts; ++j) ds_.io_h[j] = (int32_t) (pos - 1 + j);
     ds_.io_h[kMaxDrafts] = anchor;
-    cudaMemcpyAsync(ds_.io, ds_.io_h, (size_t) (kMaxDrafts + 1) * 4, cudaMemcpyHostToDevice, stream_);
-    cudaMemcpyAsync(ds_.hin, h_last_, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, stream_);
+    if (cudaMemcpyAsync(ds_.io, ds_.io_h, (size_t) (kMaxDrafts + 1) * 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess ||
+        cudaMemcpyAsync(ds_.hin, h_last_, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, stream_) != cudaSuccess) {
+        stale_ = true;
+        return {model::Status::Error, "mistral5: draft input copy failed"};
+    }
     try {
-        draft_chain(n);
+        draft_chain(n, pos - 1);
     } catch (const std::exception& e) {
+        stale_ = true;
         return {model::Status::Error, std::string("mistral5: the drafter: ") + e.what()};
     }
-    cudaMemcpyAsync(ds_.io_h + kMaxDrafts + 1, ds_.io + kMaxDrafts + 1, (size_t) n * 4, cudaMemcpyDeviceToHost, stream_);
-    cudaMemcpyAsync(ds_.lp_h, ds_.lp, (size_t) n * sizeof(bk::LogprobItem), cudaMemcpyDeviceToHost, stream_);
+    if (cudaMemcpyAsync(ds_.io_h + kMaxDrafts + 1, ds_.io + kMaxDrafts + 1, (size_t) n * 4, cudaMemcpyDeviceToHost, stream_) != cudaSuccess ||
+        cudaMemcpyAsync(ds_.lp_h, ds_.lp, (size_t) n * sizeof(bk::LogprobItem), cudaMemcpyDeviceToHost, stream_) != cudaSuccess) {
+        stale_ = true;
+        return {model::Status::Error, "mistral5: draft output copy failed"};
+    }
     ds_.pending = n;
     return {};
 }
@@ -92,7 +103,10 @@ model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n) {
     n = 0;
     if (!m_.mtp()) return {model::Status::NotImplemented, "mistral5: drafting is off (--spec below 2)"};
     if (ds_.pending == 0) return {};
-    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the drafter failed"};
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) {
+        stale_ = true;
+        return {model::Status::Error, "mistral5: the drafter failed"};
+    }
     n = std::min(ds_.pending, max_n);
     for (int i = 0; i < n; ++i) {
         ids[i] = ds_.io_h[kMaxDrafts + 1 + i];

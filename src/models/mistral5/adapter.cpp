@@ -38,6 +38,7 @@ public:
         f.trigger = f.call_open;
         return f;
     }
+    program::grammar::ReplyForm reply_form() const override { return {"[THINK]", "[/THINK]", true}; }
     bool parse_flag(const std::string& name, model::FlagArgs& args, program::CommonOptions& o, int& code) const override {
         if (name == "--kv") o.kv = args.next("--kv");
         else if (name == "--spec") {

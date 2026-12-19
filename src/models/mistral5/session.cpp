@@ -33,7 +33,7 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a) {
     w.xln = f(R * E), w.iq = f((int64_t) R * g.idx_heads * g.idx_dim), w.kw = f((int64_t) R * 16 * ((g.idx_dim + g.idx_heads + 15) / 16));
     w.qf = f((int64_t) R * g.idx_heads * g.idx_dim), w.qw = f((int64_t) R * kIdxMaxHeads);
     w.att = f((int64_t) R * g.n_head * g.head_dim);
-    const int64_t wide = std::max<int64_t>({g.n_ff, g.n_ff_exp, (int64_t) g.n_head * g.head_dim, 2 * E});
+    const int64_t wide = std::max<int64_t>({g.n_ff, g.n_ff_exp, (int64_t) g.n_head * g.head_dim, g.gdp.out_cols(), 2 * E});
     w.ffh = f(R * wide);
     w.xq = a(q8_bytes(R, wide));
     w.rlog = f((int64_t) R * g.n_expert), w.rw = f(P), w.lat = f((int64_t) R * g.n_latent), w.latn = f((int64_t) R * g.n_latent);
@@ -45,7 +45,7 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a) {
     const int slice = std::min(R, kRows);
     w.scores = f((int64_t) slice * context);
     w.sel = (int32_t*) a((size_t) slice * g.top_k * 4);
-    w.attn_scr = a(attn_scratch_bytes(slice, g.n_head, context));
+    w.attn_scr = a(attn_scratch_bytes(slice, g.n_head, std::min<int64_t>(context, g.top_k)));
     w.io = (int32_t*) a((size_t) 2 * R * 4);
 }
 
@@ -111,7 +111,7 @@ uint64_t session_bytes(const Geometry& g, int64_t context, KvFmt kv, bool mtp) {
         Drafts d;
         lay_drafts(d, g, context, count);
     }
-    return sum + (uint64_t) g.n_vocab * 8 + (128ull << 20);
+    return sum + (uint64_t) g.n_vocab * 8 + (uint64_t) kRows * kMaxHistory * 4 + (128ull << 20);
 }
 
 Session::~Session() {
@@ -197,6 +197,7 @@ bool Session::init(std::string& err) {
     }
     d_bias_ = static_cast<float*>(alloc((size_t) g_.n_vocab * 4, ok));
     d_mask_ = static_cast<float*>(alloc((size_t) g_.n_vocab * 4, ok));
+    d_hist_ = static_cast<int32_t*>(alloc((size_t) kRows * kMaxHistory * 4, ok));
     if (!ok || !bk::sampler_wide_reserve(g_.n_vocab, stream_)) {
         err = "cannot reserve sampling buffers";
         return false;
@@ -243,7 +244,7 @@ bool Session::settle(int64_t pos, std::string& err) {
     const int64_t cc = gs.conv_cols(), abw = (int64_t) gs.heads * (1 + gs.n);
     const size_t sf = (size_t) gs.heads * kGdpV * kGdpK;
     if (n == win_rows_) {
-        cudaMemcpyAsync(gs_, gs_win_, gs_floats_ * 4, cudaMemcpyDeviceToDevice, stream_);
+        std::swap(gs_, gs_win_);
     } else {
         for (const BlockWeights& b : m_.blocks())
             if (b.b.kind == Kind::Gdp)

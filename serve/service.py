@@ -755,6 +755,22 @@ class Service:
                     add_generation_prompt=True) -> tuple[str, list]:
         """The rendered prompt and the character spans in it where special-token text stays plain text: think tags
         and control-token text inside messages are text; only the template's own are special."""
+        render_spans = getattr(self.template, "render_spans", None)
+        if render_spans is not None:
+            # The native template identifies its data spans, including schema keys and values.
+            kw = dict(kwargs)
+            if kw.get("reasoning_effort") not in (None, ""):
+                kw["reasoning_effort"] = self.dialect.effort_level(kw["reasoning_effort"])
+            if (continue_assistant and messages and messages[-1].get("role") == "assistant"
+                    and isinstance(messages[-1].get("content"), str) and messages[-1]["content"]):
+                final = messages[-1]
+                if final.get("tool_calls") or final.get("reasoning_content"):
+                    raise ValueError("token-logprob assistant continuation needs a final assistant text message")
+                prompt, plain, _ = render_spans(messages[:-1], tools=tools, add_generation_prompt=True, **kw)
+                tail = final["content"]
+                return prompt + tail, plain + [(len(prompt), len(prompt) + len(tail))]
+            prompt, plain, _ = render_spans(messages, tools=tools, add_generation_prompt=add_generation_prompt, **kw)
+            return prompt, plain
         marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
         if (continue_assistant and marked and marked[-1].get("role") == "assistant"
                 and isinstance(marked[-1].get("content"), str) and marked[-1]["content"]):
@@ -1343,7 +1359,7 @@ class Service:
                         else:
                             # the thinking closed itself: the call opens after the blank line the template puts
                             # before a call
-                            text = "\n" * (2 - (len(tail) - len(tail.rstrip("\n")))) + force
+                            text = "\n" * max(0, self.dialect.call_newlines - (len(tail) - len(tail.rstrip("\n")))) + force
                             force = None
                             extra = self.tok.encode(text, parse_special=True)
                             if max_new - n - len(extra) < 1:

@@ -768,6 +768,7 @@ def make_handler(target: Service | Router):
             if check_format(req.get("response_format")) and want_logprobs:
                 raise ValueError("token logprobs with structured response_format are not supported")
             self.svc.require_grammar(req.get("response_format"))
+            kw.update(self.svc.dialect.format_kwargs(req.get("response_format")))
             checked_sampling(req)                             # a sampling value out of range is a 400 likewise
             # A queued SSE heartbeat commits the status before worker capability can be checked.
             if session is None:
@@ -922,6 +923,7 @@ def make_handler(target: Service | Router):
                 raise ResponsesError(str(e).replace("response_format", "text.format"), "text.format") from None
             try:
                 self.svc.require_grammar(responses_api.text_format(req))
+                kw.update(self.svc.dialect.format_kwargs(responses_api.text_format(req)))
             except ValueError as e:
                 raise ResponsesError(str(e).replace("response_format", "text.format"), "text.format") from None
             req[GRAMMAR_KEY] = self.svc.grammar_for(tools, req.get("tool_choice"), req.get("tools"),
@@ -963,6 +965,7 @@ def make_handler(target: Service | Router):
             messages, tools, kw = anthropic_to_messages(req, self.svc.anthropic_think_unasked)
             tools, _ = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)   # same 400 as the request itself ("none": no tools)
             stop_strings(req)                                 # same 400 as the request itself
+            kw.update(self.svc.dialect.format_kwargs(anthropic_format(req)))
             self._json(200, {"input_tokens": len(self.svc.encode_prompt(messages, tools, kw))})
 
         def _anthropic(self, req):
@@ -972,6 +975,7 @@ def make_handler(target: Service | Router):
             response_format = anthropic_format(req)            # structured outputs
             try:
                 self.svc.require_grammar(response_format)
+                kw.update(self.svc.dialect.format_kwargs(response_format))
             except ValueError as e:
                 raise ValueError(str(e).replace("response_format json_schema and json_object", "output_config.format json_schema")) from None
             req[GRAMMAR_KEY] = self.svc.grammar_for(tools, req.get("tool_choice"), req.get("tools"), response_format)

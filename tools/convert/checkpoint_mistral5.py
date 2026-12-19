@@ -20,6 +20,7 @@ import base64
 import contextlib
 import hashlib
 import json
+import math
 import multiprocessing
 import os
 import pathlib
@@ -98,17 +99,22 @@ class Checkpoint:
             for k, v in head.items():
                 if k == "__metadata__":
                     continue
+                if k in self.t:
+                    raise S.ConvertError(f"duplicate checkpoint tensor {k}")
                 a, b = v["data_offsets"]
                 self.t[k] = (str(p), base + a, v["dtype"], list(v["shape"]), b - a)
 
     def need(self, name: str, dtype, shape=None):
         if name not in self.t:
             raise S.ConvertError(f"missing tensor {name}")
-        _, _, dt, sh, _ = self.t[name]
+        _, _, dt, sh, nbytes = self.t[name]
         if dt not in ((dtype,) if isinstance(dtype, str) else dtype):
             raise S.ConvertError(f"{name}: dtype {dt}, expected {dtype}")
         if shape is not None and list(shape) != sh:
             raise S.ConvertError(f"{name}: shape {sh}, expected {list(shape)}")
+        element_bytes = {"U8": 1, "BF16": 2, "F32": 4}[dt]
+        if any(d < 0 for d in sh) or nbytes != math.prod(sh) * element_bytes:
+            raise S.ConvertError(f"{name}: invalid tensor byte length {nbytes}")
         return self.t[name]
 
     def values(self, name: str, rows: tuple[int, int] | None = None) -> np.ndarray:
@@ -377,7 +383,7 @@ class Experts:
         self.layers = []
         off = 0
         for li, p in enumerate(self.prefixes):
-            for e in (0, g.n_expert - 1):
+            for e in range(g.n_expert):
                 for role, rows, cols in (("w1", g.ff_exp, g.latent), ("w2", g.latent, g.ff_exp)):
                     ck.need(f"{p}experts.{e}.{role}.weight", "U8", [rows, cols // 2])
                     ck.need(f"{p}experts.{e}.{role}.weight_scale", "U8", [rows, cols // 32])

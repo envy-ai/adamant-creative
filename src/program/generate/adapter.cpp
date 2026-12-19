@@ -191,6 +191,11 @@ int adapter_generate(basalt::model::LoadedModel& loaded, const std::vector<int64
         basalt::log::error("basalt generate", "every --image needs an --image-at");
         return 2;
     }
+    const auto valid_id = [&](int64_t id) { return id >= 0 && id < loaded.desc().n_vocab; };
+    if (!std::all_of(prompt.begin(), prompt.end(), valid_id) || !std::all_of(oracle.begin(), oracle.end(), valid_id)) {
+        basalt::log::error("basalt generate", "token id outside the model vocabulary");
+        return 2;
+    }
     std::vector<int32_t> toks(prompt.begin(), prompt.end());
     // the pictures, encoded before the prompt runs
     std::vector<AdapterImage> blocks(images.size());
@@ -224,7 +229,8 @@ int adapter_generate(basalt::model::LoadedModel& loaded, const std::vector<int64
     }
     const auto t1 = Clock::now();
     // A window holds the last pick and the drafts after it, from the drafter or from the expected continuation.
-    const int cap = sess->max_window();
+    // The session exposes the final row's logits. Diagnostic scoring needs one row per call.
+    const int cap = g_diag_logits ? 1 : sess->max_window();
     std::vector<int32_t> window((size_t) cap), rows((size_t) cap), drafts((size_t) cap);
     std::vector<float> conf((size_t) cap);
     std::vector<float> diag_rows;

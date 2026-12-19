@@ -15,7 +15,8 @@ expert weights are already MXFP4. The reference must use those experts and the r
 | Vision | BF16 weights and activations for matrix products, FP32 accumulation. |
 
 The port leaves every stored weight format intact. The Ada/Ampere port uses the same window path for prompt and decode. RAM and peer experts are staged onto the main GPU,
-so their arithmetic follows the same MXFP4 kernel as resident experts. The MXFP4 reduction order differs from Basalt's
+so their arithmetic follows the same MXFP4 kernel as resident experts. Whole accepted windows keep the computed FP32 DeltaProduct state; partial
+acceptance replays the accepted prefix from the previous state. The MXFP4 reduction order differs from Basalt's
 Blackwell kernels. The `mistral5_kernels_parity` program includes scalar references and real-geometry microbenchmarks.
 
 Validation is pending on actual GPUs. Record the enforced power limit for every profile, repeat greedy decoding at

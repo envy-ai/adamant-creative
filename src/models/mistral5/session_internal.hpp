@@ -21,6 +21,7 @@
 
 namespace basalt::models::mistral5 {
 
+constexpr int kMaxHistory = 4096;
 constexpr int kStage = 4;   // pinned staging slots for a call's tokens and positions
 
 /// The forward's scratch for `R` rows (a decode window's, or a prompt slice's).
@@ -114,7 +115,7 @@ private:
     const int32_t* draw(const model::DecodeRequest& r, int t0, int rows, std::string& err);
     // session_mtp.cpp
     bool mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, const float* h, std::string& err);
-    void draft_chain(int n);
+    void draft_chain(int n, int64_t first_pos);
 
     Mistral5Model& m_;
     const Geometry& g_;
@@ -146,7 +147,6 @@ private:
     float* d_mask_ = nullptr;
     std::vector<float> bias_;
     int32_t* d_hist_ = nullptr;
-    size_t d_hist_len_ = 0;
     int history_len_ = 0;
     kernels::SamplerParams sampling_;
     int head_rows_ = 0;

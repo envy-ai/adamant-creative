@@ -9,7 +9,11 @@ namespace basalt::models::mistral5 {
 
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (stale_ && r.pos > 0) return stale();
-    if (r.pos + r.n_tokens > m_.context()) return {model::Status::Error, "mistral5: the prompt runs past the context"};
+    if (r.pos < 0 || r.n_tokens < 0 || r.pos > m_.context() || r.n_tokens > m_.context() - r.pos)
+        return {model::Status::Error, "mistral5: the prompt runs past the context"};
+    if (r.n_tokens > 0 && (!r.tokens || !std::all_of(r.tokens, r.tokens + r.n_tokens,
+        [this](int32_t token) { return token >= 0 && token < g_.n_vocab; })))
+        return {model::Status::Error, "mistral5: token id outside the vocabulary"};
     std::string err;
     stale_ = true;   // until the rows are in (an error or an exception leaves it set)
     if (!settle(r.pos, err)) return {model::Status::Error, "mistral5: " + err};
@@ -69,8 +73,9 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
 // The picture's rows read as a prompt's tokens are: chunks, a short block in windows.
 model::Result Session::prefill_embeddings(const float* rows, int n_rows, int, int, int64_t pos) {
     if (stale_ && pos > 0) return stale();
-    if (n_rows < 1) return {model::Status::Error, "mistral5: a picture of no rows"};
-    if (pos + n_rows > m_.context()) return {model::Status::Error, "mistral5: the prompt runs past the context"};
+    if (n_rows < 1 || !rows) return {model::Status::Error, "mistral5: a picture of no rows"};
+    if (pos < 0 || pos > m_.context() || n_rows > m_.context() - pos)
+        return {model::Status::Error, "mistral5: the prompt runs past the context"};
     std::string err;
     stale_ = true;
     if (!settle(pos, err)) return {model::Status::Error, "mistral5: " + err};

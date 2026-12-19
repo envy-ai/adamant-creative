@@ -7,6 +7,7 @@
 #include <unordered_map>
 
 #include "basalt/program/grammar/schema.hpp"
+#include "basalt/program/grammar/tool_form.hpp"
 #include "basalt/program/json_scan.hpp"
 #include "basalt/log.hpp"
 
@@ -17,6 +18,17 @@ namespace {
 using json::next_cp;
 using json::put_utf8;
 using json::Scan;
+ReplyForm g_reply_form;
+
+bool in_tool_form(const ToolForm& form, const std::string& key) {
+    if (key.size() < 2) return false;
+    for (const auto* text : {&form.call_open, &form.call_close, &form.fn_open, &form.fn_mid, &form.fn_close,
+                             &form.param_open, &form.param_mid_text, &form.param_mid_value, &form.param_close,
+                             &form.text_end, &form.trigger}) {
+        if (text->find(key) != std::string::npos) return true;
+    }
+    return false;
+}
 
 // the byte-level BPE spelling: a printable byte stands for itself, the others for U+0100 upward in byte order
 const std::unordered_map<uint32_t, uint8_t>& char_to_byte() {
@@ -33,6 +45,9 @@ const std::unordered_map<uint32_t, uint8_t>& char_to_byte() {
 }
 
 }  // namespace
+
+void set_reply_form(const ReplyForm& form) { g_reply_form = form; }
+const ReplyForm& reply_form() { return g_reply_form; }
 
 bool vocab_from_pack(std::string_view vocab_json, std::string_view types_json, size_t n_vocab,
                      const std::vector<int32_t>& end_ids, PackVocab& out, std::string& err) {
@@ -52,6 +67,8 @@ bool vocab_from_pack(std::string_view vocab_json, std::string_view types_json, s
     }
     std::vector<std::string> bytes(n_vocab);
     out.think_open = out.think_close = -1;
+    const auto& reply = reply_form();
+    out.reply_opens_think = reply.reply_opens_think;
     const auto& to_byte = char_to_byte();
     Scan sc{vocab_json};
     if (!sc.eat('{')) { err = "vocab.json: not an object"; return false; }
@@ -63,13 +80,16 @@ bool vocab_from_pack(std::string_view vocab_json, std::string_view types_json, s
             if (id < 0 || (size_t) id >= n_vocab) continue;
             const int ty = types[(size_t) id];
             std::string& b = bytes[(size_t) id];
-            if (ty == 3 || ty == 5 || ty == 6) continue;   // control, unused and byte entries never appear as text
-            if (ty == 4) {
-                b = key;   // an added token keeps its literal text
-                if (key == "<think>") out.think_open = (int32_t) id;
-                else if (key == "</think>") out.think_close = (int32_t) id;
+            if (ty == 4 || (ty == 3 && reply.reply_opens_think)) {
+                if (key == reply.think_open) out.think_open = (int32_t) id;
+                else if (key == reply.think_close) out.think_close = (int32_t) id;
+            }
+            if (ty == 5 || ty == 6) continue;
+            if (ty == 3) {
+                if (std::find(end_ids.begin(), end_ids.end(), (int32_t) id) == end_ids.end() && in_tool_form(tool_form(), key)) b = key;
                 continue;
             }
+            if (ty == 4) { b = key; continue; }
             for (size_t i = 0; i < key.size();) {
                 const uint32_t cp = next_cp(key, i);
                 const auto it = to_byte.find(cp);
@@ -84,6 +104,7 @@ bool vocab_from_pack(std::string_view vocab_json, std::string_view types_json, s
 }
 
 bool Guard::begin(const std::string& grammar_json, const int64_t* prompt, size_t n_prompt, std::string& err) {
+    err.clear();
     on_ = false;
     windows_ = misses_ = ns_ = 0;
     RequestGrammar rg = grammar_from_request(grammar_json, err);
@@ -97,6 +118,8 @@ bool Guard::begin(const std::string& grammar_json, const int64_t* prompt, size_t
         if (t == pv_.think_close) break;
         if (t == pv_.think_open) { thinking_ = true; break; }
     }
+    can_open_think_ = !thinking_ && pv_.reply_opens_think && pv_.think_open >= 0 &&
+                      (n_prompt == 0 || prompt[n_prompt - 1] != pv_.think_close);
     on_ = true;
     return true;
 }
@@ -106,12 +129,18 @@ bool Guard::feed(int32_t token) {
         if (token == pv_.think_close) thinking_ = false;
         return true;
     }
+    if (can_open_think_ && token == pv_.think_open) {
+        thinking_ = true;
+        can_open_think_ = false;
+        return true;
+    }
+    const auto accepted = [this](bool ok) { if (ok) can_open_think_ = false; return ok; };
     const auto& ends = pv_.vocab->end_ids();
-    if (std::find(ends.begin(), ends.end(), token) != ends.end()) return !st_.active() || st_.allows_end();
-    if (token < 0 || (size_t) token >= pv_.vocab->size()) return !st_.active();
+    if (std::find(ends.begin(), ends.end(), token) != ends.end()) return accepted(!st_.active() || st_.allows_end());
+    if (token < 0 || (size_t) token >= pv_.vocab->size()) return accepted(!st_.active());
     const std::string& b = pv_.vocab->bytes(token);
-    if (b.empty()) return !st_.active();   // a control token is not text
-    return st_.accept(b, token);
+    if (b.empty()) return accepted(!st_.active());   // a control token is not text
+    return accepted(st_.accept(b, token));
 }
 
 int Guard::scan(const int32_t* out, int rows) {
@@ -129,6 +158,7 @@ void Guard::mask_bias(const std::vector<float>& user_bias, std::vector<float>& b
     const auto t0 = std::chrono::steady_clock::now();
     if (thinking_) mask_.assign(pv_.vocab->size(), 1);
     else st_.fill_mask(*pv_.vocab, mask_);
+    if (can_open_think_ && (size_t) pv_.think_open < mask_.size()) mask_[(size_t) pv_.think_open] = 1;
     const size_t n = mask_.size();
     bias.resize(n);
     const bool u = user_bias.size() == n;

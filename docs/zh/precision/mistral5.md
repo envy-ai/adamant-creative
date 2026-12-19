@@ -15,7 +15,7 @@ MXFP4。参考基准必须使用这些专家权重以及发布版本的 BF16 稠
 | 视觉 | 矩阵乘法使用 BF16 权重与激活，FP32 累加。 |
 
 移植保留每一种已存储权重的格式。Ada/Ampere 移植的提示词读取和解码使用同一窗口路径。RAM 和对等卡中的专家暂存到主 GPU，采用与驻留专家相同的
-MXFP4 计算内核。MXFP4 的归约顺序与 Basalt 的 Blackwell 内核不同。`mistral5_kernels_parity` 程序包含标量参考及
+MXFP4 计算内核。完整接受的窗口保留已算出的 FP32 DeltaProduct 状态；部分接受时从上一个状态重放已接受的前缀。MXFP4 的归约顺序与 Basalt 的 Blackwell 内核不同。`mistral5_kernels_parity` 程序包含标量参考及
 真实模型尺寸的微基准。
 
 仍待实际 GPU 验证。每次性能分析需记录强制功耗限制，在不同窗口宽度下重复贪心解码，并通过解码路径测量相对于

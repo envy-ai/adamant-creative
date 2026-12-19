@@ -10,9 +10,12 @@ namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
 
 model::Result Session::decode_window(const model::DecodeRequest& r) {
-    if (r.n_tokens < 1) return {model::Status::Error, "mistral5: an empty window"};
+    if (r.n_tokens < 1 || !r.tokens) return {model::Status::Error, "mistral5: an empty window"};
     if (stale_ && r.pos > 0) return stale();
-    if (r.pos + r.n_tokens > m_.context()) return {model::Status::Error, "mistral5: the window runs past the context"};
+    if (r.pos < 0 || r.pos > m_.context() || r.n_tokens > m_.context() - r.pos)
+        return {model::Status::Error, "mistral5: the window runs past the context"};
+    if (!std::all_of(r.tokens, r.tokens + r.n_tokens, [this](int32_t token) { return token >= 0 && token < g_.n_vocab; }))
+        return {model::Status::Error, "mistral5: token id outside the vocabulary"};
     std::string err;
     stale_ = true;   // until the window is in
     if (!settle(r.pos, err)) return {model::Status::Error, "mistral5: " + err};
@@ -27,7 +30,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
         head_rows_ = head;
         if (!want) continue;
-        const int32_t* p = draw(r, t0, head, err);
+        const int32_t* p = draw(r, t0 + n - head, head, err);
         if (!p || cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the pick failed"};
         if (r.row_tokens) std::copy(p, p + n, r.row_tokens + t0);
         if (last && r.next_token) *r.next_token = p[head - 1];
@@ -55,9 +58,7 @@ model::Result Session::resample_row(int row, const float* bias, int32_t& token) 
     auto params = sampling_;
     params.counter += row;
     if (bias) {
-        std::vector<float> combined(bias, bias + g_.n_vocab);
-        if (!bias_.empty()) for (int i = 0; i < g_.n_vocab; ++i) combined[i] += bias_[i];
-        if (cudaMemcpyAsync(d_mask_, combined.data(), (size_t) g_.n_vocab * 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess ||
+        if (cudaMemcpyAsync(d_mask_, bias, (size_t) g_.n_vocab * 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess ||
             cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: grammar bias copy failed"};
         params.logit_bias = d_mask_;
     }

@@ -67,7 +67,7 @@ bool Mistral5Model::projection(const std::string& name, int64_t rows, int64_t K,
     const bool bf16 = t && t->type == kTypeBF16;
     const bool mx = t && t->type == kTypeMxfp8 && K % 128 == 0 && rows % 16 == 0;
     if (!t || rows <= 0 || K <= 0 || K % 2 || !(bf16 || mx) ||
-        t->bytes != (bf16 ? (uint64_t) rows * K * 2 : mx8_bytes(rows, K))) {
+        t->shape != std::vector<uint64_t>{(uint64_t) K, (uint64_t) rows} || t->bytes != (bf16 ? (uint64_t) rows * K * 2 : mx8_bytes(rows, K))) {
         err = name + (t ? " is not native BF16 or MXFP8 of the expected shape" : " is missing");
         return false;
     }
@@ -86,7 +86,8 @@ bool Mistral5Model::projection(const std::string& name, int64_t rows, int64_t K,
 bool Mistral5Model::bf16(const std::string& name, int64_t rows, int64_t K, core::DirectUploader& reads, Bf16& m,
                          std::string& err) {
     const TensorRef* t = pack_.find(name);
-    if (!t || t->type != kTypeBF16 || t->bytes != (uint64_t) rows * K * 2) {
+    if (!t || t->type != kTypeBF16 || t->shape != std::vector<uint64_t>{(uint64_t) K, (uint64_t) rows} ||
+        t->bytes != (uint64_t) rows * K * 2) {
         err = name + (t ? " is not BF16 [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
         return false;
     }
@@ -125,8 +126,7 @@ bool Mistral5Model::moe(const std::string& b, int layer, core::DirectUploader& r
     const Geometry& g = pack_.geo;
     const int64_t E = g.n_embd, LT = g.n_latent;
     w.layer = layer;
-    const TensorRef* up = pack_.find(b + "shexp_up");
-    const int64_t sf = up && up->shape.size() == 2 ? (int64_t) up->shape[1] : 0;
+    const int64_t sf = g.n_ff_exp;
     return (w.norm = small(b + "moe_norm", (uint64_t) E, reads, err)) &&
            (w.bias = small(b + "moe_router_bias", (uint64_t) g.n_expert, reads, err)) &&
            (w.lat_norm = small(b + "moe_lat_norm", (uint64_t) LT, reads, err)) &&

@@ -15,6 +15,15 @@ struct ToolForm {
     std::string trigger;                              ///< the text that starts a call: the lazy trigger
 };
 
+struct ReplyForm {
+    std::string think_open = "<think>";
+    std::string think_close = "</think>";
+    bool reply_opens_think = false;
+};
+
+void set_reply_form(const ReplyForm& form);
+const ReplyForm& reply_form();
+
 /// The running model's form; a tool grammar is refused until a model set it.
 void set_tool_form(const ToolForm& form);
 const ToolForm& tool_form();

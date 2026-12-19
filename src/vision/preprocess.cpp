@@ -31,7 +31,7 @@ bool decode_image(const uint8_t* data, size_t len, Image& out, std::string& err,
         err = "the image is " + std::to_string(w) + "x" + std::to_string(h) + " pixels; the limit is " + limit;
         return false;
     }
-    const bool want_alpha = alpha != nullptr && (c == 2 || c == 4);
+    const bool want_alpha = alpha != nullptr;
     if (alpha) alpha->clear();
     uint8_t* px = stbi_load_from_memory(data, n, &w, &h, &c, want_alpha ? 4 : 3);
     if (!px) {

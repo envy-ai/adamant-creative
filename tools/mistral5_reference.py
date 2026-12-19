@@ -108,8 +108,9 @@ class PackWeights:
         self.meta = json.loads(self.mf.read("meta"))
         self.kv = self.meta["gguf_kv"]
         self.tens = self.meta["tensors"]
-        self.gpath, self.goff, _ = self.mf.at("gguf")
-        self.epath, self.eoff, self.esize = self.mf.at("experts")
+        self.gpath = self.epath = path
+        self.goff, _ = self.mf.section("gguf")
+        self.eoff, self.esize = self.mf.section("experts")
         lay = self.mf.read("experts.layout").decode().splitlines()
         self.elayers = {}
         for line in lay:

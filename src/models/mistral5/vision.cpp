@@ -339,25 +339,26 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
     ok = ok && blas_ok(cublasCreate(&blas), "cublasCreate", err);
     if (ok) {
         r = m.carve(base, n);
-        cublasSetStream(blas, s);
-        cublasSetWorkspace(blas, r.ws, kCublasWorkspace);
-        cublasSetMathMode(blas, CUBLAS_DEFAULT_MATH);
+        ok = blas_ok(cublasSetStream(blas, s), "encoder stream", err) &&
+             blas_ok(cublasSetWorkspace(blas, r.ws, kCublasWorkspace), "encoder workspace", err) &&
+             blas_ok(cublasSetMathMode(blas, CUBLAS_DEFAULT_MATH), "encoder math mode", err);
     }
     const float one = 1.f, zero = 0.f;
     // Y[rows][out] (+)= X[rows][in] . Wt[out][in]^T; X, Wt of type `in_t`, Y of type `out_t`
     auto linear = [&](const void* X, const void* Wt, void* Y, int rows_, int in, int outn, cudaDataType in_t,
                       cudaDataType out_t, bool accumulate) {
-        return ok && blas_ok(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, outn, rows_, in, &one, Wt, in_t, in, X, in_t, in,
+        ok = ok && blas_ok(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, outn, rows_, in, &one, Wt, in_t, in, X, in_t, in,
                                           accumulate ? &one : &zero, Y, out_t, outn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
                              "an encoder product", err);
+        return ok;
     };
     const uint8_t* host_layers = m.host + m.g_bytes;
     auto fetch = [&](int l) {   // layer l into buffer l % 2 on the copy stream, once the layer before it there is done
         const int b = l & 1;
-        if (l >= 2) cudaStreamWaitEvent(cs, freed[b], 0);
+        if (l >= 2) ok = ok && cuda_ok(cudaStreamWaitEvent(cs, freed[b], 0), "encoder copy wait", err);
         ok = ok && cuda_ok(cudaMemcpyAsync(r.layer[b], host_layers + (uint64_t) l * m.ls.bytes, m.ls.bytes,
                                            cudaMemcpyHostToDevice, cs), "streaming a layer", err);
-        cudaEventRecord(ready[b], cs);
+        ok = ok && cuda_ok(cudaEventRecord(ready[b], cs), "encoder copy ready", err);
     };
     try {
         if (ok) {
@@ -377,7 +378,8 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
         }
         for (int l = 0; ok && l < m.layers; ++l) {
             const int b = l & 1;
-            cudaStreamWaitEvent(s, ready[b], 0);
+            ok = cuda_ok(cudaStreamWaitEvent(s, ready[b], 0), "encoder layer wait", err);
+            if (!ok) break;
             const uint8_t* L = r.layer[b];
             const uint16_t* qkv_w = (const uint16_t*) (L + m.ls.qkv);
             float* qkv = (float*) r.big;
@@ -413,7 +415,7 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
                 v_swiglu(gu, rc, F, act, s);
                 if (!linear(act, L + m.ls.down, r.x + (size_t) r0 * W, rc, F, W, CUDA_R_16BF, CUDA_R_32F, true)) break;
             }
-            cudaEventRecord(freed[b], s);
+            ok = ok && cuda_ok(cudaEventRecord(freed[b], s), "encoder layer done", err);
             if (ok && l + 2 < m.layers) fetch(l + 2);
         }
         if (ok) {
@@ -434,8 +436,8 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
         err = e.what();
         ok = false;
     }
-    if (s) cudaStreamSynchronize(s);
-    if (cs) cudaStreamSynchronize(cs);
+    if (s) { const bool synced = cuda_ok(cudaStreamSynchronize(s), "encoder stream", err); ok = ok && synced; }
+    if (cs) { const bool synced = cuda_ok(cudaStreamSynchronize(cs), "encoder copy stream", err); ok = ok && synced; }
     if (blas) cublasDestroy(blas);
     for (int i = 0; i < 2; ++i) {
         if (ready[i]) cudaEventDestroy(ready[i]);

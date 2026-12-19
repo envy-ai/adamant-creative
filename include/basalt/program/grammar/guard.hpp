@@ -20,6 +20,7 @@ struct PackVocab {
     std::shared_ptr<const Vocab> vocab;
     int32_t think_open = -1;    ///< the token that opens a thinking block, or -1
     int32_t think_close = -1;   ///< the token that closes it, or -1
+    bool reply_opens_think = false;
 };
 
 /// `vocab_json` is tokenizer/vocab.json ({"token text": id}, byte-level BPE spelling), `types_json` is
@@ -59,6 +60,7 @@ private:
     std::vector<uint8_t> mask_;
     bool on_ = false;
     bool thinking_ = false;
+    bool can_open_think_ = false;
     int64_t windows_ = 0, misses_ = 0, ns_ = 0;
 };
 

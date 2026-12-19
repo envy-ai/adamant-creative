@@ -641,9 +641,13 @@ Flow SessionRequest::prepare_image() {
         if (ids[(size_t) i] != runtime_.o.image_pad_id) { ++i; continue; }
         int32_t hdr[5];
         if (!ef.read((char*) hdr, sizeof hdr) || hdr[0] != kEmbeddingsMagic) { bad = "bad embeddings file"; break; }
-        int64_t run = 0;
-        while (i + run < n && ids[(size_t) (i + run)] == runtime_.o.image_pad_id) ++run;
-        if (hdr[1] != run || hdr[4] != rt_.desc().n_embd) { bad = "the prompt and its images do not match"; break; }
+        const int64_t rows = hdr[1];
+        if (rows <= 0 || rows > n - i || hdr[4] != rt_.desc().n_embd || hdr[4] <= 0 ||
+            !std::all_of(ids.begin() + i, ids.begin() + i + rows,
+                         [&](int64_t token) { return token == runtime_.o.image_pad_id; })) {
+            bad = "the prompt and its images do not match";
+            break;
+        }
         Block b;
         b.at = i;
         b.n_rows = hdr[1];
@@ -656,9 +660,10 @@ Flow SessionRequest::prepare_image() {
         h = fnv1a(b.rows.data(), b.rows.size() * sizeof(float), h);
         runtime_.req_imgs.push_back({i, h});
         blocks_.push_back(std::move(b));
-        i += run;
+        i += rows;
     }
-    if (bad.empty() && ids[(size_t) (n - 1)] == runtime_.o.image_pad_id) bad = "the prompt must end with text";
+    if (bad.empty() && ef.peek() != std::char_traits<char>::eof()) bad = "extra embeddings in the file";
+    if (bad.empty() && n > 0 && ids[(size_t) (n - 1)] == runtime_.o.image_pad_id) bad = "the prompt must end with text";
     if (!bad.empty()) {
         std::printf("ERR %s\n", bad.c_str());
         std::fflush(stdout);

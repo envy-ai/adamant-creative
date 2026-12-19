@@ -134,6 +134,29 @@ int main() {
         Guard g(pv);
         CHECK(!g.begin("{", nullptr, 0, err));
     }
+    {   // model-opened thinking and control tokens in the tool grammar
+        ToolForm form;
+        form.call_open = form.trigger = "[TOOL_CALLS]";
+        form.fn_mid = "[ARGS]";
+        form.json_args = true;
+        set_tool_form(form);
+        set_reply_form({"[THINK]", "[/THINK]", true});
+        PackVocab m5;
+        CHECK(vocab_from_pack(R"({"{":0,"}":1,"[THINK]":2,"[/THINK]":3,"[TOOL_CALLS]":4,"[ARGS]":5,"</s>":6,"x":7})",
+                              "[1,1,3,3,3,3,3,1]", 8, {6}, m5, err));
+        CHECK(m5.think_open == 2 && m5.think_close == 3);
+        CHECK(m5.vocab->bytes(4) == "[TOOL_CALLS]" && m5.vocab->bytes(5) == "[ARGS]");
+        CHECK(m5.vocab->bytes(6).empty());
+        Guard g(m5);
+        CHECK(g.begin(jo, nullptr, 0, err));
+        std::vector<float> bias;
+        g.mask_bias({}, bias);
+        CHECK(bias[2] == 0.f);
+        const int32_t reply[] = {2, 7, 3, 0, 1, 6};
+        CHECK(g.scan(reply, 6) == -1);
+        set_reply_form({});
+        set_test_tool_form();
+    }
     if (g_fail == 0) std::printf("grammar_guard_test: ok\n");
     return g_fail == 0 ? 0 : 1;
 }
