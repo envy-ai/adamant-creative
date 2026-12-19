@@ -18,6 +18,8 @@ basalt-probe --model PACK.basalt -- ENGINE FLAGS...
 | `--gpu A,B` or `auto` | the cards, as for the server; default GPU 0 |
 | `-- ARGS` | engine flags, as for `basalt-bench`; the report prints the flags it used. `--expert-profile-save FILE` is compared, never written |
 
+For the controlled Qwen3.8 experiments and hardware checks, see the [IQ3 optimization plan](benchmarks/qwen38-iq3-plan.md).
+
 ## What it does
 
 1. Starts the engine and reads the rates with `PROBE rates` (GPU copy and link rates, host read rate, CPU expert time per worker count).

@@ -15,6 +15,8 @@ basalt-probe --model PACK.basalt -- ENGINE FLAGS...
 | `--gpu A,B` 或 `auto` | 选卡，与服务器相同；默认 GPU 0 |
 | `-- ARGS` | 引擎 flag，与 `basalt-bench` 相同；报告会打印它用到的 flag。`--expert-profile-save FILE` 只被比较，从不写入 |
 
+有关 Qwen3.8 的对照实验和硬件检查，参见 [IQ3 优化计划](benchmarks/qwen38-iq3-plan.md)。
+
 ## 它做什么
 
 1. 启动引擎，用 `PROBE rates` 读取速率：GPU 拷贝与链路速率、主机读取速率，以及每个工作线程数下的 CPU 专家耗时。
