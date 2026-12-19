@@ -54,7 +54,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
     // a batch window may take the fused recurrence where the qkv and z projections are one pair launch
     const bool pair_ok = kernels::dense_tc_pair_supported(wqkv->native_type, wg->native_type, (int) N) &&
                          ((uintptr_t) wqkv->native_data & 15) == 0 && ((uintptr_t) wg->native_data & 15) == 0;
-    const int gdnf = ((!v_.batch_rec_ || pair_ok) && N == 2560 && n <= kDecMaxT) ? dec_gdnf_mode() : 0;
+    const int gdnf = !qfn_lora::active() && ((!v_.batch_rec_ || pair_ok) && N == 2560 && n <= kDecMaxT) ? dec_gdnf_mode() : 0;
     auto rec = [&](const DecRecArgs& ra) {
         if (v_.batch_rec_) dec_gdn_rec_seg(ra, v_.segb_, (size_t) gi * gdn_floats, n, n, cs);
         else dec_gdn_rec(ra, n, cs);
@@ -123,6 +123,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
     }
     if (gdnf_fork && gdnf == 3) gdnf_z_side();
     dense_proj(1, wqkv->native_type, wqkv->native_data, v_.xq_, qkv, (int) N, (int) C, n, cs);
+    if (qfn_lora::active()) qfn_lora::current->layers[l].q.add(xm, qkv, n, cs);
     stamp(l, 2);
     if (gdnf) {
         DecRecArgs ra;
@@ -162,6 +163,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
                  n, cs);
     stamp(l, 4);
     dense_proj(2, wg->native_type, wg->native_data, v_.xq_, v_.z_, (int) N, (int) ZV, n, cs);
+    if (qfn_lora::active()) qfn_lora::current->layers[l].v.add(xm, v_.z_, n, cs);
     stamp(l, 5);
     // the recurrence from the untouched state over tokens [0, T); outputs only for this group's
     if (v_.batch_rec_) {   // each segment's recurrence from its own slot's state
@@ -173,6 +175,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
     stamp(l, 6);
     native_quantize_q8_1(v_.y_, v_.xq_, (int) ZV, n, cs);
     dense_proj(4, wout->native_type, wout->native_data, v_.xq_, v_.bo_, (int) ZV, (int) N, n, cs);
+    if (qfn_lora::active()) qfn_lora::current->layers[l].o.add(v_.y_, v_.bo_, n, cs);
     gdn_done:;
     return true;
 }

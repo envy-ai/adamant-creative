@@ -32,6 +32,29 @@ bool Prefill::read_final_residuals(std::span<const int64_t> tokens, std::span<fl
 }
 
 bool Prefill::Run::execute() {
+    if (qfn_lora::active()) {
+        const auto& lay = basalt::kernels::cpu::expert_layout();
+        const auto& mp = mmq_plan();
+        // This adapter format targets Flash-Next's native MoE. The batched
+        // path needs each expert on the primary GPU in its full MMQ buffers.
+        if (!m.lora_tmp || !m.lora_ids || LB != 0 || LE != 48 || g.n_layers != 48 ||
+            N != 2560 || FF != 640 || NE != 512 || K != 10 || g.dense() ||
+            m.pp || m.ring_peer || m.remote_cache || m.remote_dev != -1 || !lay.native ||
+            !mp.any || mp.fallback) {
+            err = "prefill LoRA requires the single-GPU native Flash-Next MMQ layout";
+            return false;
+        }
+        for (int64_t l = LB; l < LE; ++l) {
+            if (lay.fmt[(size_t) l].tail != 0) {
+                err = "prefill LoRA does not support expert tail scaling";
+                return false;
+            }
+        }
+        if (ple_on && !ple_batch) {
+            err = "prefill LoRA requires the batched PLE projections";
+            return false;
+        }
+    }
     // The direct successor's future lives on the Prefill object. Intermediate
     // stages therefore do not drain the complete remaining GPU chain here.
     s.n_head = g.n_head; s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim; s.idx_n_head = g.idx_q_heads;

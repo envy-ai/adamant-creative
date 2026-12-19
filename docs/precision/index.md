@@ -10,6 +10,7 @@ Basalt on Blackwell; their setup and numbers are not Adamant results.
 Each model has one page for what it computes in and what each rounding costs. The method is shared.
 
 - [Qwen3.8-Flash-Next](qwen38-flash-next.md): stages, prefill, the measured costs, drafting and the lossy flags.
+- [Flash-Next LoRA](lora.md) covers batched prompt processing and the precision cost of merging in memory.
 - [Qwen4-35B-A3B](qwen4-35b-a3b.md) conversion and inference formats.
 - [Qwen3.5 MoE](qwen35moe.md) GGUF packaging, runtime and vision.
 - [How quality is measured](quality.md): the gate, the BF16 reference, greedy identity and reproduction commands.

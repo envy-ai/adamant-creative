@@ -1,5 +1,6 @@
 #pragma once
 
+#include "basalt/models/qwen4exp/lora.hpp"
 #include "basalt/models/qwen4exp/shape.hpp"
 #include "common.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
@@ -59,7 +60,7 @@ struct Verifier::WindowRecorder {
     const bool dec_hc = kernels::hc_fused_supported() && basalt::models::qwen4exp::shape_is_flash() && !g.dense();
     // the dense chain's kernels (pdl.hpp) may start during the previous kernel's tail.  Only where that previous kernel
     // is one of them or another plain kernel; never with the profile's stamps.
-    const bool pdl = v_.pdl_rec_ && !v_.prof_on_;
+    const bool pdl = !qfn_lora::active() && v_.pdl_rec_ && !v_.prof_on_;
     // the chain's kernels let their dependents in early (pdl.hpp), which stage their weights
     const bool pdl2 = pdl && kernels::pdl2_requested();
     const int hrow0 = v_.batch_rec_ ? v_.row_base_ : 0;   // a slot group's own hand-off rows

@@ -50,8 +50,23 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         // the layer's GGUF formats (i-quant gate/up, Q2_0 / IQ4_NL down)
         const auto& f = lay.fmt[(size_t) l];
         const NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type);
+        struct Route {
+            qfn_lora::Layer* weights;
+            const int32_t *ids, *dst, *tok;
+            const float* x;
+            int n;
+            void* stream;
+        } r{qfn_lora::active() ? &qfn_lora::current->layers[l] : nullptr,
+            v_.ids_, p_dst, p_tok, v_.mixed_, (int) cap, cs};
+        GroupedResidual residual{&r, [](void* ctx, float* gate, float* up) {
+            auto& p = *static_cast<Route*>(ctx);
+            p.weights->gu_experts.add(p.x, gate, p.n, p.stream, p.ids, p.dst, p.tok, up);
+        }, [](void* ctx, const float* h, float* out) {
+            auto& p = *static_cast<Route*>(ctx);
+            p.weights->down_experts.add(h, out, p.n, p.stream, p.ids, p.dst);
+        }};
         native_expert_grouped(L, gp, gs, gn, p_dst, p_tok, cap, cap,
-                              v_.nat_xq_, v_.hit_scratch_, dst_buf, cs, gy);
+                              v_.nat_xq_, v_.hit_scratch_, dst_buf, cs, gy, r.weights ? &residual : nullptr);
     };
     if (dm) {   // CUDA0's entries straight into their parts rows; the other tiers are read by the combine
         stamp(l, 19);
@@ -161,7 +176,7 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         stamp(l, 21);
         // the PCIe share is pcie_frac of the misses: a few groups when the cache is cold, usually none (none when the
         // share is 0), so its launch is kPcieGroupRows block rows striding over the groups, not cap of them
-        grouped(p_ptr2, p_start2, p_counts + 2, kPcieGroupRows, hit_out);
+        if (!qfn_lora::active()) grouped(p_ptr2, p_start2, p_counts + 2, kPcieGroupRows, hit_out);
         stamp(l, 22);
         if (v_.device_plan_) {   // no CPU share when the device planned the group: its rows are zeros
             wait_flag_ge_or(v_.m_flag_, ring, v_.skip_, cs);

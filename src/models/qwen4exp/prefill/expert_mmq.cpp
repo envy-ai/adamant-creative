@@ -16,6 +16,8 @@ void Prefill::Run::Chunk::Experts::Group::prepare_products() {
     if (use_mmq) {
         // the layer's activations as q8_1 rows in expert order, straight from `mixed`
         mmq::quantize(m.mixed, m.src_dev, m.Xq, mmq_gt, N, N, T * K, m.cs);
+        if (qfn_lora::active())
+            lora_group_ids(m.ids, m.slot_dev, m.lora_ids, T * K, m.cs);
         // each group's rows: absolute bounds (gate/up reads the layer's rows), relative ones (down
         // reads the group's own quantized H)
         const size_t n = order.size(), ng = (n + MMQ_GROUP - 1) / MMQ_GROUP;
@@ -105,6 +107,11 @@ bool Prefill::Run::Chunk::Experts::Group::compute_mmq(size_t j, const uint8_t* b
         gu.w = m.grp_gu + mmq_gb; gu.type = mmq_ut; gu.dst = m.GU + FF;
     }
     m.mmq_ctx->run(gu, m.cs);
+    if (qfn_lora::active()) {
+        const auto& a = qfn_lora::current->layers[l];
+        lora_add(a.gu_experts, m.mixed, m.GU + r0 * 2 * FF, nr, m.lora_tmp, m.cs,
+                 m.lora_ids + r0, m.src_dev + r0);
+    }
     const bool scaled = lay.native && lay.fmt[(size_t) l].tail != 0;
     mmq::swiglu(m.GU + r0 * 2 * FF, m.H + r0 * FF, nr, FF, !lay.native, m.cs,
                 scaled ? grp_scales(m.grp_d) : nullptr,
@@ -116,6 +123,11 @@ bool Prefill::Run::Chunk::Experts::Group::compute_mmq(size_t j, const uint8_t* b
     dn.ids = nullptr; dn.total_rows = nr; dn.max_rows = maxr; dn.dst = m.Dm + r0 * N;
     dn.ld_dst = N;
     m.mmq_ctx->run(dn, m.cs);
+    if (qfn_lora::active()) {
+        const auto& a = qfn_lora::current->layers[l];
+        lora_add(a.down_experts, m.H + r0 * FF, m.Dm + r0 * N, nr, m.lora_tmp, m.cs,
+                 m.lora_ids + r0);
+    }
     return true;
 
 }

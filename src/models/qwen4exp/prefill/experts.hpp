@@ -94,8 +94,8 @@ struct Prefill::Run::Chunk::Experts {
     const int mmq_gt = lay.native ? lay.fmt[(size_t) l].gu_type : 42;
     const int mmq_dt = lay.native ? lay.fmt[(size_t) l].d_type : 42;
     const int mmq_ut = lay.native ? lay.fmt[(size_t) l].up_type : 42;   // the up rows' type
-    const bool fused_nat = use_mmq && stream_all && lay.native && fused::native_supported(mmq_gt, mmq_dt, mmq_ut);
-    const bool fused_l = (use_mmq && stream_all && !lay.native && fused::enabled()) || fused_nat;
+    const bool fused_nat = !qfn_lora::active() && use_mmq && stream_all && lay.native && fused::native_supported(mmq_gt, mmq_dt, mmq_ut);
+    const bool fused_l = !qfn_lora::active() && ((use_mmq && stream_all && !lay.native && fused::enabled()) || fused_nat);
     bool peer_now = false;                // multi-GPU: the peer computed rows of this layer (MMQ path only)
     // CPU share: this layer's CPU experts (rows [T * K - rows_cpu, T * K) of Dm) run on a thread that
     // reads on_cpu, so the future (which waits for the thread) is declared after it
@@ -198,7 +198,7 @@ struct Prefill::Run::Chunk::Experts::Group {
     int32_t* ids_h = grp_mapped ? m.grp_host : m.ids_host.data();
     int32_t* slot_h = grp_mapped ? m.grp_host + m.grp_tk : m.slot_host.data();
     int32_t* src_h = grp_mapped ? m.grp_host + 2 * m.grp_tk : m.src_host.data();
-    const bool cpu_maybe = owner.cpu_pool_ != nullptr && !stream_all && m.src != nullptr && lay.native &&
+    const bool cpu_maybe = !qfn_lora::active() && owner.cpu_pool_ != nullptr && !stream_all && m.src != nullptr && lay.native &&
                            owner.next_ == nullptr && owner.stage_lb_ == 0;
     const bool pre_mmq = mmq_plan().any && mmq_plan().layer[(size_t) l];
     std::vector<char> on_peer;

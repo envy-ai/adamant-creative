@@ -15,6 +15,7 @@ add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/s2_gemv_q8.cu
   src/models/qwen4exp/kernels/s2_expert_grouped.cu
   src/models/qwen4exp/kernels/shared_expert.cu
+  src/models/qwen4exp/kernels/lora.cu
   src/models/qwen4exp/kernels/gr.cu
   src/models/qwen4exp/kernels/gdn.cu
   src/models/qwen4exp/kernels/qsa.cu
@@ -57,6 +58,8 @@ add_library(model_qwen4exp_engine STATIC src/models/qwen4exp/decode/layer.cpp sr
   src/models/qwen4exp/decode/session.cpp
   src/models/qwen4exp/decode/kv_arena.cpp
   src/models/qwen4exp/decode/layout.cpp
+  src/models/qwen4exp/load/lora_merge.cpp
+  src/models/qwen4exp/load/lora_quant.cpp
   src/models/qwen4exp/decode/native_head.cpp
   src/models/qwen4exp/decode/native_dense.cpp
   src/models/qwen4exp/decode/verify/batch_capture.cpp
@@ -106,7 +109,7 @@ add_library(model_qwen4exp_engine STATIC src/models/qwen4exp/decode/layer.cpp sr
  
   src/core/staged_copy.cpp)
 target_include_directories(model_qwen4exp_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(model_qwen4exp_engine PUBLIC core model tiers model_qwen4exp_kernels kernels_cpu ${_gpu_runtime_target})
+target_link_libraries(model_qwen4exp_engine PUBLIC ggml_quants core model tiers model_qwen4exp_kernels kernels_cpu ${_gpu_runtime_target})
 
 # The prompt path: batched prompt processing (tensor-core GEMMs through cuBLAS).
 add_library(model_qwen4exp_prefill STATIC src/models/qwen4exp/prefill/gemm.cu src/models/qwen4exp/prefill/kernels.cu src/models/qwen4exp/prefill/gdn_chunked.cu

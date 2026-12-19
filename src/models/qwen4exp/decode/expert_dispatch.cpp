@@ -1,4 +1,5 @@
 // src/models/qwen4exp/decode/expert_dispatch.cpp - the pool's side of a layer: which routed experts go where.
+#include "basalt/models/qwen4exp/lora.hpp"
 #include "basalt/core/expert_source.hpp"
 #include "basalt/models/qwen4exp/decode/expert_dispatch.hpp"
 #include "basalt/core/load_progress.hpp"
@@ -148,6 +149,17 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     kd = 0;
                     ptr = (unsigned long long) (d.cache_base + (d.cache_slot_off ? (size_t) d.cache_slot_off[slot]
                                                                                  : (size_t) slot * (size_t) d.cache_blob));
+                } else if (qfn_lora::active()) {
+                    // All adapted rows use the same GPU math, including the mapped RAM tier.
+                    ptr = (unsigned long long) d.src->device_alias(d.layers, e);
+                    if (!ptr) {
+                        d.failed = true;
+                        d.fail = "LoRA expert mapping lost";
+                        d.fail_layer = d.layers;
+                        return;
+                    }
+                    kd = 0;
+                    ++d.pcie_experts;
                 } else if (d.peer != nullptr && d.peer->has(d.layers, e)) {
                     kd = 2;                        // multi-GPU: the second GPU computes it
                 } else {

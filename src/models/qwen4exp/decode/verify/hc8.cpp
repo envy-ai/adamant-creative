@@ -1,3 +1,4 @@
+#include "basalt/models/qwen4exp/lora.hpp"
 #include "common.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
@@ -67,7 +68,12 @@ bool Verifier::prepare_hc8(const WeightTable& wt, const ModelGeometry& g, std::s
     for (const Hc8Tensor& t : tensors) {
         const WeightRef* r = wt.find(t.name);
         if (r == nullptr || r->data == nullptr) continue;   // not held on this device
-        if (hc8_table_adopt(t.name, (const uint16_t*) r->data, t.rows, t.cols) == nullptr) {
+        if (qfn_lora::current) {
+            // Rebuild from the adapted BF16 rows. The file's HC8 copy is for the base.
+            basalt::kernels::hc8_prepare((const uint16_t*) r->data, t.rows, t.cols);
+            basalt::kernels::Hc8View view;
+            if (!basalt::kernels::hc8_view(r->data, view)) { err = "LoRA HC8: " + t.name; return false; }
+        } else if (hc8_table_adopt(t.name, (const uint16_t*) r->data, t.rows, t.cols) == nullptr) {
             err = "hc8: no 8-bit copy of " + t.name;
             return false;
         }

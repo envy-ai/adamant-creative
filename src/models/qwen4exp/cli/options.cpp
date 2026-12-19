@@ -40,7 +40,12 @@ std::optional<int> resolve_model_options(Options& o, bool multi_gpu) {
         o.prefill_auto_max = 32768;
         o.prefill_chunk = o.prefill_auto_max;
     }
-    if (!o.mmap_experts && !o.resident_cpu_experts && o.shared_expert_arena.empty() && !o.expert_profile.empty()) {
+    if (o.lora_merge && o.lora_scale != 0) {
+        if (o.mmap_experts || o.resident_cpu_experts || !o.shared_expert_arena.empty() || o.vram_elastic) {
+            basalt::log::error("basalt", "--lora-merge requires a private expert arena without mmap, shared or elastic storage");
+            return 2;
+        }
+    } else if (!o.mmap_experts && !o.resident_cpu_experts && o.shared_expert_arena.empty() && !o.expert_profile.empty()) {
         o.mmap_experts = o.resident_cpu_experts = o.resident_pin = o.resident_soft = true;
         o.resident_headroom = 0;
     }

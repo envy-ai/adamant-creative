@@ -122,7 +122,7 @@ bool Verifier::WindowRecorder::head() {
                     q6k_head_mmvq(v_.head_->weights(), v_.xq_, v_.head_logits_, (int) N, (int) v_.n_vocab_, T, cs);
                 // the exact list's rows, the rest bounded; a batch window's list length is 0, so with the two-stage
                 // split too every row is scored here on CUDA0
-                else if (v_.head_->planes() && v_.head_keep_d_ != nullptr)
+                else if (!qfn_lora::active() && v_.head_->planes() && v_.head_keep_d_ != nullptr)
                     q80p_vhead(v_.head_->weights(), v_.xq_, v_.head_logits_, (int) N, (int) v_.n_vocab_, T,
                                v_.head_keep_d_, v_.vhead_scratch_, cs);
                 else if (v_.head_->planes())
@@ -137,6 +137,7 @@ bool Verifier::WindowRecorder::head() {
         // Greedy, the default, is recorded here as before (no extra launch or sync per window). A request that
         // samples or penalizes is sampled again host-side after the replay (run()) with its own parameters and a
         // fresh draw counter: a captured sampler would bake them in and replay the same draws forever.
+        if (qfn_lora::active()) qfn_lora::current->head.add(v_.head_mixed_, v_.head_logits_, T, cs);
         SamplerParams sp;
         sp.greedy = true;
         sp.temperature = 0.0f;

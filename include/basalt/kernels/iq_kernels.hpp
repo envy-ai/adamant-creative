@@ -77,10 +77,16 @@ size_t native_expert_scratch_bytes(int64_t cap_entries, int64_t n_ff);
 /// `grid_groups` (1 .. cap_groups; 0 = cap_groups) groups run side by side, a block row each striding over the rest:
 /// a call that usually has few groups or none (the verify window's PCIe share) launches less for the ones it does
 /// not have.  The results do not depend on it.
+struct GroupedResidual {
+    void* ctx;
+    void (*gate_up)(void* ctx, float* gate, float* up);
+    void (*down)(void* ctx, const float* activation, float* out);
+};
+
 void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
-                           int64_t grid_groups = 0);
+                           int64_t grid_groups = 0, const GroupedResidual* residual = nullptr);
 /// native_expert_grouped with the SwiGLU limited: gate capped above at `swiglu_limit`, up clamped to
 /// [-swiglu_limit, swiglu_limit] before the product.  Everything else is the same launches.
 void native_expert_grouped_clamped(const NativeExpertLayout& L, float swiglu_limit, const unsigned long long* grp_ptr,

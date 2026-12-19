@@ -1,3 +1,4 @@
+#include "basalt/models/qwen4exp/lora.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/artifact/gguf_reader.hpp"
@@ -92,6 +93,8 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         n_in_ = (int) n_in;
         n_out_ = (int) n_out;
         type_ = (int) tensor->type;
+        if (auto* a = qfn_lora::current; a && a->merge_requested && !a->merged && !a->merge_head(weights_, type_, err))
+            return false;
         // a Q8_0 head in bit planes, rewritten in place: the same bytes per row, read by every kernel of this head
         if (type_ == 8 && basalt::kernels::q80p_supported((int) n_in, 1)) {
             basalt::kernels::q80p_pack(weights_, n_out, nullptr);

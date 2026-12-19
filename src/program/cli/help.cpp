@@ -140,6 +140,8 @@ void usage() {
                  "  --mtp-max-t M        cap the MTP's windows at M tokens (0 = --spec; longer ones come from suffixes)\n"
                  "  --extract-control-vector POSITIVE NEGATIVE OUTPUT  average prompt residuals and write their\n"
                  "                       difference to a new GGUF (one prompt per line in each input file)\n"
+                 "  --lora-merge        Lossy merge into private RAM at load (may erase small updates)\n"
+                 "  --lora FILE [--lora-scale F]  QFNLORA1 adapter, default strength 1 (one GPU, --serve --spec 0)\n"
                  "  --control-vector-scaled FILE:SCALE[,...]  a control vector GGUF on the residual stream (llama.cpp's\n"
                  "                       format; --control-vector FILE = scale 1).  --serve: requests switch it (cvec=0|1)\n"
                  "  --tandem-vector FILE:SCALE  an additive vector reserved for tandem requests (requires --batch 2)\n"

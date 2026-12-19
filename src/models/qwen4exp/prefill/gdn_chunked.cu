@@ -7,6 +7,7 @@
 // Adapted from Infernix (Ian Ranson and contributors), src/ops/linear_attention/gated_delta_net/chunked/,
 // Apache-2.0: see THIRD_PARTY_LICENSES.
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
+#include "lora.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -376,8 +377,8 @@ __global__ void __launch_bounds__(NTH, 2) gdn_chunk_kernel(float* __restrict__ s
 // the output norm over a head's 128 columns, into the FP16 copy the out projection reads
 __device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + __expf(-x)); }
 __global__ void __launch_bounds__(S) gdn_out_norm_kernel(const float* __restrict__ z, const float* __restrict__ gamma,
-                                                         float eps, const float* __restrict__ y,
-                                                         uint16_t* __restrict__ y16, int HV) {
+                                                         float eps, float* __restrict__ y,
+                                                         uint16_t* __restrict__ y16, int HV, bool keep_gated) {
     __shared__ float wsum[4];
     const int64_t t = blockIdx.x;
     const int head = blockIdx.y, col = threadIdx.x;
@@ -390,6 +391,7 @@ __global__ void __launch_bounds__(S) gdn_out_norm_kernel(const float* __restrict
     __syncthreads();
     const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
     const float v = oc * rsqrtf(ss / (float) S + eps) * gamma[col] * sigm(z[t * HV * S + head * S + col]);
+    if (keep_gated) y[at] = v;
     y16[at] = __half_as_ushort(__float2half_rn(v));
 }
 
@@ -430,7 +432,7 @@ void gdn_recurrence(float* state, const float* h, const float* gate, const float
             attr[dev].store(true, std::memory_order_release);
         }
         gdn_chunk_kernel<<<HV * (S / DV), NTH, sizeof(ChunkShared), s>>>(state, h, qk, ctl, y, (int) T, HV);
-        gdn_out_norm_kernel<<<dim3((unsigned) T, HV), S, 0, s>>>(z, gamma, eps, y, y16, HV);
+        gdn_out_norm_kernel<<<dim3((unsigned) T, HV), S, 0, s>>>(z, gamma, eps, y, y16, HV, qfn_lora::active());
     }
     check("gdn_recurrence");
 }

@@ -3251,7 +3251,7 @@ template<bool CLAMP>
 void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                   const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                   int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
-                  int64_t grid_groups, [[maybe_unused]] float limit) {
+                  int64_t grid_groups, [[maybe_unused]] float limit, const GroupedResidual* residual = nullptr) {
     if (cap_groups <= 0 || cap_entries <= 0) return;
     if (L.n_ff % 32 != 0) { basalt::log::error("basalt", "native_expert_grouped: n_ff %lld", (long long) L.n_ff); std::exit(1); }
     cudaStream_t s = (cudaStream_t) stream;
@@ -3299,7 +3299,8 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     }
     check("native_expert_grouped/gu");
     const long long nh = (long long) cap_entries * L.n_ff;
-    const bool sw_v1 = v1;
+    if (residual) residual->gate_up(residual->ctx, gate, up);
+    const bool sw_v1 = v1 || residual;
     if constexpr (CLAMP) {
         swiglu_clamp_q8_1_entries_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(
             gate, up, grp_start, n_groups, (int) L.n_ff, limit, hq);
@@ -3322,6 +3323,7 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
         default: basalt::log::error("basalt", "native_expert_grouped: down type %d", L.d_type); std::exit(1);
     }
     check("native_expert_grouped/down");
+    if (residual) residual->down(residual->ctx, h, out);
 }
 
 }  // namespace
@@ -3329,13 +3331,13 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
 void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
-                           int64_t grid_groups) {
+                           int64_t grid_groups, const GroupedResidual* residual) {
     if (L.swiglu_limit > 0.0f)
         grouped_impl<true>(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries, x_q8_1, scratch,
                            out, stream, grid_groups, L.swiglu_limit);
     else
         grouped_impl<false>(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries, x_q8_1, scratch,
-                            out, stream, grid_groups, 0.0f);
+                            out, stream, grid_groups, 0.0f, residual);
 }
 
 void native_expert_grouped_clamped(const NativeExpertLayout& L, float swiglu_limit, const unsigned long long* grp_ptr,

@@ -1507,6 +1507,10 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
 };
 
 const struct ggml_type_traits* ggml_get_type_traits(enum ggml_type type) {
+    return basalt_ggml_get_type_traits(type);
+}
+
+const struct ggml_type_traits* basalt_ggml_get_type_traits(enum ggml_type type) {
     if ((int) type < 0 || (int) type >= GGML_TYPE_COUNT || type_traits[type].type_name == NULL) return NULL;
     return &type_traits[type];
 }

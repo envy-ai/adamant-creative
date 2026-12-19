@@ -1,4 +1,5 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/models/qwen4exp/lora.hpp"
 #include "context.hpp"
 
 namespace basalt::models::qwen4exp::generate {
@@ -71,6 +72,8 @@ int sources(Context& context) {
         basalt::log::info("basalt generate", "loaded %.2f GiB at %.2f GiB/s",
                      (double) basalt::kernels::cpu::expert_layout().total / (1024.0 * 1024 * 1024),
                      arena_src.load_gib_per_second());
+        if (auto* a = qfn_lora::current; a && a->merge_requested && !a->merge_experts(arena_src, err))
+            return fatal_start_error(err);
         srcp = &arena_src;
     }
     // the pool is built once the start-up picks are known (below, with the resident RAM plan)

@@ -124,6 +124,20 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
         o.cvec_extract = ControlVectorFiles{args.next(a.c_str()), args.next(a.c_str()), args.next(a.c_str())};
         o.generates = false;
     }
+    else if (a == "--lora") {
+        if (!o.lora.empty()) { basalt::log::error("basalt", "only one --lora is supported"); code = 2; return true; }
+        o.lora = args.next("--lora");
+    }
+    else if (a == "--lora-merge") o.lora_merge = true;
+    else if (a == "--lora-scale") {
+        const char* value = args.next("--lora-scale");
+        char* end = nullptr;
+        o.lora_scale = std::strtof(value, &end);
+        o.lora_scale_given = true;
+        if (end == value || *end || !std::isfinite(2.0f * o.lora_scale)) {
+            basalt::log::error("basalt", "invalid --lora-scale"); code = 2; return true;
+        }
+    }
     else if (a == "--control-vector") {
         if (o.tandem_vector) { basalt::log::error("basalt", "control vectors cannot be combined with --tandem-vector"); code = 2; return true; }
         o.cvec_files.push_back({args.next("--control-vector"), 1.0f});

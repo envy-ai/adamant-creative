@@ -9,6 +9,7 @@
 每个模型一页，说明它以什么精度计算、每种舍入要付出多少代价。方法是共用的。
 
 - [Qwen3.8-Flash-Next](qwen38-flash-next.md)：各阶段、prefill、实测成本、起草与有损标志。
+- [Flash-Next LoRA](lora.md) 说明批量提示词处理和内存合并的精度代价。
 - [Qwen4-35B-A3B](qwen4-35b-a3b.md) 的转换和推理格式。
 - [Qwen3.5 MoE](qwen35moe.md) 的 GGUF 打包、运行时与视觉支持。
 - [质量如何测量](quality.md)：门槛、BF16 参考基准、贪心一致性与复现命令。

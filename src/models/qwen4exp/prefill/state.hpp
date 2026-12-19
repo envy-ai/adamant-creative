@@ -42,6 +42,9 @@ struct Prefill::Impl {
     float* mixed = nullptr;
     uint16_t *mixed_bf = nullptr, *mixed_h = nullptr;
     float* bo = nullptr;
+    // Active adapter's separate FP32 rank-8 workspace and grouped expert IDs.
+    float* lora_tmp = nullptr;
+    int32_t* lora_ids = nullptr;
     // GDN
     float *qkv = nullptr, *z = nullptr, *ab = nullptr, *gate = nullptr, *beta = nullptr, *hbuf = nullptr, *y = nullptr;
     uint16_t* y_h = nullptr;

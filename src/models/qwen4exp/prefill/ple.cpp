@@ -113,6 +113,11 @@ bool Prefill::Run::Chunk::ple_layer(int64_t l) {
                 to_bf16(emb, e16, nb * N, m.cs);
             }
             m.gemm.bf16(e16, pw.value_bf16, val, nb, N, N);
+            if (qfn_lora::active()) {
+                const auto& a = qfn_lora::current->layers[l];
+                lora_add(a.ple_key, emb, key, nb, m.lora_tmp, m.cs);
+                lora_add(a.ple_value, emb, val, nb, m.lora_tmp, m.cs);
+            }
             try {
                 basalt::kernels::native_ple_postops_batch(key, m.R + s0 * D, val, ss.ple.hist, pw, qn, gated,
                                                           gate, (int) nb, m.cs);
