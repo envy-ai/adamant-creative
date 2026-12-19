@@ -71,11 +71,11 @@ __global__ void __launch_bounds__(kThreads) replicate_kernel(const float* __rest
 
 __global__ void __launch_bounds__(kThreads) read_norm_kernel(const float* __restrict__ streams, const float* __restrict__ logit,
                                                               const float* __restrict__ w, float eps, int width,
-                                                              float* __restrict__ out) {
+                                                              float* __restrict__ out, bool direct) {
     const int r = blockIdx.x;
     float f[kStreams];
 #pragma unroll
-    for (int s = 0; s < kStreams; ++s) f[s] = sigmoidf(logit[s]);
+    for (int s = 0; s < kStreams; ++s) f[s] = direct ? logit[s] : sigmoidf(logit[s]);
     const float* x = streams + (size_t) r * kStreams * width;
     float* o = out + (size_t) r * width;
     float ss = 0.f;
@@ -92,20 +92,33 @@ __global__ void __launch_bounds__(kThreads) read_norm_kernel(const float* __rest
 
 __global__ void __launch_bounds__(kThreads) write_kernel(float* __restrict__ streams, const float* __restrict__ update,
                                                           const float* __restrict__ wl, const float* __restrict__ rl,
-                                                          float max_forget, int width) {
+                                                          float max_forget, int width, bool direct) {
     const int r = blockIdx.x;
     float wr[kStreams], ret[kStreams];
 #pragma unroll
     for (int s = 0; s < kStreams; ++s) {
-        wr[s] = 2.0f * sigmoidf(wl[s]);
+        wr[s] = direct ? wl[s] : 2.0f * sigmoidf(wl[s]);
         ret[s] = 1.0f - max_forget * sigmoidf(-rl[s]);
     }
     float* x = streams + (size_t) r * kStreams * width;
     const float* u = update + (size_t) r * width;
     for (int i = threadIdx.x; i < width; i += kThreads) {
         const float v = u[i];
+        if (direct) {
+            float prev[kStreams];
 #pragma unroll
-        for (int s = 0; s < kStreams; ++s) x[(size_t) s * width + i] = x[(size_t) s * width + i] * ret[s] + v * wr[s];
+            for (int s = 0; s < kStreams; ++s) prev[s] = x[(size_t) s * width + i];
+#pragma unroll
+            for (int s = 0; s < kStreams; ++s) {
+                float mixed = 0.f;
+#pragma unroll
+                for (int j = 0; j < kStreams; ++j) mixed += rl[s * kStreams + j] * prev[j];
+                x[(size_t) s * width + i] = mixed + v * wr[s];
+            }
+        } else {
+#pragma unroll
+            for (int s = 0; s < kStreams; ++s) x[(size_t) s * width + i] = x[(size_t) s * width + i] * ret[s] + v * wr[s];
+        }
     }
 }
 
@@ -195,7 +208,7 @@ __global__ void __launch_bounds__(kScanWarps * 32) gdp_scan_kernel(const float* 
                                                                    int64_t ld_ab, const float* __restrict__ a_log,
                                                                    const float* __restrict__ dt_bias, const float* state,
                                                                    float* state_out, int rows, int heads, int n,
-                                                                   float* __restrict__ out) {
+                                                                   float* __restrict__ out, bool step_major) {
     const int lane = threadIdx.x & 31;
     const int gw = blockIdx.x * kScanWarps + (threadIdx.x >> 5);   // head * kGdpV + v
     if (gw >= heads * kGdpV) return;
@@ -206,7 +219,7 @@ __global__ void __launch_bounds__(kScanWarps * 32) gdp_scan_kernel(const float* 
     float s[4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) s[i] = srow[lane + 32 * i];
-    const float A = expf(a_log[h]), dtb = dt_bias[h];
+    const float A = step_major ? -a_log[h] : expf(a_log[h]), dtb = dt_bias[h];
     const float qscale = 1.0f / sqrtf((float) kGdpK);
     for (int r = 0; r < rows; ++r) {
         const float* cr = conv + (size_t) r * cols;
@@ -215,7 +228,8 @@ __global__ void __launch_bounds__(kScanWarps * 32) gdp_scan_kernel(const float* 
 #pragma unroll
         for (int i = 0; i < 4; ++i) s[i] *= decay;
         for (int j = 0; j < n; ++j) {
-            const float* kr = cr + qc + ((size_t) h * n + j) * kGdpK;
+            const int step = step_major ? j * heads + h : h * n + j;
+            const float* kr = cr + qc + (size_t) step * kGdpK;
             float k[4], kk = 0.f;
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
@@ -230,8 +244,8 @@ __global__ void __launch_bounds__(kScanWarps * 32) gdp_scan_kernel(const float* 
                 sk += s[i] * k[i];
             }
             sk = warp_sum(sk);
-            const float vj = cr[qc + kc + ((size_t) h * n + j) * kGdpV + v];
-            const float beta = 1.0f / (1.0f + expf(-abr[heads + h * n + j]));
+            const float vj = cr[qc + kc + (size_t) step * kGdpV + v];
+            const float beta = 1.0f / (1.0f + expf(-abr[heads + step]));
             const float d = beta * (vj - sk);
 #pragma unroll
             for (int i = 0; i < 4; ++i) s[i] += d * k[i];
@@ -298,16 +312,16 @@ void replicate_streams(const float* x, int rows, int width, float* streams, void
 }
 
 void read_norm(const float* streams, const float* logit, const float* w, float eps, int rows, int width, float* out,
-               void* stream) {
+               void* stream, bool direct) {
     if (rows <= 0) return;
-    read_norm_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(streams, logit, w, eps, width, out);
+    read_norm_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(streams, logit, w, eps, width, out, direct);
     check("read_norm");
 }
 
 void write_streams(float* streams, const float* update, const float* write, const float* retain, float max_forget,
-                   int rows, int width, void* stream) {
+                   int rows, int width, void* stream, bool direct) {
     if (rows <= 0) return;
-    write_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(streams, update, write, retain, max_forget, width);
+    write_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(streams, update, write, retain, max_forget, width, direct);
     check("write_streams");
 }
 
@@ -362,7 +376,7 @@ void gdp_scan(const float* conv, const float* ab, int64_t ld_ab, const float* a_
     if (s.n < 1 || s.n > kGdpMaxN) throw std::runtime_error("mistral5 gdp_scan: 1 to 4 Householder steps");
     const int warps = s.heads * kGdpV;
     gdp_scan_kernel<<<(unsigned) ((warps + kScanWarps - 1) / kScanWarps), kScanWarps * 32, 0, (cudaStream_t) stream>>>(
-        conv, ab, ld_ab, a_log, dt_bias, state, state_out, rows, s.heads, s.n, out);
+        conv, ab, ld_ab, a_log, dt_bias, state, state_out, rows, s.heads, s.n, out, s.step_major);
     check("gdp_scan");
 }
 

@@ -102,6 +102,7 @@ private:
     void stage(Work& w, const int32_t* tokens, int rows, int64_t pos0);
     bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err);
     bool check(std::string& err);
+    void gather_embedding(const int32_t* tokens, int rows, float* out);
     void projection(Work& w, const Projection& m, const float* x, int rows, float* y);
     void body(Work& w, int rows, int head, int64_t keys, bool window);
     void gdp(Work& w, const BlockWeights& b, int rows, bool window);

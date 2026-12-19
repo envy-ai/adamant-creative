@@ -1,4 +1,4 @@
-// A loaded Mistral 5 pack: native MXFP8 and BF16 dense weights on the main card, mapped token embeddings,
+// A loaded Mistral 5 pack: dense weights in their stored format on the main card, mapped token embeddings,
 // and MXFP4 routed experts in the device cache or mapped RAM.
 #pragma once
 
@@ -21,25 +21,27 @@ constexpr int kChunk = 1024;
 /// MTP drafts after an anchor at most (the pack's depth caps it).
 constexpr int kMaxDrafts = 3;
 
-/// A native MXFP8 or BF16 matrix [rows][K] on the card.
+enum WeightType : int { F32 = 0, Q8_0 = 8, Q6_K = 14, BF16 = 30, MXFP8 = 46 };
+
+/// A matrix [rows][K] on the card, in its stored weight format.
 struct Projection {
     const uint8_t* w = nullptr;
     int64_t rows = 0, K = 0;
-    bool bf16 = false;
+    int type = BF16;
 };
 /// A BF16 matrix [rows][K] on the card.
 struct Bf16 {
     const uint16_t* w = nullptr;
     int64_t rows = 0, K = 0;
 };
-/// A block's port on the residual streams: its read logits, its write logits and its retention logits (kStreams each).
+/// Residual stream coefficients: checkpoint logits or GGUF read, write and mixing weights.
 struct Ports {
     const float *read = nullptr, *write = nullptr, *retain = nullptr;
 };
 
 struct SdsaWeights {
     Projection qkv, out, idx_q;
-    Bf16 idx_kw;   ///< the indexer's key projection (kIdxDim rows), its head weights, zero rows to a multiple of 16
+    Projection idx_kw;   ///< the indexer's key projection (kIdxDim rows), its head weights, zero rows to a multiple of 16
     const float *q_norm = nullptr, *q_norm_b = nullptr, *k_norm = nullptr, *k_norm_b = nullptr;
 };
 struct GdpWeights {
@@ -50,7 +52,7 @@ struct GdpWeights {
 struct MoeWeights {
     int layer = -1;   ///< the experts' layer (the tier's index)
     const float *read = nullptr, *norm = nullptr, *bias = nullptr, *lat_norm = nullptr;
-    Bf16 router, lat_down, lat_up;
+    Projection router, lat_down, lat_up;
     Projection sh_up, sh_down;
 };
 struct BlockWeights {
@@ -87,8 +89,10 @@ public:
     const Geometry& geo() const { return pack_.geo; }
     const std::vector<BlockWeights>& blocks() const { return blocks_; }
     const MtpWeights* mtp() const { return mtp_ ? &mtp_w_ : nullptr; }
-    const uint16_t* embedding() const { return embd_dev_; }
-    const uint16_t* embedding_host() const { return embd_host_; }   ///< null when the table is in VRAM
+    const void* embedding() const { return embd_dev_; }
+    const void* embedding_host() const { return embd_host_; }   ///< null when the table is in VRAM
+    int embedding_type() const { return embd_type_; }
+    size_t embedding_row_bytes() const { return embd_row_bytes_; }
     const Projection& head() const { return head_; }
     const float* readout() const { return readout_; }
     const float* output_norm() const { return output_norm_; }
@@ -117,8 +121,10 @@ private:
     bool mtp_ = false;
     int drafts_ = 0;
     std::vector<void*> dev_;
-    uint16_t* embd_host_ = nullptr;
-    uint16_t* embd_dev_ = nullptr;
+    void* embd_host_ = nullptr;
+    void* embd_dev_ = nullptr;
+    int embd_type_ = BF16;
+    size_t embd_row_bytes_ = 0;
     Projection head_;
     float *readout_ = nullptr, *output_norm_ = nullptr;
     uint64_t weight_bytes_ = 0;

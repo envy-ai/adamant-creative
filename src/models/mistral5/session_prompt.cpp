@@ -51,9 +51,9 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
     std::vector<uint16_t> raw((size_t) E);
     for (int t = 0; t < 2; ++t) {
         const int64_t id = t == 0 ? g_.img_break : g_.img_end;
-        if (const uint16_t* h = m_.embedding_host()) {
+        if (const auto* h = static_cast<const uint16_t*>(m_.embedding_host())) {
             std::copy(h + (size_t) id * E, h + (size_t) (id + 1) * E, raw.begin());
-        } else if (cudaMemcpy(raw.data(), m_.embedding() + (size_t) id * E, (size_t) E * 2, cudaMemcpyDeviceToHost) !=
+        } else if (cudaMemcpy(raw.data(), static_cast<const uint16_t*>(m_.embedding()) + (size_t) id * E, (size_t) E * 2, cudaMemcpyDeviceToHost) !=
                    cudaSuccess) {
             return {model::Status::Error, "mistral5: reading the image tokens' embeddings failed"};
         }

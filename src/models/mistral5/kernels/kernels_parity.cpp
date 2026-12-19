@@ -10,6 +10,7 @@
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/mxfp4_experts.hpp"
 #include "basalt/kernels/f16_bits.hpp"
+#include "basalt/kernels/bf16_gemv.hpp"
 
 #include <cuda_runtime.h>
 
@@ -127,6 +128,39 @@ void test_residual() {
                 rs[at] = st[at] * (1 - mf * sig(-rl[s])) + 2 * sig(wl[s]) * up[(size_t) r * W + i];
             }
     expect(rel_err(host(d_st, rs.size()), rs, 1e-2) < 1e-5, "write_streams");
+
+    // The GGUF carries the actual read/write coefficients and a full stream-mixing matrix.
+    auto mix = rnd(kStreams * kStreams, -1, 1, 61);
+    float* d_mix = dev(mix);
+    cudaMemcpy(d_st, st.data(), st.size() * sizeof(float), cudaMemcpyHostToDevice);
+    read_norm(d_st, d_lg, d_w, eps, R, W, d_out, nullptr, true);
+    for (int r = 0; r < R; ++r) {
+        double ss = 0;
+        for (int i = 0; i < W; ++i) {
+            double v = 0;
+            for (int s = 0; s < kStreams; ++s) v += (double) lg[s] * st[((size_t) r * kStreams + s) * W + i];
+            ref[(size_t) r * W + i] = v;
+            ss += v * v;
+        }
+        const double inv = 1.0 / std::sqrt(ss / W + eps);
+        for (int i = 0; i < W; ++i) ref[(size_t) r * W + i] *= inv * w[i];
+    }
+    expect(rel_err(host(d_out, ref.size()), ref, 1e-2) < 1e-4, "GGUF read_norm");
+    write_streams(d_st, d_up, d_wl, d_mix, mf, R, W, nullptr, true);
+    for (int r = 0; r < R; ++r)
+        for (int s = 0; s < kStreams; ++s)
+            for (int i = 0; i < W; ++i) {
+                double v = (double) wl[s] * up[(size_t) r * W + i];
+                for (int j = 0; j < kStreams; ++j)
+                    v += (double) mix[s * kStreams + j] * st[((size_t) r * kStreams + j) * W + i];
+                rs[((size_t) r * kStreams + s) * W + i] = v;
+            }
+    expect(rel_err(host(d_st, rs.size()), rs, 1e-2) < 1e-4, "GGUF write_streams");
+    std::printf("bench GGUF residual read %dx%d: %.2f us (power limit: supply at run)\n", R, W,
+                time_us([&] { read_norm(d_st, d_lg, d_w, eps, R, W, d_out, nullptr, true); }));
+    std::printf("bench GGUF residual write %dx%d: %.2f us (power limit: supply at run)\n", R, W,
+                time_us([&] { write_streams(d_st, d_up, d_wl, d_mix, mf, R, W, nullptr, true); }));
+    cudaFree(d_mix);
 
     // relu2
     auto x = rnd(4096, -30, 30, 7);
@@ -255,6 +289,34 @@ void test_gdp() {
     expect(host(d_o1, oref.size()) == out, "gdp_scan row by row is bitwise the call");
     expect(host(d_S1, S.size()) == host(d_S, S.size()), "gdp_scan state row by row is bitwise the call");
 
+    // The same recurrence with the GGUF's signed A and step-major K/V/beta, compared with the host oracle above.
+    auto step_conv = conv, step_ab = ab, signed_a = alog;
+    for (float& a : signed_a) a = -std::exp(a);
+    for (int r = 0; r < R; ++r) {
+        const size_t base = (size_t) r * C, ab_base = (size_t) r * ABW;
+        for (int h = 0; h < H; ++h)
+            for (int j = 0; j < N; ++j) {
+                const int src = h * N + j, dst = j * H + h;
+                std::copy_n(conv.data() + base + qc + src * kGdpK, kGdpK,
+                            step_conv.data() + base + qc + dst * kGdpK);
+                std::copy_n(conv.data() + base + qc + kc + src * kGdpV, kGdpV,
+                            step_conv.data() + base + qc + kc + dst * kGdpV);
+                step_ab[ab_base + H + dst] = ab[ab_base + H + src];
+            }
+    }
+    auto* d_step_conv = dev(step_conv);
+    auto* d_step_ab = dev(step_ab);
+    auto* d_signed_a = dev(signed_a);
+    cudaMemcpy(d_S1, S0.data(), S0.size() * sizeof(float), cudaMemcpyHostToDevice);
+    s.step_major = true;
+    gdp_scan(d_step_conv, d_step_ab, ABW, d_signed_a, d_dt, d_S1, d_S1, R, s, d_o1, nullptr);
+    expect(rel_err(host(d_o1, oref.size()), oref, 1e-2) < 1e-3, "GGUF gdp_scan output");
+    expect(rel_err(host(d_S1, S.size()), S, 1e-2) < 1e-3, "GGUF gdp_scan state");
+    s.step_major = false;
+    cudaFree(d_step_conv);
+    cudaFree(d_step_ab);
+    cudaFree(d_signed_a);
+
     // the gated group norm
     auto gate = rnd((size_t) R * ld, -2, 2, 28), gw = rnd((size_t) H * kGdpV, 0.5f, 1.5f, 29);
     float *d_g = dev(gate), *d_gw = dev(gw), *d_y = zeros<float>(oref.size());
@@ -279,6 +341,11 @@ void test_gdp() {
     float *b_al = dev(rnd(full.heads, -1, 1, 32)), *b_dt = dev(rnd(full.heads, -1, 1, 33));
     float *b_S = zeros<float>((size_t) full.heads * kGdpV * kGdpK), *b_o = zeros<float>((size_t) RB * full.heads * kGdpV);
     std::printf("bench gdp_scan 2048 rows x 24 heads: %.0f us\n",
+                time_us([&] { gdp_scan(b_conv, b_ab, AB, b_al, b_dt, b_S, b_S, RB, full, b_o, nullptr); }, 5));
+    full.step_major = true;
+    auto signed_full = rnd(full.heads, -2, -0.1f, 34);
+    cudaMemcpy(b_al, signed_full.data(), signed_full.size() * sizeof(float), cudaMemcpyHostToDevice);
+    std::printf("bench GGUF gdp_scan 2048 rows x 24 heads: %.0f us (power limit: supply at run)\n",
                 time_us([&] { gdp_scan(b_conv, b_ab, AB, b_al, b_dt, b_S, b_S, RB, full, b_o, nullptr); }, 5));
     for (void* p : {(void*) d_proj, (void*) d_w, (void*) d_st0, (void*) d_ab, (void*) d_al, (void*) d_dt, (void*) d_conv,
                     (void*) d_S, (void*) d_out, (void*) d_S1, (void*) d_o1, (void*) d_g, (void*) d_gw, (void*) d_y,
@@ -526,6 +593,41 @@ float q8_value(const std::vector<uint8_t>& raw, size_t i) {
     return basalt::kernels::f32_from_f16(scale) * (int8_t) b[4 + i % 32];
 }
 
+void test_fp32_projection(int width, int height, int rows) {
+    namespace k = basalt::kernels;
+    auto w = rnd((size_t) width * height, -1, 1, 101);
+    auto x = rnd((size_t) width * rows, -1, 1, 102);
+    float *d_w = dev(w), *d_x = dev(x), *d_y = zeros<float>((size_t) rows * height);
+    std::vector<double> ref((size_t) rows * height);
+    for (int r = 0; r < rows; ++r)
+        for (int h = 0; h < height; ++h)
+            for (int i = 0; i < width; ++i)
+                ref[(size_t) r * height + h] += (double) w[(size_t) h * width + i] * x[(size_t) r * width + i];
+    auto run = [&] { k::f32_gemv_mmvf_cols(d_x, d_w, d_y, width, height, rows, nullptr); };
+    run();
+    const auto got = host(d_y, ref.size());
+    expect(rel_err(got, ref, 1.0) < 2e-4, "FP32 projection CPU parity");
+    for (int r = 0; r < rows; ++r)
+        k::f32_gemv_mmvf_cols(d_x + (size_t) r * width, d_w, d_y + (size_t) r * height, width, height, 1, nullptr);
+    expect(host(d_y, ref.size()) == got, "FP32 projection window identity");
+    std::vector<uint16_t> bf(w.size());
+    for (size_t i = 0; i < w.size(); ++i) {
+        uint32_t bits;
+        std::memcpy(&bits, &w[i], sizeof(bits));
+        bf[i] = (uint16_t) (bits >> 16);
+        w[i] = bf16(bf[i]);
+    }
+    auto* d_bf = dev(bf);
+    cudaMemcpy(d_w, w.data(), w.size() * sizeof(float), cudaMemcpyHostToDevice);
+    run();
+    const auto widened = host(d_y, ref.size());
+    k::bf16_gemv_fp32_mmvf_cols(d_x, d_bf, d_y, width, height, rows, nullptr);
+    expect(host(d_y, ref.size()) == widened, "FP32 projection exactly widened BF16 parity");
+    std::printf("bench FP32 projection %dx%d, %d rows: %.2f us (power limit: supply at run)\n",
+                height, width, rows, time_us(run));
+    cudaFree(d_w); cudaFree(d_x); cudaFree(d_y); cudaFree(d_bf);
+}
+
 void test_mx8(int width, int height) {
     namespace k = basalt::kernels;
     std::mt19937 rng(41);
@@ -625,6 +727,9 @@ int main() {
         return 1;
     }
     try {
+        test_fp32_projection(256, 48, 3);
+        test_fp32_projection(3072, 512, 9);
+        test_fp32_projection(3072, 144, 9);
         test_mx8(128, 16);
         test_mx8(3072, 4608);
         test_mx4(256, 256, 2);

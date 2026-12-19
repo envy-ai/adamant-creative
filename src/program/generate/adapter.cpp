@@ -42,6 +42,8 @@ std::string profile_key(const basalt::core::Json& meta) {
     const basalt::core::Json* kv = meta.get("gguf_kv");
     const basalt::core::Json* arch = kv ? kv->get("general.architecture") : nullptr;
     if (arch == nullptr || !arch->is_string() || arch->s.empty()) return {};
+    const basalt::core::Json* gguf_layout = kv->get("mistral5.gguf_layout");
+    if (arch->s == "mistral5" && gguf_layout && gguf_layout->is_number() && gguf_layout->num() == 1) return {};
     const basalt::core::Json* nl = kv->get(arch->s + ".block_count");
     const basalt::core::Json* ne = kv->get(arch->s + ".expert_count");
     if (nl == nullptr || ne == nullptr || nl->type != T::Int || ne->type != T::Int || nl->neg || ne->neg) return {};

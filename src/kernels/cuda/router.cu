@@ -120,6 +120,14 @@ __global__ void router_select_kernel(const float* __restrict__ logits, const flo
 
 } // namespace
 
+void router_select(const float* logits, const float* bias, int rows, int experts, int k, float scale,
+                   int32_t* ids, float* weights, void* stream) {
+    if (experts <= 0 || experts % 32 || experts > kMaxExpert || k < 1 || k > 16 || k > experts)
+        throw std::invalid_argument("router: unsupported geometry");
+    router_select_kernel<<<rows, experts, 0, static_cast<cudaStream_t>(stream)>>>(logits, bias, experts, k, scale, ids, weights);
+    if (cudaGetLastError() != cudaSuccess) throw std::runtime_error("router selection failed");
+}
+
 void router_bf16(const float* x, const uint16_t* gate, const float* bias, int rows, int experts, int width,
                  int k, float scale, float* logits, int32_t* ids, float* weights, void* stream) {
     if (experts <= 0 || experts % 32 || experts > kMaxExpert || k < 1 || k > 16 || k > experts)
@@ -129,8 +137,7 @@ void router_bf16(const float* x, const uint16_t* gate, const float* bias, int ro
                                  logits + (size_t) row * experts, experts, width, experts,
                                  std::min(8, rows - row), stream);
     }
-    router_select_kernel<<<rows, experts, 0, static_cast<cudaStream_t>(stream)>>>(logits, bias, experts, k, scale, ids, weights);
-    if (cudaGetLastError() != cudaSuccess) throw std::runtime_error("router selection failed");
+    router_select(logits, bias, rows, experts, k, scale, ids, weights, stream);
 }
 
 } // namespace basalt::kernels

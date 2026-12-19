@@ -32,12 +32,12 @@ void embed_streams(const uint16_t* table, const int32_t* tokens, int rows, int w
 void embed_rows(const uint16_t* table, const int32_t* tokens, int rows, int width, float* out, void* stream);
 /// streams[r][s] = x[r] for every stream s.
 void replicate_streams(const float* x, int rows, int width, float* streams, void* stream);
-/// out[r] = rms(sum_s sigmoid(logit[s]) streams[r][s]) * w: a block's read of the streams through its norm.
+/// RMS-normalized read of the streams. With direct=true the coefficients are already activated.
 void read_norm(const float* streams, const float* logit, const float* w, float eps, int rows, int width, float* out,
-               void* stream);
-/// streams[r][s] = streams[r][s] * (1 - max_forget sigmoid(-retain[s])) + 2 sigmoid(write[s]) update[r].
+               void* stream, bool direct = false);
+/// Writes the update with learned retention. With direct=true, retain is a [kStreams][kStreams] mixing matrix.
 void write_streams(float* streams, const float* update, const float* write, const float* retain, float max_forget,
-                   int rows, int width, void* stream);
+                   int rows, int width, void* stream, bool direct = false);
 
 // ---- glue -------------------------------------------------------------------------------------------------------------
 
@@ -60,6 +60,7 @@ constexpr int kMoePairs = kRows * 16;
 struct GdpShape {
     int heads = 24, n = 3;    ///< heads, Householder steps a token
     int conv = 4;             ///< the causal convolution's taps
+    bool step_major = false;  ///< GGUF stores step-major K/V/beta and the signed decay directly.
     int q_cols() const { return heads * kGdpK; }
     int k_cols() const { return heads * n * kGdpK; }
     int v_cols() const { return heads * n * kGdpV; }
@@ -79,7 +80,7 @@ void gdp_conv_commit(const float* in, int64_t ld, int64_t in_stride, float* stat
 /// into `state_out` (it may be `state`): each row decays the state by exp(-exp(a_log) softplus(ab[r][h] + dt_bias)), then
 /// for each step j moves it toward v_j along the L2-normed k_j by sigmoid(ab[r][heads + h * n + j]); the row's output is
 /// state . normed q / sqrt(kGdpK) into out [rows][heads][kGdpV] (null: none). conv is gdp_conv's output; ab rows `ld_ab`
-/// apart.
+/// apart. With step_major, K/V/beta are step-major and a_log holds the signed decay coefficient.
 void gdp_scan(const float* conv, const float* ab, int64_t ld_ab, const float* a_log, const float* dt_bias,
               const float* state, float* state_out, int rows, const GdpShape& s, float* out, void* stream);
 /// y[r][h] = rms(x[r][h] * silu(gate[r][h])) * w[h] per head of kGdpV values (the gated group norm, eps); gate rows `ld`

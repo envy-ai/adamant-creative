@@ -36,6 +36,7 @@ struct Geometry {
     GdpShape gdp;
     // the wide residual
     float max_forget = 0.1f;
+    bool direct_residual = false;
     // MoE
     int n_expert = 0, n_used = 0, n_ff_exp = 0, n_latent = 0, n_moe = 0;
     float routed_scale = 1.f, clamp = 16.f;

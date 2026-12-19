@@ -18,11 +18,17 @@ namespace {
 
 constexpr uint64_t kGiB = 1ull << 30;
 constexpr uint64_t kMiB = 1ull << 20;
-constexpr int kTypeF32 = 0;
-constexpr int kTypeBF16 = 30;
-constexpr int kTypeMxfp8 = 46;
-
-uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t) (K / 128) * 132; }
+uint64_t matrix_bytes(int type, int64_t rows, int64_t K) {
+    if (rows <= 0 || K <= 0 || K % 2) return 0;
+    switch (type) {
+    case F32: return (uint64_t) rows * K * 4;
+    case BF16: return (uint64_t) rows * K * 2;
+    case MXFP8: return K % 128 == 0 && rows % 16 == 0 ? (uint64_t) rows * (K / 128) * 132 : 0;
+    case Q8_0: return K % 32 == 0 ? (uint64_t) rows * (K / 32) * 34 : 0;
+    case Q6_K: return K % 256 == 0 ? (uint64_t) rows * (K / 256) * 210 : 0;
+    default: return 0;
+    }
+}
 
 }  // namespace
 
@@ -47,7 +53,7 @@ void* Mistral5Model::device_buf(uint64_t bytes) {
 
 float* Mistral5Model::small(const std::string& name, uint64_t floats, core::DirectUploader& reads, std::string& err) {
     const TensorRef* t = pack_.find(name);
-    if (!t || t->type != kTypeF32 || t->bytes != floats * 4) {
+    if (!t || t->type != F32 || t->bytes != floats * 4) {
         err = name + (t ? " is not F32 of " + std::to_string(floats) + " values" : " is missing");
         return nullptr;
     }
@@ -64,11 +70,10 @@ float* Mistral5Model::small(const std::string& name, uint64_t floats, core::Dire
 bool Mistral5Model::projection(const std::string& name, int64_t rows, int64_t K, core::DirectUploader& reads, Projection& m,
                         std::string& err) {
     const TensorRef* t = pack_.find(name);
-    const bool bf16 = t && t->type == kTypeBF16;
-    const bool mx = t && t->type == kTypeMxfp8 && K % 128 == 0 && rows % 16 == 0;
-    if (!t || rows <= 0 || K <= 0 || K % 2 || !(bf16 || mx) ||
-        t->shape != std::vector<uint64_t>{(uint64_t) K, (uint64_t) rows} || t->bytes != (bf16 ? (uint64_t) rows * K * 2 : mx8_bytes(rows, K))) {
-        err = name + (t ? " is not native BF16 or MXFP8 of the expected shape" : " is missing");
+    const uint64_t bytes = t ? matrix_bytes(t->type, rows, K) : 0;
+    if (!t || !bytes ||
+        t->shape != std::vector<uint64_t>{(uint64_t) K, (uint64_t) rows} || t->bytes != bytes) {
+        err = name + (t ? " has an unsupported weight format or shape" : " is missing");
         return false;
     }
     void* p = device_buf(t->bytes);
@@ -78,7 +83,7 @@ bool Mistral5Model::projection(const std::string& name, int64_t rows, int64_t K,
     }
     if (!reads.upload(pack_.file.path(), t->offset, t->bytes, p, err)) return {};
     core::progress_beat();
-    m = {static_cast<const uint8_t*>(p), rows, K, bf16};
+    m = {static_cast<const uint8_t*>(p), rows, K, t->type};
     weight_bytes_ += t->bytes;
     return true;
 }
@@ -86,7 +91,7 @@ bool Mistral5Model::projection(const std::string& name, int64_t rows, int64_t K,
 bool Mistral5Model::bf16(const std::string& name, int64_t rows, int64_t K, core::DirectUploader& reads, Bf16& m,
                          std::string& err) {
     const TensorRef* t = pack_.find(name);
-    if (!t || t->type != kTypeBF16 || t->shape != std::vector<uint64_t>{(uint64_t) K, (uint64_t) rows} ||
+    if (!t || t->type != BF16 || t->shape != std::vector<uint64_t>{(uint64_t) K, (uint64_t) rows} ||
         t->bytes != (uint64_t) rows * K * 2) {
         err = name + (t ? " is not BF16 [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
         return false;
@@ -106,7 +111,7 @@ bool Mistral5Model::bf16(const std::string& name, int64_t rows, int64_t K, core:
 bool Mistral5Model::ports(const std::string& b, const char* port, core::DirectUploader& reads, Ports& p, std::string& err) {
     const std::string n = b + port;
     return (p.read = small(n + "_read", kStreams, reads, err)) && (p.write = small(n + "_write", kStreams, reads, err)) &&
-           (p.retain = small(n + "_retain", kStreams, reads, err));
+           (p.retain = small(n + "_retain", pack_.geo.direct_residual ? kStreams * kStreams : kStreams, reads, err));
 }
 
 bool Mistral5Model::sdsa(const std::string& b, core::DirectUploader& reads, SdsaWeights& w, std::string& err) {
@@ -115,7 +120,7 @@ bool Mistral5Model::sdsa(const std::string& b, core::DirectUploader& reads, Sdsa
     const int64_t kw_rows = ((int64_t) g.idx_dim + g.idx_heads + 15) / 16 * 16;
     return projection(b + "attn_qkv", qd + 2 * g.head_dim, E, reads, w.qkv, err) && projection(b + "attn_out", E, qd, reads, w.out, err) &&
            projection(b + "idx_q", (int64_t) g.idx_heads * g.idx_dim, E, reads, w.idx_q, err) &&
-           bf16(b + "idx_kw", kw_rows, E, reads, w.idx_kw, err) &&
+           projection(b + "idx_kw", kw_rows, E, reads, w.idx_kw, err) &&
            (w.q_norm = small(b + "idx_q_norm", (uint64_t) E, reads, err)) &&
            (w.q_norm_b = small(b + "idx_q_norm_b", (uint64_t) E, reads, err)) &&
            (w.k_norm = small(b + "idx_k_norm", (uint64_t) g.idx_dim, reads, err)) &&
@@ -130,8 +135,8 @@ bool Mistral5Model::moe(const std::string& b, int layer, core::DirectUploader& r
     return (w.norm = small(b + "moe_norm", (uint64_t) E, reads, err)) &&
            (w.bias = small(b + "moe_router_bias", (uint64_t) g.n_expert, reads, err)) &&
            (w.lat_norm = small(b + "moe_lat_norm", (uint64_t) LT, reads, err)) &&
-           bf16(b + "moe_router", g.n_expert, E, reads, w.router, err) &&
-           bf16(b + "moe_lat_down", LT, E, reads, w.lat_down, err) && bf16(b + "moe_lat_up", E, LT, reads, w.lat_up, err) &&
+           projection(b + "moe_router", g.n_expert, E, reads, w.router, err) &&
+           projection(b + "moe_lat_down", LT, E, reads, w.lat_down, err) && projection(b + "moe_lat_up", E, LT, reads, w.lat_up, err) &&
            projection(b + "shexp_up", sf, E, reads, w.sh_up, err) && projection(b + "shexp_down", E, sf, reads, w.sh_down, err);
 }
 
@@ -165,16 +170,20 @@ model::Result Mistral5Model::open(const model::LoadRequest& req) {
     core::DirectUploader reads;
     const int64_t E = g.n_embd, V = g.n_vocab;
 
-    // the token embedding: BF16 rows in mapped host memory, gathered by the card (in VRAM when host pinning fails)
+    // The card gathers the embedding rows from mapped host memory or VRAM.
     {
         const TensorRef* t = pack_.find("token_embd");
-        if (!t || t->type != kTypeBF16 || t->bytes != (uint64_t) V * E * 2) return fail("token_embd is not BF16 [n_vocab][n_embd]");
+        if (!t || (t->type != BF16 && t->type != Q8_0) || (g.vision && t->type != BF16) ||
+            t->shape != std::vector<uint64_t>{(uint64_t) E, (uint64_t) V} || t->bytes != matrix_bytes(t->type, V, E))
+            return fail("token_embd: unsupported format or shape");
+        embd_type_ = t->type;
+        embd_row_bytes_ = t->bytes / V;
         if (cudaHostAlloc(&embd_host_, t->bytes, cudaHostAllocMapped) == cudaSuccess) {
             if (cudaHostGetDevicePointer(&embd_dev_, embd_host_, 0) != cudaSuccess ||
                 !platform::pread_all(fd_, embd_host_, t->bytes, t->offset)) return fail("cannot load mapped embedding");
         } else {
             cudaGetLastError();
-            embd_dev_ = static_cast<uint16_t*>(device_buf(t->bytes));
+            embd_dev_ = device_buf(t->bytes);
             if (!embd_dev_ || !reads.upload(path, t->offset, t->bytes, embd_dev_, err)) return fail("cannot load embedding");
         }
     }

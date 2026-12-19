@@ -22,7 +22,7 @@ bool Session::mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, 
     for (int r0 = 0; r0 < rows; r0 += w.R) {
         const int n = std::min(w.R, rows - r0);
         stage(w, next + r0, n, pos0 + r0);
-        embed_rows(m_.embedding(), w.io, n, E, w.xr, stream_);
+        gather_embedding(w.io, n, w.xr);
         mtp_concat(w.xr, h + (size_t) r0 * E, mt.enorm, mt.hnorm, g_.rms_eps, n, E, w.ffh, stream_);
         projection(w, mt.eh, w.ffh, n, w.xf);
         bk::rms_norm_rows(w.xf, mt.attn_norm, n, E, g_.rms_eps, w.xa, stream_);
@@ -45,7 +45,7 @@ void Session::draft_chain(int n, int64_t first_pos) {
     for (int j = 0; j < n; ++j) {
         const int32_t* pos = ds_.io + j;
         const int32_t* tok = ds_.io + kMaxDrafts + j;
-        embed_rows(m_.embedding(), tok, 1, E, w.xa, stream_);
+        gather_embedding(tok, 1, w.xa);
         mtp_concat(w.xa, j == 0 ? ds_.hin : w.hn, mt.enorm, mt.hnorm, eps, 1, E, ds_.cat, stream_);
         projection(w, mt.eh, ds_.cat, 1, ds_.x);
         bk::rms_norm_rows(ds_.x, mt.moe.norm, 1, E, eps, w.xr, stream_);

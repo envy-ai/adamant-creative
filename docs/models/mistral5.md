@@ -29,5 +29,17 @@ The published Basalt pack retains its MXFP4 expert and MXFP8 dense weight bytes 
 The checkpoint converter preserves the original MXFP4 codes and scales and the original BF16 dense projections, so its
 output is larger. The model weights are covered by Mistral's 5 Ecosystem Open-Weight License in the checkpoint.
 
+The [NemoChonk Nano APEX Quality GGUF](https://huggingface.co/mudler/NemoChonk-Nano-95B-A7B-Abliterated-APEX-GGUF)
+can also be packed for text inference. Its MXFP4 experts, Q6_K attention, Q8_0 feed-forward weights, head and embedding
+are copied without requantization. Its FP32 weights remain FP32; the small BF16 indexer key matrices are widened exactly
+for the fused indexer projection. The standalone GGUF's optional vision and MTP files are not supported by this converter.
+
+```sh
+python tools/convert/convert.py --gguf NemoChonk-Nano-95B-A7B-Abliterated-APEX-Quality.gguf --out models/NemoChonk-Nano-APEX-Quality.basalt --no-vision
+bin/basalt serve --model models/NemoChonk-Nano-APEX-Quality.basalt --gpu 0 --expert-cache auto --kv fp8 --spec 0
+```
+
+The GGUF has its own expert routing distribution. If using an expert profile, provide one with the text trunk's 28 expert layers.
+
 The port targets sm_86 and sm_89. GPU parity, model quality, peer transfers, image parity and performance are pending
 hardware validation. See [precision](../precision/mistral5.md).

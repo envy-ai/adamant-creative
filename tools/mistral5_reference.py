@@ -107,6 +107,8 @@ class PackWeights:
         self.mf = ModelFile(path)
         self.meta = json.loads(self.mf.read("meta"))
         self.kv = self.meta["gguf_kv"]
+        if self.kv.get("mistral5.gguf_layout"):
+            raise ValueError("use a NemoChonk GGUF reference engine for this pack")
         self.tens = self.meta["tensors"]
         self.gpath = self.epath = path
         self.goff, _ = self.mf.section("gguf")

@@ -83,6 +83,8 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     const int gk = (int) num("gdp.key_length"), gv = (int) num("gdp.value_length");
     const int streams = (int) num("residual.stream_count");
     g.max_forget = (float) num("residual.max_forget");
+    g.direct_residual = opt("gguf_layout", 0) == 1;
+    g.gdp.step_major = g.direct_residual;
     g.n_expert = (int) num("expert_count");
     g.n_used = (int) num("expert_used_count");
     g.n_ff_exp = (int) num("expert_feed_forward_length");

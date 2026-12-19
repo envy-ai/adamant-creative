@@ -301,7 +301,14 @@ def convert(a) -> None:
         paths = source_paths(a.gguf)
     except S.ConvertError as e:
         die(str(e))
-    arch = A.for_architecture(source_architecture(paths[0]))
+    source_arch = source_architecture(paths[0])
+    if source_arch == "nemochonk":
+        import gguf_mistral5
+        if len(paths) != 1:
+            die("NemoChonk GGUF conversion expects one complete GGUF")
+        gguf_mistral5.build(a, Job, DryWriter, source_record, json_safe, die)
+        return
+    arch = A.for_architecture(source_arch)
     if arch.verbatim_gguf:
         convert_verbatim(a, paths, arch)
         return
@@ -906,7 +913,11 @@ def main():
         ap.error("--gguf is required")
     if not Path(a.gguf[0]).is_file():
         ap.error(f"missing input: {a.gguf[0]}")
-    arch = A.for_architecture(source_architecture(Path(a.gguf[0])))
+    source_arch = source_architecture(Path(a.gguf[0]))
+    if source_arch == "nemochonk":
+        convert(a)
+        return
+    arch = A.for_architecture(source_arch)
     if arch.side_sections:
         from gguf_reader import GGUFFile
         a.name = a.name or arch.default_name(a.gguf[0], GGUFFile(Path(a.gguf[0])).metadata, bool(a.sections_from))

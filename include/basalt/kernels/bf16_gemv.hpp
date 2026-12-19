@@ -53,4 +53,8 @@ void bf16_gemv_fp32_mmvf_cols(const float* x, const uint16_t* w, float* y, int64
 void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
                                int64_t n_in, int64_t n_out, int n_tok, void* stream);
 
+/// FP32 weights and activations, with the MMVF pair and reduction order fixed per row.
+void f32_gemv_mmvf_cols(const float* x, const float* w, float* y, int64_t n_in, int64_t n_out, int ncols,
+                        void* stream);
+
 }  // namespace basalt::kernels

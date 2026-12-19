@@ -14,7 +14,14 @@ expert weights are already MXFP4. The reference must use those experts and the r
 | Sparse attention | FP8 KV by default, int8 KV optionally; FP8 indexer keys, FP32 accumulation. MTP's KV rows are BF16. |
 | Vision | BF16 weights and activations for matrix products, FP32 accumulation. |
 
-The port leaves every stored weight format intact. The Ada/Ampere port uses the same window path for prompt and decode. RAM and peer experts are staged onto the main GPU,
+The NemoChonk Quality GGUF's MXFP4, Q6_K and Q8_0 weight blocks are copied byte for byte. The Q6_K and Q8_0
+matrix products use existing native kernels with Q8_1 activations and FP32 sums. The Q8_0 embedding is gathered to FP32.
+The router and indexer head-weight matrix are FP32, with the indexer key's BF16 widened exactly to join that matrix;
+these projections use the fixed-order FP32 MMVF kernel. Its residual coefficients and mixing matrices are already in linear form,
+and its DeltaProduct stores signed decay coefficients and step-major K/V/beta rows. The adapter computes directly from
+that representation. The GGUF's numerical quality requires comparison against the same fine-tuned GGUF in a reference engine.
+
+The port preserves all source weight values. The Ada/Ampere port uses the same window path for prompt and decode. RAM and peer experts are staged onto the main GPU,
 so their arithmetic follows the same MXFP4 kernel as resident experts. Whole accepted windows keep the computed FP32 DeltaProduct state; partial
 acceptance replays the accepted prefix from the previous state. The MXFP4 reduction order differs from Basalt's
 Blackwell kernels. The `mistral5_kernels_parity` program includes scalar references and real-geometry microbenchmarks.

@@ -6,6 +6,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace basalt::kernels {
 namespace {
@@ -75,13 +76,12 @@ __global__ void bf16_f32_mmvf_kernel(const float* __restrict__ x, const uint16_t
 // the same kernel for up to 8 activation rows - the weight row is read ONCE and every
 // token keeps its own accumulator with exactly the single-row kernel's order (pairs, two ordered FMAs, the same warp
 // and block reductions), so each output is bit-identical to a bf16_f32_mmvf_kernel launch of its own.
-template <int BLOCK_SIZE, int NT>
-__global__ void bf16_f32_mmvf_multi_kernel(const float* __restrict__ x, int64_t ldx, const uint16_t* __restrict__ w,
+template <int BLOCK_SIZE, int NT, typename Weight = uint16_t>
+__global__ void f32_activation_mmvf_multi_kernel(const float* __restrict__ x, int64_t ldx, const Weight* __restrict__ w,
                                           float* __restrict__ y, int64_t ldy, int n_in, int n_tok) {
     pdl_wait();
     const int t = threadIdx.x;
-    const uint16_t* row = w + (size_t) blockIdx.x * n_in;
-    const uint32_t* weights2 = reinterpret_cast<const uint32_t*>(row);
+    const Weight* row = w + (size_t) blockIdx.x * n_in;
     __shared__ float partials[NT][32];
     if constexpr (BLOCK_SIZE > 32) {
         if (t < 32)
@@ -93,14 +93,19 @@ __global__ void bf16_f32_mmvf_multi_kernel(const float* __restrict__ x, int64_t 
 #pragma unroll
     for (int k = 0; k < NT; ++k) acc[k] = 0.0f;
     for (int pair = t; pair < n_in / 2; pair += BLOCK_SIZE) {
-        const uint32_t weight = weights2[pair];
-        const float w0 = f32_from_bf16((uint16_t) weight), w1 = f32_from_bf16((uint16_t) (weight >> 16));
+        float2 weight;
+        if constexpr (std::is_same_v<Weight, float>) {
+            weight = reinterpret_cast<const float2*>(row)[pair];
+        } else {
+            const uint32_t bits = reinterpret_cast<const uint32_t*>(row)[pair];
+            weight = make_float2(f32_from_bf16((uint16_t) bits), f32_from_bf16((uint16_t) (bits >> 16)));
+        }
 #pragma unroll
         for (int k = 0; k < NT; ++k) {
             if (k < n_tok) {
                 const float2 input = reinterpret_cast<const float2*>(x + (size_t) k * ldx)[pair];
-                acc[k] = __fmaf_rn(w0, input.x, acc[k]);
-                acc[k] = __fmaf_rn(w1, input.y, acc[k]);
+                acc[k] = __fmaf_rn(weight.x, input.x, acc[k]);
+                acc[k] = __fmaf_rn(weight.y, input.y, acc[k]);
             }
         }
     }
@@ -134,20 +139,17 @@ int mmvf_block_size(int64_t n_in) {
     return best;
 }
 
-}  // namespace
-
-void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
-                               int64_t n_in, int64_t n_out, int n_tok, void* stream) {
-    if (n_tok == 1 && ldy >= n_out) { bf16_gemv_fp32_mmvf(x, w, y, n_in, n_out, stream); return; }
-    if (n_tok < 1 || n_tok > 8 || n_in <= 0 || (n_in & 1) != 0 || n_out <= 0 || (ldx & 1) != 0 || x == nullptr ||
-        w == nullptr || y == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
-        throw std::invalid_argument("bf16_gemv_fp32_mmvf_multi: 1..8 rows, even n_in/ldx, aligned pointers");
+template <typename Weight>
+void launch_mmvf_multi(const float* x, int64_t ldx, const Weight* w, float* y, int64_t ldy,
+                       int64_t n_in, int64_t n_out, int n_tok, void* stream) {
     const cudaStream_t st = (cudaStream_t) stream;
 #define MMVF_M(N) case N: \
-    if (n_tok <= 4) launch_pdl(bf16_f32_mmvf_multi_kernel<N, 4>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, \
-                               ldy, (int) n_in, n_tok); \
-    else launch_pdl(bf16_f32_mmvf_multi_kernel<N, 8>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, \
-                    (int) n_in, n_tok); \
+    if (n_tok == 1) launch_pdl(f32_activation_mmvf_multi_kernel<N, 1, Weight>, dim3((unsigned) n_out), dim3(N), 0, st, \
+                               x, ldx, w, y, ldy, (int) n_in, n_tok); \
+    else if (n_tok <= 4) launch_pdl(f32_activation_mmvf_multi_kernel<N, 4, Weight>, dim3((unsigned) n_out), dim3(N), 0, st, \
+                                    x, ldx, w, y, ldy, (int) n_in, n_tok); \
+    else launch_pdl(f32_activation_mmvf_multi_kernel<N, 8, Weight>, dim3((unsigned) n_out), dim3(N), 0, st, \
+                    x, ldx, w, y, ldy, (int) n_in, n_tok); \
     break
     switch (mmvf_block_size(n_in)) {
         MMVF_M(32); MMVF_M(64); MMVF_M(96); MMVF_M(128);
@@ -156,7 +158,18 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
 #undef MMVF_M
     const cudaError_t result = cudaGetLastError();
     if (result != cudaSuccess)
-        throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_multi launch: ") + cudaGetErrorString(result));
+        throw std::runtime_error(std::string("fp32 MMVF multi launch: ") + cudaGetErrorString(result));
+}
+
+}  // namespace
+
+void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
+                               int64_t n_in, int64_t n_out, int n_tok, void* stream) {
+    if (n_tok == 1 && ldy >= n_out) { bf16_gemv_fp32_mmvf(x, w, y, n_in, n_out, stream); return; }
+    if (n_tok < 1 || n_tok > 8 || n_in <= 0 || (n_in & 1) != 0 || n_out <= 0 || (ldx & 1) != 0 || x == nullptr ||
+        w == nullptr || y == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
+        throw std::invalid_argument("bf16_gemv_fp32_mmvf_multi: 1..8 rows, even n_in/ldx, aligned pointers");
+    launch_mmvf_multi(x, ldx, w, y, ldy, n_in, n_out, n_tok, stream);
 }
 
 void bf16_gemv_fp32_mmvf(const float* x, const uint16_t* w, float* y,
@@ -199,6 +212,20 @@ void bf16_gemv_fp32_mmvf_cols(const float* x, const uint16_t* w, float* y, int64
         if (nc == 1) bf16_gemv_fp32_mmvf(x + (size_t) c0 * n_in, w, y + (size_t) c0 * n_out, n_in, n_out, stream);
         else bf16_gemv_fp32_mmvf_multi(x + (size_t) c0 * n_in, n_in, w, y + (size_t) c0 * n_out, n_out, n_in, n_out, nc,
                                        stream);
+    }
+}
+
+void f32_gemv_mmvf_cols(const float* x, const float* w, float* y, int64_t n_in, int64_t n_out, int ncols,
+                        void* stream) {
+    if (n_in <= 0 || n_in % 2 || n_in > std::numeric_limits<int>::max() || n_out <= 0 ||
+        n_out > std::numeric_limits<int>::max() || ncols <= 0 || !x || !w || !y ||
+        (reinterpret_cast<uintptr_t>(x) & 7u) || (reinterpret_cast<uintptr_t>(w) & 7u) ||
+        (reinterpret_cast<uintptr_t>(y) & 3u))
+        throw std::invalid_argument("f32_gemv_mmvf_cols: invalid geometry or pointers");
+    for (int c0 = 0; c0 < ncols; c0 += 8) {
+        const int nc = ncols - c0 < 8 ? ncols - c0 : 8;
+        launch_mmvf_multi(x + (size_t) c0 * n_in, n_in, w, y + (size_t) c0 * n_out, n_out,
+                          n_in, n_out, nc, stream);
     }
 }
 

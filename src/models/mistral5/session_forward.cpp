@@ -54,7 +54,12 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
     const int64_t keys = keys_of(pos0 + rows - 1);
     try {
         if (embeds) replicate_streams(embeds, rows, g_.n_embd, w_.streams, stream_);
-        else embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
+        else if (m_.embedding_type() == BF16)
+            embed_streams(static_cast<const uint16_t*>(m_.embedding()), w_.io, rows, g_.n_embd, w_.streams, stream_);
+        else {
+            gather_embedding(w_.io, rows, w_.hn);
+            replicate_streams(w_.hn, rows, g_.n_embd, w_.streams, stream_);
+        }
         body(w_, rows, head, keys, true);
     } catch (const std::exception& e) {
         err = e.what();
@@ -67,13 +72,31 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
     return check(err);
 }
 
+void Session::gather_embedding(const int32_t* tokens, int rows, float* out) {
+    if (m_.embedding_type() == BF16)
+        embed_rows(static_cast<const uint16_t*>(m_.embedding()), tokens, rows, g_.n_embd, out, stream_);
+    else
+        bk::iq_embed_rows(m_.embedding_type(), m_.embedding(), m_.embedding_row_bytes(), tokens, rows, g_.n_embd, out, stream_);
+}
+
 void Session::projection(Work& w, const Projection& m, const float* x, int rows, float* y) {
-    if (m.bf16) {
+    if (m.type == BF16) {
         bf16_rows(x, m.K, reinterpret_cast<const uint16_t*>(m.w), y, m.rows, m.K, m.rows, rows, stream_);
         return;
     }
+    if (m.type == F32) {
+        bk::f32_gemv_mmvf_cols(x, reinterpret_cast<const float*>(m.w), y, m.K, m.rows, rows, stream_);
+        return;
+    }
     bk::quantize_q8_1_rows(x, rows, m.K, w.xq, stream_);
-    bk::native_mxfp8_mmvq(m.w, w.xq, y, (int) m.K, (int) m.rows, rows, stream_);
+    if (m.type == MXFP8) {
+        bk::native_mxfp8_mmvq(m.w, w.xq, y, (int) m.K, (int) m.rows, rows, stream_);
+    } else {
+        const size_t stride = (size_t) (m.K / 32) * 36;
+        for (int row = 0; row < rows; row += 8)
+            bk::native_mmvq(m.type, m.w, static_cast<const uint8_t*>(w.xq) + row * stride,
+                            y + row * m.rows, (int) m.K, (int) m.rows, std::min(8, rows - row), stream_);
+    }
 }
 
 // The DeltaProduct of the rows' mixer inputs (w.xa) into w.upd. A window leaves the kept state as it is and records its
@@ -111,7 +134,7 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
     const int64_t qd = (int64_t) g_.n_head * g_.head_dim, ld = s.qkv.rows, kwr = s.idx_kw.rows;
     projection(w, s.qkv, x, rows, w.proj);
     kv_store(w.proj + qd, w.proj + qd + g_.head_dim, ld, pos, rows, c, stream_);
-    bf16_rows(x, E, s.idx_kw.w, w.kw, kwr, E, kwr, rows, stream_);
+    projection(w, s.idx_kw, x, rows, w.kw);
     if (!keys_only) {
         bk::layernorm_affine_rows(x, s.q_norm, s.q_norm_b, rows, E, g_.idx_eps, w.xln, stream_);
         projection(w, s.idx_q, w.xln, rows, w.iq);
@@ -124,7 +147,7 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
 // The sparse attention of the rows' inputs `x` (positions `pos`, keys below `keys`) into `out`.
 void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos,
                    int64_t keys, float* out) {
-    sdsa_keys(w, s, c, x, rows, pos, false);
+    sdsa_keys(w, s, c, x, rows, pos, keys <= g_.top_k);
     const int64_t qd = (int64_t) g_.n_head * g_.head_dim, ld = s.qkv.rows;
     const int H = g_.idx_heads;
     const float scale = 1.0f / std::sqrt((float) g_.head_dim);
@@ -143,12 +166,13 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
 // card from the tier's table (and those off it through the doorbell, `ring`), their weighted sum's norm and the projection
 // back.
 void Session::moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, float* out) {
-    const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used;
-    bk::router_bf16(x, mw.router.w, mw.bias, rows, g_.n_expert, E, k, g_.routed_scale, w.rlog, w.ids, w.rw, stream_);
-    bf16_rows(x, E, mw.lat_down.w, w.lat, LT, E, LT, rows, stream_);
+    const int LT = g_.n_latent, k = g_.n_used;
+    projection(w, mw.router, x, rows, w.rlog);
+    bk::router_select(w.rlog, mw.bias, rows, g_.n_expert, k, g_.routed_scale, w.ids, w.rw, stream_);
+    projection(w, mw.lat_down, x, rows, w.lat);
     decode_experts(w, mw, rows, ring);
     latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);
-    bf16_rows(w.latn, LT, mw.lat_up.w, out, E, LT, E, rows, stream_);
+    projection(w, mw.lat_up, w.latn, rows, out);
 }
 
 // A window's experts: the card's from the tier's table, those off it through the doorbell.
@@ -177,26 +201,26 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window) {
     const int32_t* pos = w.io + w.R;
     for (const BlockWeights& b : m_.blocks()) {
         if (b.b.kind == Kind::Mlp) {
-            read_norm(w.streams, b.ffn.read, b.ffn_norm, eps, rows, E, w.xf, stream_);
+            read_norm(w.streams, b.ffn.read, b.ffn_norm, eps, rows, E, w.xf, stream_, g_.direct_residual);
             projection(w, b.up, w.xf, rows, w.ffh);
             relu2(w.ffh, w.ffh, (int64_t) rows * b.up.rows, g_.clamp, stream_);
             projection(w, b.down, w.ffh, rows, w.upd);
-            write_streams(w.streams, w.upd, b.ffn.write, b.ffn.retain, g_.max_forget, rows, E, stream_);
+            write_streams(w.streams, w.upd, b.ffn.write, b.ffn.retain, g_.max_forget, rows, E, stream_, g_.direct_residual);
             continue;
         }
-        if (b.moe.layer >= 0) read_norm(w.streams, b.moe.read, b.moe.norm, eps, rows, E, w.xr, stream_);
-        read_norm(w.streams, b.attn.read, b.attn_norm, eps, rows, E, w.xa, stream_);
+        if (b.moe.layer >= 0) read_norm(w.streams, b.moe.read, b.moe.norm, eps, rows, E, w.xr, stream_, g_.direct_residual);
+        read_norm(w.streams, b.attn.read, b.attn_norm, eps, rows, E, w.xa, stream_, g_.direct_residual);
         if (b.b.kind == Kind::Gdp) gdp(w, b, rows, window);
         else sdsa(w, b.sdsa, caches_[(size_t) b.state], w.xa, rows, pos, keys, w.upd);
-        write_streams(w.streams, w.upd, b.attn.write, b.attn.retain, g_.max_forget, rows, E, stream_);
+        write_streams(w.streams, w.upd, b.attn.write, b.attn.retain, g_.max_forget, rows, E, stream_, g_.direct_residual);
         if (b.moe.layer < 0) continue;
-        read_norm(w.streams, b.ffn.read, b.ffn_norm, eps, rows, E, w.xf, stream_);
+        read_norm(w.streams, b.ffn.read, b.ffn_norm, eps, rows, E, w.xf, stream_, g_.direct_residual);
         moe(w, b.moe, w.xr, rows, true, w.routed);
         shared_expert(w, b.moe, w.xf, rows, w.upd);
         add(w.routed, w.upd, w.upd, (int64_t) rows * E, stream_);
-        write_streams(w.streams, w.upd, b.ffn.write, b.ffn.retain, g_.max_forget, rows, E, stream_);
+        write_streams(w.streams, w.upd, b.ffn.write, b.ffn.retain, g_.max_forget, rows, E, stream_, g_.direct_residual);
     }
-    read_norm(w.streams, m_.readout(), m_.output_norm(), eps, rows, E, w.hn, stream_);
+    read_norm(w.streams, m_.readout(), m_.output_norm(), eps, rows, E, w.hn, stream_, g_.direct_residual);
     if (window) cudaMemcpyAsync(tap_, w.hn, (size_t) rows * E * 4, cudaMemcpyDeviceToDevice, stream_);
     if (head > 0) projection(w, m_.head(), w.hn + (size_t) (rows - head) * E, head, logits_);
 }

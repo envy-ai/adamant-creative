@@ -29,5 +29,16 @@ python tools/convert/convert.py --checkpoint Mistral-5-Nano-Preview --out models
 MXFP4 编码和缩放因子以及原始 BF16 稠密投影，因此输出文件更大。模型权重适用检查点中的
 Mistral 5 Ecosystem Open-Weight License。
 
+[NemoChonk Nano APEX Quality GGUF](https://huggingface.co/mudler/NemoChonk-Nano-95B-A7B-Abliterated-APEX-GGUF)
+也可打包用于文本推理。其 MXFP4 专家、Q6_K 注意力、Q8_0 前馈权重、输出头和嵌入均直接复制，无需重新量化。
+FP32 权重保持 FP32；用于融合索引器投影的小型 BF16 键矩阵则精确扩展为 FP32。该转换器暂不支持此 GGUF 的独立视觉和 MTP 文件。
+
+```sh
+python tools/convert/convert.py --gguf NemoChonk-Nano-95B-A7B-Abliterated-APEX-Quality.gguf --out models/NemoChonk-Nano-APEX-Quality.basalt --no-vision
+bin/basalt serve --model models/NemoChonk-Nano-APEX-Quality.basalt --gpu 0 --expert-cache auto --kv fp8 --spec 0
+```
+
+该 GGUF 有自己的专家路由分布。若使用专家配置文件，请提供与文本主干的 28 个专家层匹配的文件。
+
 移植目标为 sm_86 和 sm_89。GPU 一致性、模型质量、对等传输、图像一致性和性能仍待硬件验证。
 见[精度](../precision/mistral5.md)。
