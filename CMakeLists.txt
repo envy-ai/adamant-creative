@@ -186,6 +186,22 @@ target_link_libraries(model_qwen4exp PUBLIC model tokenizer serve_shared model_q
 add_library(models STATIC src/models/builtin.cpp)
 target_link_libraries(models PUBLIC model_qwen4exp)
 
+add_library(model_mistral5 STATIC
+  src/models/mistral5/adapter.cpp src/models/mistral5/pack.cpp src/models/mistral5/model.cpp
+  src/models/mistral5/experts.cpp src/models/mistral5/session.cpp src/models/mistral5/session_forward.cpp
+  src/models/mistral5/session_decode.cpp src/models/mistral5/session_prompt.cpp src/models/mistral5/session_mtp.cpp
+  src/models/mistral5/vision.cpp src/models/mistral5/kernels/ops.cu src/models/mistral5/kernels/sdsa.cu
+  src/models/mistral5/kernels/vision.cu)
+target_include_directories(model_mistral5 PRIVATE src src/program/tokenizer ${_gpu_include_directories})
+target_link_libraries(model_mistral5 PUBLIC model tokenizer kernels tiers core vision_core ${_gpu_runtime_target} CUDA::cublas)
+target_link_libraries(models PUBLIC model_mistral5)
+if(BUILD_TESTING)
+  add_executable(mistral5_kernels_parity src/models/mistral5/kernels/kernels_parity.cpp)
+  target_link_libraries(mistral5_kernels_parity PRIVATE model_mistral5)
+  basalt_gpu_test(NAME mistral5_kernels_parity COMMAND mistral5_kernels_parity)
+endif()
+
+
 set(BASALT_LLAMA_CPP_SOURCE "" CACHE PATH "llama.cpp source directory for Qwen3.5 MoE support")
 set(BASALT_LLAMA_CPP_LIBS "" CACHE PATH "Directory containing the llama.cpp shared libraries")
 if(BASALT_LLAMA_CPP_SOURCE)
@@ -288,6 +304,10 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/elementwise.cu
                         src/kernels/cuda/bf16_gemv.cu
                         src/kernels/cuda/native_mmvq.cu
+                        src/kernels/cuda/native_mmvq_mx.cu
+                        src/kernels/cuda/mxfp4_experts.cu
+                        src/kernels/cuda/row_norm.cu
+                        src/kernels/cuda/router.cu
                         src/kernels/cuda/native_bf16.cu
                         src/kernels/cuda/dequant_bf16.cu
                         src/kernels/cuda/wait_abort.cu
@@ -511,7 +531,7 @@ target_link_libraries(grammar PRIVATE warnings)
 
 # the C++ byte-level BPE tokenizer the engine runs on request text (CPU only)
 add_library(tokenizer STATIC src/program/tokenizer/bpe.cpp
-            src/program/tokenizer/unicode_flags.cpp src/program/tokenizer/pretok_qwen35.cpp)
+            src/program/tokenizer/unicode_flags.cpp src/program/tokenizer/pretok_qwen35.cpp src/program/tokenizer/pretok_cased.cpp)
 target_include_directories(tokenizer PUBLIC include PRIVATE src/program/tokenizer)
 target_link_libraries(tokenizer PRIVATE warnings)
 # built from the tokenizer sources with the standard library range checks on, so an out-of-range index aborts the test

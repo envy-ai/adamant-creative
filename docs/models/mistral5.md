@@ -1,0 +1,33 @@
+# Mistral 5 Nano
+
+[简体中文](../zh/models/mistral5.md)
+
+Mistral 5 Nano Preview ([NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview))
+is a 95B mixture-of-experts model with about 7B active parameters. The `mistral5` adapter uses Basalt's native pack format,
+Tekken tokenizer, DeltaProduct mixers, sparse attention, shortcut latent experts and MTP block.
+
+## Pack and serving
+
+```sh
+hf download jesdga/Mistral-5-Nano-Basalt Mistral-5-Nano-Preview-MXFP4.basalt --local-dir models
+bin/basalt serve --model models/Mistral-5-Nano-Preview-MXFP4.basalt --gpu 0 --expert-cache auto --kv fp8
+```
+
+For image input add `--vision dynamic`. For one peer expert storage card use `--gpu 0,1`. The primary card computes both
+resident experts and selected expert blobs staged from mapped RAM or the peer card. Prompt reading uses the same CUDA
+windows as decode. The model currently supports one conversation slot, with up to three MTP proposals (`--spec 4`).
+Conversation parking, prompt checkpoints and expert-cache sleep/wake are unavailable. `--spec 0` runs without MTP.
+
+The checkpoint converter accepts the consolidated release directly:
+
+```sh
+hf download mistralai/NemoChonk-Nano-95B-A7B-Preview --local-dir Mistral-5-Nano-Preview
+python tools/convert/convert.py --checkpoint Mistral-5-Nano-Preview --out models/Mistral-5-Nano-Preview-MXFP4-BF16.basalt --workers 16
+```
+
+The published Basalt pack retains its MXFP4 expert and MXFP8 dense weight bytes and is approximately 55 GiB with vision.
+The checkpoint converter preserves the original MXFP4 codes and scales and the original BF16 dense projections, so its
+output is larger. The model weights are covered by Mistral's 5 Ecosystem Open-Weight License in the checkpoint.
+
+The port targets sm_86 and sm_89. GPU parity, model quality, peer transfers, image parity and performance are pending
+hardware validation. See [precision](../precision/mistral5.md).

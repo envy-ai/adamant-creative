@@ -19,6 +19,8 @@ but is not yet validated.
 Experts that do not fit in VRAM live in system RAM, and optionally on a second GPU used as a peer expert tier.
 A large MoE model runs on one workstation, behind an OpenAI- and Anthropic-compatible API.
 
+[Mistral 5 Nano (NemoChonk)](docs/models/mistral5.md) has an initial Ada/Ampere port, pending GPU validation.
+
 <p align="center"><img src="docs/img/frontend.gif" alt="The web UI while a reply streams" width="720"></p>
 
 **Help wanted:** have some spare compute to lend for testing? See [Contributing](CONTRIBUTING.md#other-ways-to-help).

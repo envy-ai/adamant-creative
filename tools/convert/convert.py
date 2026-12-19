@@ -871,6 +871,12 @@ def main():
     ap.add_argument("--dry-run", action="store_true",
                     help="with --gguf: print every section's offset and size and write nothing")
     a = ap.parse_args()
+    if a.checkpoint and (Path(a.checkpoint) / "tekken.json").is_file() and not a.sections_from:
+        if a.gguf or a.mmproj or a.mtp_source or a.draft_vocab or a.dry_run or a.requant_dense_q6k or a.dense_q8_0:
+            ap.error("Mistral 5 checkpoint conversion takes --checkpoint, --out, --name, --no-vision, --workers and --force")
+        import checkpoint_mistral5
+        checkpoint_mistral5.build(a, Job, fingerprint, die)
+        return
     if a.requant_dense_q6k:
         if a.sections_from or a.gguf or a.dense_q8_0:
             ap.error("--requant-dense-q6k takes only --checkpoint, --out, --workers and --force")

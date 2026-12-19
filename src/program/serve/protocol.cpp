@@ -110,7 +110,7 @@ int Runtime::init_protocol() {
             const bool qwen4 = std::string_view(pre_.name) == "qwen35" && cfg.find("\"pre\": \"qwen4\"") != cfg.npos;
             const bool supported = qwen4 || cfg.find("\"pre\": \"" + std::string(pre_.name) + "\"") != cfg.npos;
             text_tokenizer.set_pretokenize(pre_.split);
-            text_tokenizer.set_ignore_merges(qwen4);
+            text_tokenizer.set_ignore_merges(qwen4 || pre_.ignore_merges);
             if (supported && text_tokenizer.load(std::string_view((const char*) vj.data(), vj.size()),
                                     std::string_view((const char*) mj.data(), mj.size()),
                                     std::string_view((const char*) tj.data(), tj.size()), terr))

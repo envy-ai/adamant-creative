@@ -12,6 +12,7 @@ Each model has one page for what it computes in and what each rounding costs. Th
 - [Qwen3.8-Flash-Next](qwen38-flash-next.md): stages, prefill, the measured costs, drafting and the lossy flags.
 - [Qwen4-35B-A3B](qwen4-35b-a3b.md) conversion and inference formats.
 - [Qwen3.5 MoE](qwen35moe.md) GGUF packaging, runtime and vision.
+- [Mistral 5 Nano](mistral5.md): Adamant MXFP arithmetic and pending validation.
 - [How quality is measured](quality.md): the gate, the BF16 reference, greedy identity and reproduction commands.
 
 ## Generation guards

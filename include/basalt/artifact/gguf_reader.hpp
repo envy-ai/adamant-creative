@@ -100,6 +100,8 @@ inline const char* ggml_type_name(uint32_t t) {
         return "Q1_0";
     case 42:
         return "Q2_0";
+    case 46:
+        return "MXFP8";
     default:
         return "?";
     }
@@ -196,6 +198,14 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
     case 24:   // I8: raw bytes
         elems = 1;
         bytes = 1;
+        return true;
+    case 39:   // MXFP4
+        elems = 32;
+        bytes = 17;
+        return true;
+    case 46:   // MXFP8
+        elems = 128;
+        bytes = 132;
         return true;
     case 40:   // NVFP4
         elems = 64;

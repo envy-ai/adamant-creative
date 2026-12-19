@@ -1,0 +1,24 @@
+# Mistral 5 Nano precision
+
+[简体中文](../zh/precision/mistral5.md)
+
+The adapter reads the native Mistral 5 Nano Preview pack or a losslessly packed checkpoint (see [model guide](../models/mistral5.md)). In the official release,
+expert weights are already MXFP4. The reference must use those experts and the release's BF16 dense weights.
+
+| Part | Storage and computation |
+| --- | --- |
+| Routed experts, including MTP | MXFP4, unchanged E2M1 nibbles and power-of-two scales. Q8_1 activations and FP32 sums, capped squared ReLU between up and down. |
+| Dense projections and output head | MXFP8, E4M3 codes and power-of-two scales. Codes widened to FP16; Q8_1 codes widened to FP16; FP32 tensor-core sums and scale products. A checkpoint’s BF16 projection can also be stored and computed directly with FP32 activation and accumulation. |
+| Router, latent projections, embedding | BF16 weights and FP32 activations; FP32 dot products. |
+| DeltaProduct state and residual streams | FP32. |
+| Sparse attention | FP8 KV by default, int8 KV optionally; FP8 indexer keys, FP32 accumulation. MTP's KV rows are BF16. |
+| Vision | BF16 weights and activations for matrix products, FP32 accumulation. |
+
+The port leaves every stored weight format intact. The Ada/Ampere port uses the same window path for prompt and decode. RAM and peer experts are staged onto the main GPU,
+so their arithmetic follows the same MXFP4 kernel as resident experts. The MXFP4 reduction order differs from Basalt's
+Blackwell kernels. The `mistral5_kernels_parity` program includes scalar references and real-geometry microbenchmarks.
+
+Validation is pending on actual GPUs. Record the enforced power limit for every profile, repeat greedy decoding at
+multiple window widths, and measure PPL, KLD and top-1 agreement against the release reference through the decode path.
+The upstream scorer's reference and corpus are in [Basalt's quality dataset](https://huggingface.co/datasets/jesdga/basalt-quality-v2).
+Adamant's existing quality harness uses the llama.cpp base-file format, so a compatible reference must be prepared for this model.

@@ -45,7 +45,17 @@ QWEN35_PATTERN = (
 
 # Pre-tokenizers made of several regexes applied in turn, each one splitting the pieces the previous left; text a regex
 # does not match stays a piece for the next. Keyed by the GGUF's tokenizer.ggml.pre.
-PRE_PATTERNS: dict[str, list[str]] = {}
+MISTRAL5_PATTERN = (
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+    r"|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))"
+    r"|\p{N}{1,2}"
+    r"| ?[^\s\p{L}\p{N}]+[\r\n/]*"
+    r"|\s*[\r\n]+"
+    r"|\s+(?!\S)"
+    r"|\s+"
+)
+PRE_PATTERNS: dict[str, list[str]] = {"mistral5": [MISTRAL5_PATTERN]}
 
 
 class Tokenizer:
@@ -199,7 +209,7 @@ class Tokenizer:
             if got is None:
                 mapped = "".join(BYTE_TO_UNICODE[b] for b in piece.encode("utf-8"))
                 got = []
-                pieces = [mapped] if self.pre == "qwen4" and mapped in self.ids else self._bpe(mapped)
+                pieces = [mapped] if self.pre in ("qwen4", "mistral5") and mapped in self.ids else self._bpe(mapped)
                 for tok in pieces:
                     i = self.ids.get(tok)
                     if i is None:

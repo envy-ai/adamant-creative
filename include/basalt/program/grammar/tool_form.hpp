@@ -10,6 +10,7 @@ struct ToolForm {
     std::string fn_open, fn_mid, fn_close;            ///< fn_open NAME fn_mid PARAMETERS fn_close
     std::string param_open, param_mid_text, param_mid_value, param_close;   ///< param_open NAME param_mid_* VALUE param_close
     std::string text_end;                             ///< what ends a parameter's free text
+    bool json_args = false;                         ///< one JSON object after the function name
     bool calls_share_block = false;                   ///< several calls in one call_open .. call_close, joined by a newline
     std::string trigger;                              ///< the text that starts a call: the lazy trigger
 };

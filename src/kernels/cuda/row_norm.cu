@@ -1,0 +1,111 @@
+// Weighted RMS and affine LayerNorm for F32 rows.
+#include "basalt/kernels/row_norm.hpp"
+
+
+#include <cuda_runtime.h>
+
+#include <stdexcept>
+
+namespace basalt::kernels {
+namespace {
+
+constexpr int kThreads = 256;
+constexpr int kMaxVec = 8;    // float4 per thread: n <= 4 * kMaxVec * kThreads
+
+__device__ __forceinline__ float warp_sum(float v) {
+#pragma unroll
+    for (int m = 16; m; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m);
+    return v;
+}
+
+// Stage: normalise the row held in v (this thread's float4 columns threadIdx.x + c*kThreads) and write it. The sum
+// of squares runs warp then block in a fixed order.
+__device__ __forceinline__ void rms_scale_store(float4 (&v)[kMaxVec], int n, const float* __restrict__ w, float eps,
+                                                float* __restrict__ out, float* red) {
+    const int n4 = n >> 2;
+    float ss = 0.f;
+#pragma unroll
+    for (int c = 0; c < kMaxVec; ++c) {
+        if (threadIdx.x + c * kThreads < n4) {
+            ss = fmaf(v[c].x, v[c].x, ss);
+            ss = fmaf(v[c].y, v[c].y, ss);
+            ss = fmaf(v[c].z, v[c].z, ss);
+            ss = fmaf(v[c].w, v[c].w, ss);
+        }
+    }
+    ss = warp_sum(ss);
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = ss;
+    __syncthreads();
+    float t = 0.f;
+#pragma unroll
+    for (int i = 0; i < kThreads / 32; ++i) t += red[i];
+    const float scale = rsqrtf(t / (float) n + eps);
+#pragma unroll
+    for (int c = 0; c < kMaxVec; ++c) {
+        const int i = threadIdx.x + c * kThreads;
+        if (i < n4) {
+            // the weight row has no 16-byte alignment guarantee
+            const float4 wv = make_float4(w[4 * i], w[4 * i + 1], w[4 * i + 2], w[4 * i + 3]);
+            reinterpret_cast<float4*>(out)[i] =
+                make_float4(v[c].x * scale * wv.x, v[c].y * scale * wv.y, v[c].z * scale * wv.z, v[c].w * scale * wv.w);
+        }
+    }
+}
+
+__global__ void __launch_bounds__(kThreads)
+rms_norm_rows_kernel(const float* __restrict__ x, const float* __restrict__ w, int n, float eps,
+                     float* __restrict__ out) {
+    __shared__ float red[kThreads / 32];
+    const int n4 = n >> 2;
+    const float4* xr = reinterpret_cast<const float4*>(x + (size_t) blockIdx.x * n);
+    float4 v[kMaxVec];
+#pragma unroll
+    for (int c = 0; c < kMaxVec; ++c) {
+        const int i = threadIdx.x + c * kThreads;
+        if (i < n4) v[c] = xr[i];
+    }
+    rms_scale_store(v, n, w, eps, out + (size_t) blockIdx.x * n, red);
+}
+
+// One thread a row, in double and in index order: the arithmetic of the host loop this replaced, term for term.
+__global__ void layernorm_affine_rows_kernel(const float* __restrict__ x, const float* __restrict__ w,
+                                            const float* __restrict__ b, int n_tokens, int n, float eps,
+                                            float* __restrict__ out) {
+    const int t = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
+    if (t >= n_tokens) return;
+    const float* r = x + (size_t) t * n;
+    float* d = out + (size_t) t * n;
+    double mean = 0;
+    for (int i = 0; i < n; ++i) mean += r[i];
+    mean /= n;
+    double var = 0;
+    for (int i = 0; i < n; ++i) {
+        const double dv = (double) r[i] - mean;
+        var += dv * dv;
+    }
+    var /= n;
+    const double inv = 1.0 / sqrt(var + (double) eps);
+    for (int i = 0; i < n; ++i) d[i] = (float) (((double) r[i] - mean) * inv * (double) w[i] + (double) b[i]);
+}
+
+void check_geometry(int n) {
+    if (n % 4 || n > 4 * kMaxVec * kThreads) throw std::invalid_argument("row norm: unsupported width");
+}
+
+}  // namespace
+
+void rms_norm_rows(const float* x, const float* w, int n_tokens, int n, float eps, float* out, void* stream) {
+    check_geometry(n);
+    rms_norm_rows_kernel<<<n_tokens, kThreads, 0, (cudaStream_t) stream>>>(x, w, n, eps, out);
+    if (!stream) cudaStreamSynchronize(nullptr);
+}
+
+void layernorm_affine_rows(const float* x, const float* w, const float* b, int n_tokens, int n, float eps, float* out,
+                           void* stream) {
+    if (n <= 0 || n > 4096) throw std::invalid_argument("layernorm: unsupported width");
+    const int threads = 128, blocks = (n_tokens + threads - 1) / threads;
+    layernorm_affine_rows_kernel<<<blocks, threads, 0, (cudaStream_t) stream>>>(x, w, b, n_tokens, n, eps, out);
+    if (!stream) cudaStreamSynchronize(nullptr);
+}
+
+}  // namespace basalt::kernels

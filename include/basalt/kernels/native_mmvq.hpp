@@ -112,4 +112,7 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
 bool native_mmvq_pair(int ggml_type, const void* weights_a, const void* weights_b, const void* x_q8_1,
                       float* y_a, float* y_b, int n_in, int n_out, int ncols, void* stream);
 
+/// MXFP8 rows: 4 scale bytes followed by 128 E4M3 codes per block, Q8_1 activations.
+void native_mxfp8_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
+
 } // namespace basalt::kernels

@@ -16,7 +16,9 @@ int main() {
     models::register_builtin_models();
     models::register_builtin_models();
     check(model::find_adapter("qwen4exp") != nullptr, "the qwen4exp adapter is registered");
-    check(model::adapter_names().size() == 1, "registering twice keeps one adapter per name");
+    check(model::find_adapter("mistral5") != nullptr, "the mistral5 adapter is registered");
+    const size_t expected = model::find_adapter("qwen35moe") ? 3 : 2;
+    check(model::adapter_names().size() == expected, "registering twice keeps one adapter per name");
     if (const model::ModelAdapter* qw = model::find_adapter("qwen4exp")) {
         std::unique_ptr<model::LoadedModel> loaded;
         check(qw->load({}, loaded).status == model::Status::NotImplemented, "qwen4exp has no shared-server load: it runs its own start");

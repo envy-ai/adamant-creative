@@ -15,7 +15,7 @@
 
 namespace basalt::vision {
 
-bool decode_image(const uint8_t* data, size_t len, Image& out, std::string& err, int64_t max_pixels) {
+bool decode_image(const uint8_t* data, size_t len, Image& out, std::string& err, int64_t max_pixels, std::vector<uint8_t>* alpha) {
     if (data == nullptr || len == 0) { err = "empty image"; return false; }
     const int n = (int) std::min<size_t>(len, 0x7fffffff);
     int w = 0, h = 0, c = 0;
@@ -31,14 +31,26 @@ bool decode_image(const uint8_t* data, size_t len, Image& out, std::string& err,
         err = "the image is " + std::to_string(w) + "x" + std::to_string(h) + " pixels; the limit is " + limit;
         return false;
     }
-    uint8_t* px = stbi_load_from_memory(data, n, &w, &h, &c, 3);
+    const bool want_alpha = alpha != nullptr && (c == 2 || c == 4);
+    if (alpha) alpha->clear();
+    uint8_t* px = stbi_load_from_memory(data, n, &w, &h, &c, want_alpha ? 4 : 3);
     if (!px) {
         err = stbi_failure_reason() ? stbi_failure_reason() : "unreadable image";
         return false;
     }
     out.w = w;
     out.h = h;
-    out.rgb.assign(px, px + (size_t) w * h * 3);
+    if (want_alpha) {
+        const size_t pixels = (size_t) w * h;
+        out.rgb.resize(pixels * 3);
+        alpha->resize(pixels);
+        for (size_t i = 0; i < pixels; ++i) {
+            std::copy_n(px + i * 4, 3, out.rgb.data() + i * 3);
+            (*alpha)[i] = px[i * 4 + 3];
+        }
+    } else {
+        out.rgb.assign(px, px + (size_t) w * h * 3);
+    }
     stbi_image_free(px);
     return true;
 }

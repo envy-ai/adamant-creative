@@ -13,6 +13,7 @@ class Dialect:
     nothink_lead = ""                       # text between a no-thinking prompt and a forced call's opening
     image_pad = "<|image_pad|>"             # the prompt token that stands for one row of an image's embeddings
     image_start = "<|vision_start|>"        # the token an image's pad run follows ("" : every pad is an image row)
+    vision_layers_key = ""
     in_engine_vision = False                # the image encoder always lives in the engine (only --vision dynamic)
     effort_turn = ""                        # a trailing turn that states the reasoning effort ("{}" for its text)
 
@@ -47,6 +48,9 @@ def dialect_for(arch: str | None, tokenizer_pre: str | None = None) -> Dialect:
     if arch == "qwen4exp" and tokenizer_pre == "qwen4":
         from serve.models.qwen4exp import Qwen4
         return Qwen4()
+    if arch == "mistral5":
+        from serve.models.mistral5 import Mistral5
+        return Mistral5()
     if arch == "qwen35moe":
         from serve.models.qwen35moe import Qwen35Moe
         return Qwen35Moe()

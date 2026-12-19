@@ -777,6 +777,25 @@ def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
     return ToolCall(name=name, arguments=args)
 
 
+def hold_back(text: str, tags: tuple[str, ...]) -> int:
+    """Length of the longest suffix of `text` that is a proper prefix of one of `tags`."""
+    best = 0
+    size = len(text)
+    for tag in tags:
+        if len(tag) <= 1:
+            continue
+        # Only a suffix beginning with the tag's first character can match.
+        # Ordinary token deltas contain no '<': one C-level search replaces
+        # checking every possible prefix. Earliest candidate is the longest.
+        start = text.find(tag[0], max(0, size - len(tag) + 1))
+        while start >= 0 and size - start > best:
+            if tag.startswith(text[start:]):
+                best = size - start
+                break
+            start = text.find(tag[0], start + 1)
+    return best
+
+
 class OutputParser:
     """Incremental parser of model text: feed deltas, get events; a split tag is held until complete."""
 
@@ -961,22 +980,7 @@ class OutputParser:
         return after[0] not in "\r\n"
 
     def _hold(self, text: str, tags: tuple[str, ...]) -> int:
-        """Length of the longest suffix of `text` that is a proper prefix of one of `tags`."""
-        best = 0
-        size = len(text)
-        for tag in tags:
-            if len(tag) <= 1:
-                continue
-            # Only a suffix beginning with the tag's first character can match.
-            # Ordinary token deltas contain no '<': one C-level search replaces
-            # checking every possible prefix. Earliest candidate is the longest.
-            start = text.find(tag[0], max(0, size - len(tag) + 1))
-            while start >= 0 and size - start > best:
-                if tag.startswith(text[start:]):
-                    best = size - start
-                    break
-                start = text.find(tag[0], start + 1)
-        return best
+        return hold_back(text, tags)
 
     def _content(self, text: str, prefix: int = 0) -> Event:
         offset = self.source_end - len(self.buf) - prefix if self.source_end is not None else None

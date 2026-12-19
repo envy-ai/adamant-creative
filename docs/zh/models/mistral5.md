@@ -1,0 +1,33 @@
+# Mistral 5 Nano
+
+[English](../../models/mistral5.md)
+
+Mistral 5 Nano Preview（[NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)）
+是一个拥有 950 亿参数、约 70 亿激活参数的混合专家模型。`mistral5` adapter 使用 Basalt 的原生 pack 格式、
+Tekken tokenizer、DeltaProduct 混合器、稀疏注意力、捷径潜空间专家和 MTP 模块。
+
+## Pack 与服务
+
+```sh
+hf download jesdga/Mistral-5-Nano-Basalt Mistral-5-Nano-Preview-MXFP4.basalt --local-dir models
+bin/basalt serve --model models/Mistral-5-Nano-Preview-MXFP4.basalt --gpu 0 --expert-cache auto --kv fp8
+```
+
+图像输入需添加 `--vision dynamic`。如需一块对等专家存储卡，请使用 `--gpu 0,1`。主卡计算其驻留专家，
+并计算从映射 RAM 或对等卡暂存的选中专家。提示词读取与解码采用同一 CUDA 窗口。模型目前支持一个会话槽位，
+最多三个 MTP 提议（`--spec 4`）。暂不支持会话停放、提示词检查点和专家缓存休眠／唤醒。
+`--spec 0` 关闭 MTP。
+
+检查点转换器可以直接读取合并发布的模型：
+
+```sh
+hf download mistralai/NemoChonk-Nano-95B-A7B-Preview --local-dir Mistral-5-Nano-Preview
+python tools/convert/convert.py --checkpoint Mistral-5-Nano-Preview --out models/Mistral-5-Nano-Preview-MXFP4-BF16.basalt --workers 16
+```
+
+已发布的 Basalt pack 保留 MXFP4 专家与 MXFP8 稠密权重字节，包含视觉时约为 55 GiB。检查点转换器保留原始
+MXFP4 编码和缩放因子以及原始 BF16 稠密投影，因此输出文件更大。模型权重适用检查点中的
+Mistral 5 Ecosystem Open-Weight License。
+
+移植目标为 sm_86 和 sm_89。GPU 一致性、模型质量、对等传输、图像一致性和性能仍待硬件验证。
+见[精度](../precision/mistral5.md)。
