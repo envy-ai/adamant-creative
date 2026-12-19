@@ -2487,16 +2487,18 @@ __global__ void quantize_q8_1_copy_kernel(const float* __restrict__ x, block_q8_
 // kernels': the SwiGLU product is rounded on its own - it must not contract into the first add of q8_1_store's block
 // sum, as it could not when it went through memory (__fmul_rn) - then q8_1_store unchanged: the same blocks, bit
 // for bit.
+template<bool KEEP_H>
 __global__ void __launch_bounds__(256) swiglu_q8_1_entries_kernel(const float* __restrict__ gate,
                                                                   const float* __restrict__ up,
                                                                   const int32_t* __restrict__ grp_start,
                                                                   const int32_t* __restrict__ n_groups, int n_ff,
-                                                                  block_q8_1* __restrict__ hq) {
+                                                                  block_q8_1* __restrict__ hq, float* __restrict__ full_h) {
     const long long lo = (long long) grp_start[0] * n_ff, hi = (long long) grp_start[*n_groups] * n_ff;
     for (long long i = lo + (long long) blockIdx.x * blockDim.x + threadIdx.x; i < hi;
          i += (long long) gridDim.x * blockDim.x) {
         const float g = gate[i];
         const float h = __fmul_rn(g / (1.0f + __expf(-g)), up[i]);
+        if constexpr (KEEP_H) full_h[i] = h;
         q8_1_store(h, hq, i);
     }
 }
@@ -3300,16 +3302,18 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     check("native_expert_grouped/gu");
     const long long nh = (long long) cap_entries * L.n_ff;
     if (residual) residual->gate_up(residual->ctx, gate, up);
-    const bool sw_v1 = v1 || residual;
     if constexpr (CLAMP) {
         swiglu_clamp_q8_1_entries_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(
             gate, up, grp_start, n_groups, (int) L.n_ff, limit, hq);
-    } else if (sw_v1) {
+    } else if (residual) {
+        swiglu_q8_1_entries_kernel<true><<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, grp_start, n_groups,
+                                                                                      (int) L.n_ff, hq, h);
+    } else if (v1) {
         swiglu_entries_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, h, nh);
         quantize_q8_1_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(h, hq, nh);
     } else {
-        swiglu_q8_1_entries_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, grp_start, n_groups,
-                                                                                (int) L.n_ff, hq);
+        swiglu_q8_1_entries_kernel<false><<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, grp_start, n_groups,
+                                                                                       (int) L.n_ff, hq, nullptr);
     }
     check("native_expert_grouped/swiglu");
     }

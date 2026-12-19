@@ -102,6 +102,14 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     const ExpertLayout& lay = expert_layout();
     const bool native = lay.native;
     const int64_t H = native ? lay.fmt[(size_t) d.layers].n_embd : basalt::kernels::cpu::H;
+    const qfn_lora::Layer* lora = qfn_lora::active() ? &qfn_lora::current->layers[d.layers] : nullptr;
+    if (lora && (!native || H != lora->gu_experts.in || lay.fmt[(size_t) d.layers].n_ff * 2 != lora->gu_experts.out ||
+                 !lora->host_gu_experts.a || !lora->host_down_experts.a)) {
+        d.failed = true;
+        d.fail = "LoRA expert layout mismatch";
+        d.fail_layer = d.layers;
+        return;
+    }
     if (native && d.nact_multi.size() < (size_t) MAXT * kNativeActBytes) d.nact_multi.resize((size_t) MAXT * kNativeActBytes);
     if (d.job_of.size() != (size_t) d.n_expert) d.job_of.assign((size_t) d.n_expert, (int16_t) -1);
     if (d.jobs_multi.size() < (size_t) (n_tok * k)) d.jobs_multi.resize((size_t) (MAXT * k));
@@ -149,17 +157,6 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     kd = 0;
                     ptr = (unsigned long long) (d.cache_base + (d.cache_slot_off ? (size_t) d.cache_slot_off[slot]
                                                                                  : (size_t) slot * (size_t) d.cache_blob));
-                } else if (qfn_lora::active()) {
-                    // All adapted rows use the same GPU math, including the mapped RAM tier.
-                    ptr = (unsigned long long) d.src->device_alias(d.layers, e);
-                    if (!ptr) {
-                        d.failed = true;
-                        d.fail = "LoRA expert mapping lost";
-                        d.fail_layer = d.layers;
-                        return;
-                    }
-                    kd = 0;
-                    ++d.pcie_experts;
                 } else if (d.peer != nullptr && d.peer->has(d.layers, e)) {
                     kd = 2;                        // multi-GPU: the second GPU computes it
                 } else {
@@ -291,10 +288,20 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 ExpertJobMulti& nj = d.jobs_multi[(size_t) jo];
                 nj.blob = b;
                 nj.nt = 0;
+                nj.lora = {};
+                if (lora) {
+                    const size_t eu = (size_t) e * 8;
+                    nj.lora = {lora->host_gu_experts.a + eu * lora->gu_experts.in,
+                               lora->host_gu_experts.b + eu * lora->gu_experts.out,
+                               lora->host_down_experts.a + eu * lora->down_experts.in,
+                               lora->host_down_experts.b + eu * lora->down_experts.out,
+                               lora->gu_experts.scale};
+                }
             }
             ExpertJobMulti& jb = d.jobs_multi[(size_t) jo];
             jb.act[jb.nt] = &d.act_multi[(size_t) t];
             jb.nact[jb.nt] = native ? d.nact_multi.data() + (size_t) t * kNativeActBytes : nullptr;
+            if (lora) jb.x[jb.nt] = x_f + (size_t) t * H;
             jb.out[jb.nt] = row;
             ++jb.nt;
             ++d.multi_entries;

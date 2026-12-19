@@ -6,6 +6,7 @@
 #include <cstring>
 #include <vector>
 #include <algorithm>
+#include <utility>
 
 namespace basalt::qfn_lora {
 Adapter::~Adapter() {
@@ -30,7 +31,8 @@ bool Adapter::load(const std::string& path, float scale, const core::WeightTable
     size_t offset = 8, used = 0, idx = 0;
     std::string prefix;
     enum class Axis { none, qkv, z, heads, output };
-    auto read = [&](Pair& p, int in, int out, int experts = 1, Axis axis = Axis::none) {
+    auto read = [&](Pair& p, int in, int out, int experts = 1, Axis axis = Axis::none,
+                    Layer::HostPair* host = nullptr) {
         uint32_t shape[2];
         const size_t a = size_t(in) * 8 * experts, n = a + size_t(out) * 8 * experts;
         if (used + n > elements || idx >= count) { err = "LoRA bounds"; return false; }
@@ -43,6 +45,7 @@ bool Adapter::load(const std::string& path, float scale, const core::WeightTable
         if (storage) {
             p = {storage + used, storage + used + a, in, out, 2.0f * scale, storage + elements + idx * scratch};
             const auto* data = reinterpret_cast<const float*>(file->data() + offset);
+            if (host && !merge_requested) *host = {data, data + a};
             std::vector<float> tiled;
             if (axis != Axis::none) {
                 // Training groups three value heads per key. Native recurrence uses key = head % 16.
@@ -91,7 +94,8 @@ bool Adapter::load(const std::string& path, float scale, const core::WeightTable
         }
         if (!read(p.gate, 2560, 640) || !read(p.up, 2560, 640) || !read(p.down, 640, 2560) ||
             !merge("ffn_gate_inp", 2560, 512) || !merge("ffn_gate_inp_shexp", 2560, 1) ||
-            !read(p.gu_experts, 2560, 1280, 512) || !read(p.down_experts, 640, 2560, 512)) return false;
+            !read(p.gu_experts, 2560, 1280, 512, Axis::none, &p.host_gu_experts) ||
+            !read(p.down_experts, 640, 2560, 512, Axis::none, &p.host_down_experts)) return false;
         for (std::string block : {"hc_attn_", "hc_ffn_"}) {
             if (!merge(block + "down", 10240, 320) || !merge(block + "up", 320, 10240) ||
                 !merge(block + "inject", 10240, 4)) return false;
@@ -103,7 +107,10 @@ bool Adapter::load(const std::string& path, float scale, const core::WeightTable
         !read(head, 2560, 248320)) return false;
     if (idx != count || offset != file->size()) { err = "LoRA incomplete"; return false; }
     if (!check(cudaDeviceSynchronize())) return false;
-    if (storage) current = this;
+    if (storage) {
+        if (!merge_requested) host_file = std::move(*file);
+        current = this;
+    }
     log::info("basalt lora", "%zu pairs, rank 8, alpha 16, scale %.6g, %s", idx, scale, path.c_str());
     return true;
 }

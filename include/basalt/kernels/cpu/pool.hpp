@@ -36,6 +36,15 @@
 
 namespace basalt::kernels::cpu {
 
+/// Expert-local FP32 factors, A in rank-major order and B in output-major order.
+struct ExpertLoRA {
+    const float* gu_a = nullptr;
+    const float* gu_b = nullptr;
+    const float* down_a = nullptr;
+    const float* down_b = nullptr;
+    float scale = 0.f;
+};
+
 /// One expert for the `nt` tokens of a verify window that were routed to it.  Every token's output is bitwise the
 /// single-token job's.
 struct ExpertJobMulti {
@@ -45,6 +54,8 @@ struct ExpertJobMulti {
     float* out[MAXT] = {};
     /// a native pack's activations (the layer's `vec_dot_type`), one per token.
     const void* nact[MAXT] = {};
+    const float* x[MAXT] = {};
+    ExpertLoRA lora;
 };
 
 /// How worker threads are allocated across physical/logical CPU cores.  `All` uses every core and is the default; the
@@ -137,6 +148,7 @@ private:
     /// Rows [r0, r1) of expert `e` of the native batch: gate/up with SwiGLU into the split buffer, the intermediate's
     /// quantization, and the down projection into the job's outputs.
     void native_gu_range(int e, int r0, int r1);
+    void lora_project_gu(int e);
     void native_quantize(int e);
     /// A down part that finds its expert's intermediate not yet quantized: prefetch its `bytes` of down rows at `p`
     /// while the gate/up parts finish, stopping early once they have.
@@ -197,6 +209,7 @@ private:
         alignas(64) float ff[MAXT][kNativeMaxFF];
         ActQ a2[MAXT];
         alignas(64) uint8_t hq[MAXT][kNativeHBytes];   // native down activations
+        float gu_rank[MAXT][8], down_rank[MAXT][8];
     };
     const NativeFmt* nfmt_ = nullptr;
     // run_split_multi_native's one batch per layer (mode 8): per expert, the gate/up parts left to do and whether its
@@ -204,9 +217,10 @@ private:
     struct alignas(64) FusedExpert {
         std::atomic<int> gu_left{0};
         std::atomic<int> ready{0};
+        std::atomic<bool> projected{false};
     };
     std::unique_ptr<FusedExpert[]> fused_;
-    int fused_n_ = 0, fused_gu_parts_ = 1, fused_d_parts_ = 1, fused_tail_ = 1;
+    int fused_n_ = 0, fused_gu_parts_ = 1, fused_d_parts_ = 1, fused_tail_ = 1, fused_projects_ = 0;
     /// The first row of `part` of `parts` over `rows` rows (`part == parts` gives `rows`): equal parts, then
     /// `fused_tail_` quarter-size ones.
     int part_row(int part, int parts, int rows) const;

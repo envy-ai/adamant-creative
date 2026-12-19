@@ -33,17 +33,11 @@ bool Verifier::dm_init(std::string& err) {
     const ModelGeometry& g = *g_;
     const auto& lay = basalt::kernels::cpu::expert_layout();
     if (qfn_lora::active()) {
-        if (!lay.native || !hits_.h_res || !warm_src_ || max_t_ > 8 || !head_ || !head_->loaded()) {
-            err = "LoRA needs native weights and the mapped expert tier";
+        if (!lay.native || !hits_.h_res || !warm_src_ || max_t_ > 8 || !head_ || !head_->loaded() ||
+            (peer_ != nullptr && peer_->valid())) {
+            err = "LoRA needs single-GPU native weights and a host expert tier";
             return false;
         }
-        for (int l = 0; l < g.n_layers; ++l)
-            for (int e = 0; e < g.n_expert; ++e)
-                if (hits_.h_res[l*g.n_expert + e] < 0 && !warm_src_->device_alias(l, e)) {
-                    err = "LoRA requires every cold expert to be pinned";
-                    return false;
-                }
-        return true;
     }
     const char* why = nullptr;
     if (!lay.native) why = "the experts are not a native pack";

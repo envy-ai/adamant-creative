@@ -46,10 +46,13 @@ template<class Fn> void bench(const char* tag, size_t bytes, Fn call) {
     cudaEventDestroy(end);
 }
 
-bool test(int in, int out, bool grouped, bool split, bool timing) {
+bool test(int in, int out, bool grouped, bool split, bool timing, int active = -1, int begin = 0) {
     const int n = grouped ? 10 : 2, experts = grouped ? 10 : 1;
+    const int count = active < 0 ? n : active;
     Buffer<float> a(8*in*experts), b(out*8*experts), x(n*in), y(n*out), tmp(n*8);
-    Buffer<int32_t> ids(n), dst(n), tok(n);
+    Buffer<int32_t> ids(n), dst(n), tok(n), starts(2), groups(1);
+    starts.h[0] = begin; starts.h[1] = count; groups.h[0] = begin == count ? 0 : 1;
+    starts.upload(); groups.upload();
     std::mt19937 gen(144);
     std::uniform_real_distribution<float> dist(-0.1f, 0.1f);
     for (auto buf : {&a, &b, &x}) for (auto& f : buf->h) f = dist(gen);
@@ -63,12 +66,13 @@ bool test(int in, int out, bool grouped, bool split, bool timing) {
     basalt::qfn_lora::Pair p{a.upload(), b.upload(), in, out, -2.0f, tmp.d};
     auto apply = [&] {
         p.add(x.d, y.d, n, nullptr, grouped ? ids.d : nullptr, grouped ? dst.d : nullptr,
-              split ? tok.d : nullptr, split ? y.d+n*out/2 : nullptr);
+              split ? tok.d : nullptr, split ? y.d+n*out/2 : nullptr,
+              active < 0 ? nullptr : starts.d, active < 0 ? nullptr : groups.d);
     };
     apply();
     y.read();
     double worst = 0;
-    for (int t = 0; t < n; ++t) {
+    for (int t = begin; t < count; ++t) {
         int e = grouped ? ids.h[dst.h[t]] : 0;
         double z[8]{};
         for (int r = 0; r < 8; ++r)
@@ -83,7 +87,21 @@ bool test(int in, int out, bool grouped, bool split, bool timing) {
             worst = std::max(worst, std::abs(ref-y.h[k]));
         }
     }
-    std::printf("%d x %d, %d rows max error %.3g\n", in, out, n, worst);
+    if (grouped && !split) {
+        for (int t = 0; t < n; ++t)
+            if (t < begin || t >= count)
+                for (int i = 0; i < out; ++i)
+                    if (y.h[dst.h[t]*out+i] != 0.125f) return false;
+    }
+    if (grouped && split) {
+        for (int t = 0; t < n; ++t)
+            if (t < begin || t >= count)
+                for (int i = 0; i < out; ++i) {
+                    const int k = t*(out/2) + i%(out/2) + (i >= out/2 ? n*out/2 : 0);
+                    if (y.h[k] != 0.125f) return false;
+                }
+    }
+    std::printf("%d x %d, %d rows max error %.3g\n", in, out, count, worst);
     if (timing) bench("project + accumulate", 4ull*(a.h.size()+b.h.size()+x.h.size()+2*y.h.size()), apply);
     if (out == 48) {
         Buffer<uint16_t> w(in*out);
@@ -242,5 +260,9 @@ int main(int argc, char**) {
            test_prefill(640, 2560, true, false) &&
            test_prefill(2560, 48, false, false) &&
            test(2560, 48, false, false, t) && test(2560, 1280, true, true, t) &&
-           test(640, 2560, true, false, t) && test(2560, 248320, false, false, t) ? 0 : 1;
+           test(640, 2560, true, false, t) &&
+           test(640, 2560, true, false, false, 5, 2) &&
+           test(2560, 1280, true, true, false, 5, 2) &&
+           test(640, 2560, true, false, false, 0) &&
+           test(2560, 248320, false, false, t) ? 0 : 1;
 }

@@ -115,6 +115,77 @@ void serial_expert(const Format& fm, const uint8_t* blob, int nt, float* const* 
     }
 }
 
+bool test_lora_pool(cpu::ExpertPool& pool, const Format& fm, int workers) {
+    constexpr int N = 2, T = 2, R = 8;
+    std::mt19937 rng(9821);
+    std::uniform_real_distribution<float> dist(-0.08f, 0.08f);
+    auto randomize = [&](std::vector<float>& v) { for (float& x : v) x = dist(rng); };
+    std::vector<float> x[T], ga[N], gb[N], da[N], db[N];
+    std::vector<std::vector<uint8_t>> act(T, std::vector<uint8_t>(cpu::kNativeActBytes));
+    for (int t = 0; t < T; ++t) {
+        x[t].resize(H); randomize(x[t]);
+        cpu::native_quant_act(fm.f, x[t].data(), act[t].data());
+    }
+    std::vector<float> want[N][T], got[N][T];
+    cpu::ExpertJobMulti jobs[N]{};
+    const float scale = 1.7f;
+    const auto dot = ggml_get_type_traits_cpu((ggml_type) fm.gu)->vec_dot;
+    for (int e = 0; e < N; ++e) {
+        ga[e].resize(R*H); gb[e].resize(2*FF*R); da[e].resize(R*FF); db[e].resize(H*R);
+        randomize(ga[e]); randomize(gb[e]); randomize(da[e]); randomize(db[e]);
+        auto& j = jobs[e];
+        j.blob = fm.blobs[e].data(); j.nt = T;
+        j.lora = {ga[e].data(), gb[e].data(), da[e].data(), db[e].data(), scale};
+        for (int t = 0; t < T; ++t) {
+            want[e][t].resize(H); got[e][t].resize(H);
+            j.x[t] = x[t].data(); j.nact[t] = act[t].data(); j.out[t] = got[e][t].data();
+            float z[R]{};
+            for (int r = 0; r < R; ++r)
+                for (int k = 0; k < H; ++k) z[r] += ga[e][r*H+k]*x[t][k];
+            std::vector<float> h(FF);
+            for (int i = 0; i < FF; ++i) {
+                float g = 0, u = 0;
+                dot(H, &g, 0, j.blob + i*fm.f.gu_row, 0, act[t].data(), 0, 1);
+                dot(H, &u, 0, j.blob + fm.f.up_off + i*fm.f.up_row, 0, act[t].data(), 0, 1);
+                float dg = 0, du = 0;
+                for (int r = 0; r < R; ++r) {
+                    dg += gb[e][i*R+r]*z[r];
+                    du += gb[e][(FF+i)*R+r]*z[r];
+                }
+                g += scale*dg; u += scale*du;
+                h[i] = (g / (1.f + std::exp(-g))) * u;
+            }
+            std::vector<uint8_t> hq(cpu::kNativeHBytes);
+            cpu::native_quant_h(fm.f, h.data(), hq.data());
+            const void* hp[] = {hq.data()}; float* out[] = {want[e][t].data()};
+            cpu::native_down_rows(fm.f, j.blob, hp, 1, out, 0, H);
+            float dz[R]{};
+            for (int r = 0; r < R; ++r)
+                for (int k = 0; k < FF; ++k) dz[r] += da[e][r*FF+k]*h[k];
+            for (int i = 0; i < H; ++i) {
+                float v = 0;
+                for (int r = 0; r < R; ++r) v += db[e][i*R+r]*dz[r];
+                want[e][t][i] += scale*v;
+            }
+        }
+    }
+    bool ok = true;
+    for (int nworkers : {1, workers}) {
+        pool.set_active_workers(nworkers);
+        pool.run_split_multi_native(fm.f, jobs, N);
+        float worst = 0.f;
+        for (int e = 0; e < N; ++e) for (int t = 0; t < T; ++t)
+            for (int i = 0; i < H; ++i) {
+                const float a = got[e][t][i], b = want[e][t][i];
+                if (!std::isfinite(a) || std::abs(a-b) > 0.002f + 0.002f*std::abs(b)) ok = false;
+                worst = std::max(worst, std::abs(a-b));
+            }
+        std::printf("pool LoRA %d workers max error %.6g: %s\n", nworkers, worst, ok ? "ok" : "FAIL");
+    }
+    pool.set_active_workers(workers);
+    return ok;
+}
+
 double now_ms() {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
@@ -161,6 +232,7 @@ int main(int argc, char** argv) {
     const float kSentinel = -1.2345e30f;
     const int ns[] = {1, 2, 3, 7, 15, 16, 33, 64, 96, 97, 130};
     int checked = 0, bad = 0;
+    if (!test_lora_pool(pool, formats.front(), W)) ++bad;
     std::mt19937 rng(5);
     for (const Format& fm : formats) {
         for (int n : ns) {
