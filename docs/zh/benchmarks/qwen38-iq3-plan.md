@@ -1,6 +1,6 @@
 # Qwen3.8 Flash-Next IQ3 优化计划
 
-[English](../../benchmarks/qwen38-iq3-plan.md)
+[English](../../benchmarks/qwen38-iq3-plan.md) · [Shodan 缓存容量与七个专家池的实验计划](qwen38-iq3-cache.md)
 
 目标是在保留模型路由和已存储权重的同时，加快单请求生成和冷启动提示词读取。
 保留选中的全部十个专家及其路由权重。关闭 `--route-prior` 和 `--route-tail-skip`。

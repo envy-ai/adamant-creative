@@ -1,6 +1,6 @@
 # Qwen3.8 Flash-Next IQ3 optimization plan
 
-[简体中文](../zh/benchmarks/qwen38-iq3-plan.md)
+[简体中文](../zh/benchmarks/qwen38-iq3-plan.md) · [Shodan cache capacity and seven-pool experiments](qwen38-iq3-cache.md)
 
 The goal is faster single-request generation and cold prompt reads while preserving the model's routing and stored weights.
 Keep all ten selected experts and their router weights. Leave `--route-prior` and `--route-tail-skip` off.
