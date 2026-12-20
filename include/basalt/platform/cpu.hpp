@@ -5,6 +5,7 @@
 #pragma once
 
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace basalt::platform {
@@ -37,5 +38,16 @@ struct CpuInfo {
     int physical_cores = 0;
 };
 CpuInfo cpu_info();
+
+struct CpuDomains {
+    std::string brand;
+    unsigned family = 0, model = 0;
+    int logical = 0;
+    std::vector<std::vector<int>> l3;   ///< One permitted logical processor per physical core.
+};
+
+/// Empty on partial affinity, incomplete cache data or unsupported topology.
+CpuDomains cpu_domains();
+bool set_worker_affinity(std::thread& worker, const std::vector<int>& cores);
 
 }  // namespace basalt::platform

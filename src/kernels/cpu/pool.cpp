@@ -30,6 +30,11 @@ namespace {
 /// first reading, so it does not depend on how many spins that takes to come round.
 class StallClock {
 public:
+    void pause(bool periodic_yield) const {
+        if (periodic_yield && (spins_ & 63u) == 63u) std::this_thread::yield();
+        else _mm_pause();
+    }
+
     bool expired(uint32_t progress) {
         if ((++spins_ & 1023u) != 0) return false;
         const auto now = std::chrono::steady_clock::now();
@@ -80,8 +85,15 @@ void ExpertPool::diag(std::FILE* f) const {
     std::fprintf(f, " for %lld ms\n", (long long) (now_ms() - hstate_ms_.load()));
 }
 
-ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity)
-    : affinity_(affinity), topo_(detect_cpu_topology(true, affinity)) {
+bool ExpertPool::place_workers(const std::vector<std::vector<int>>& masks) {
+    if (masks.size() != threads_.size()) return false;
+    for (size_t i = 0; i < masks.size(); ++i)
+        if (!basalt::platform::set_worker_affinity(threads_[i], masks[i])) return false;
+    return true;
+}
+
+ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity, bool periodic_yield)
+    : affinity_(affinity), topo_(detect_cpu_topology(true, affinity)), periodic_yield_(periodic_yield) {
     n_ = n_workers;
     if (n_ < 1) n_ = 1;
     active_.store(n_);
@@ -209,7 +221,7 @@ void ExpertPool::wait_parked(const char* what) {
     hstate_ms_.store(now_ms(), std::memory_order_relaxed);
     StallClock clock;
     while (parked_.load(std::memory_order_acquire) != (uint32_t) n_) {
-        _mm_pause();
+        clock.pause(periodic_yield_);
         if (clock.expired(parked_.load(std::memory_order_relaxed))) {
             basalt::log::error("basalt", "the CPU expert pool stalled %s (%u of %d workers parked) - stopping the engine "
                                  "so the server can start it again",
@@ -226,7 +238,7 @@ void ExpertPool::wait_done(int n) {
     for (;;) {
         const uint32_t d = done_.load(std::memory_order_acquire);
         if (d >= (uint32_t) n) return;                                // `>=`: never a wait that an overshoot outlives
-        _mm_pause();
+        clock.pause(periodic_yield_);
         if (clock.expired(d)) {                                       // progress restarts the clock
             basalt::log::error("basalt", "the CPU expert pool stalled: %u of %d jobs done, %u of %d workers parked - "
                                  "stopping the engine so the server can start it again",
@@ -239,7 +251,7 @@ void ExpertPool::wait_done(int n) {
 void ExpertPool::wait_ready(int e) {
     StallClock clock;
     while (fused_[(size_t) e].ready.load(std::memory_order_acquire) == 0) {
-        _mm_pause();
+        clock.pause(periodic_yield_);
         if (clock.expired(done_.load(std::memory_order_relaxed))) {
             basalt::log::error("basalt", "the CPU expert pool stalled: the gate/up rows of expert %d of the batch did not finish "
                                  "(%u of %d tasks done, %u of %d workers parked) - stopping the engine so the server can "
