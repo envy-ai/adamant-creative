@@ -4,11 +4,30 @@
 #include "basalt/platform/mapped_file.hpp"
 
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace basalt::models::deepseek41 {
+
+// The mapped ranges outlive this worker. A busy worker drops new predictions.
+class ExpertReadAhead {
+public:
+    ExpertReadAhead();
+    ~ExpertReadAhead();
+    bool submit(const uint8_t* data, uint64_t bytes);
+
+private:
+    std::mutex mutex_;
+    std::condition_variable ready_;
+    const uint8_t* data_ = nullptr;
+    uint64_t bytes_ = 0;
+    bool stop_ = false;
+    std::thread worker_;
+};
 
 // Indexed by layer and expert, independent of the slots occupied during generation.
 class SpillCache {

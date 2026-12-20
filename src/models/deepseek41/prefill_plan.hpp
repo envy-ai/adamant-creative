@@ -50,7 +50,8 @@ struct FileBatch {
 };
 
 /// Bound the prompt reserve on smaller devices so more resident experts can stay on the card.
-inline int prompt_limit(uint64_t total_bytes) {
+inline int prompt_limit(uint64_t total_bytes, int requested = 0) {
+    if (requested == 2048 || requested == 4096 || requested == 8192) return requested;
     if (total_bytes <= (24ull << 30)) return 2048;
     if (total_bytes <= (32ull << 30)) return 4096;
     return kMaxChunk;

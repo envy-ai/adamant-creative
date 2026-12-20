@@ -82,6 +82,9 @@ struct LoadRequest {
     std::string expert_profile;       ///< the routing order of the experts (empty: the file's own order)
     bool learn_experts = false;
     std::string expert_spill_cache;
+    bool expert_retention = false;
+    bool expert_prefetch = false;
+    int prefill_chunk_limit = 0;
     int expert_cache = 0;             ///< VRAM expert slots over all layers (0 or -1: from the free memory)
     uint64_t resident_budget = 0;     ///< bytes the RAM tier may take (0: from the free memory)
     int pool_workers = 0;             ///< CPU pool workers (0: the machine's physical cores)

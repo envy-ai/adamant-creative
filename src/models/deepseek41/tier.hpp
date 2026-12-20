@@ -19,6 +19,7 @@
 #include "basalt/platform/mapped_file.hpp"
 #include "models/deepseek41/placement.hpp"
 #include "models/deepseek41/prompt_host.hpp"
+#include "models/deepseek41/route_predictor.hpp"
 #include "models/deepseek41/tier_policy.hpp"
 
 #include <cuda_runtime.h>
@@ -63,6 +64,7 @@ public:
     ~ExpertTier();
     bool read_expert(int layer, int expert, uint8_t* dst) const;
     void count_routes(int layer, const int32_t* ids, int n) { history_.count(layer, ids, n); }
+    void count_prompt_routes(int layer, const int32_t* ids, int n);
     ExpertTier(const ExpertTier&) = delete;
     ExpertTier& operator=(const ExpertTier&) = delete;
 
@@ -194,6 +196,7 @@ private:
     bool load_rank(std::string& err);
     void seed_copies(int64_t n);
     void preread();
+    void predict(int layer, const Lookup& lk);
     bool pinned(int layer, int e) const { return ram_idx_[(size_t) layer * n_expert_ + e] >= 0; }
     const uint8_t* blob_of(int layer, int e) const;
     const uint8_t* slot_ptr(int32_t slot) const;
@@ -202,12 +205,12 @@ private:
     void finish_swaps();
     void start_swaps();
     void swap_worker();
-    /// Copies (layer, e) from `src` into the least recently used free slot of the layer; the slot, or -1. With `homes_too`
+    /// Copies (layer, e) from `src` into an eligible slot of the layer; the slot, or -1. With `homes_too`
     /// that slot may be a home's, when the layer has a free RAM place for it. `whole`: one copy, for a layer that waits
     /// on it; else pieces, which let a waited copy pass. With `later` the pieces wait in the queue for pump.
     int32_t claim(int layer, int e, const uint8_t* src, cudaStream_t stream, bool homes_too = false, bool whole = false,
                   bool later = false);
-    /// The least recently used free slot of the layer's main card share, or -1; `best` gets its last use.
+    /// The cheapest free slot of the layer's main card share, or -1; `best` gets its last use.
     int32_t oldest_slot(int layer, bool homes_too, uint64_t& best) const;
     /// Moves (layer, e) into the second card when the expert it replaces there was last used policy::kPeerMoveAge
     /// lookups before the main card's oldest.
@@ -225,6 +228,7 @@ private:
     int64_t lent_per_layer_ = 0;            ///< base slots given up by lend_all(), 0 when none
     std::vector<int32_t> res_;              ///< [layer * n_expert + e] VRAM slot or -1
     std::vector<uint64_t> stamp_;           ///< [layer * n_expert + e] last use
+    std::vector<policy::Demand> demand_;    ///< recent routes and a small prior from the placement order
     std::vector<int32_t> owner_;            ///< [slot] expert it holds or is receiving, or -1
     std::vector<uint8_t> busy_;             ///< [slot] a promotion is copying into it
     std::vector<Pending> pending_;
@@ -265,8 +269,12 @@ private:
     size_t jobs_done_ = 0;
     bool quit_ = false;
     uint64_t token_ = 0;
+    uint64_t transfer_in_ = 0, transfer_out_ = 0, declined_ = 0;
     int64_t swapped_ = 0;
     platform::MappedFile file_;             ///< the experts section
+    std::unique_ptr<policy::RoutePredictor> predictor_;
+    std::unique_ptr<ExpertReadAhead> read_ahead_;
+    bool single_token_ = false;
     PromptHost host_;
     std::unique_ptr<core::PeerExperts> peer_;
     std::unique_ptr<prefill::PeerShare> share_;

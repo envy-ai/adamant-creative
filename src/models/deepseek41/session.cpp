@@ -524,6 +524,8 @@ private:
             const uint64_t after = prefillp::chunk_bytes(d, cap, tokens) - prefillp::workspace_bytes(d, cap) + margin;
             if (prefill_ && cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b >= after) {
                 cudaGetLastError();   // a larger size that did not fit left its error behind
+                if (m_.tiers().prefill_chunk_limit)
+                    log::info("basalt deepseek41", "prefill workspace %d tokens, limit %d", cap, m_.prompt_limit());
                 return true;
             }
             prefill_.reset();

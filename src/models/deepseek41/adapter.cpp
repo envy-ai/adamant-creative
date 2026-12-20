@@ -41,10 +41,10 @@ public:
         CacheFormat fmt = CacheFormat::Fp8;
         if (!req.kv.empty() && !ctxp::cache_format(req.kv, fmt)) return {model::Status::Error, "deepseek41: --kv " + req.kv + ": fp8 or fp16"};
         m->set_cache_format(fmt);
+        m->set_tiers(req);
         if (!m->resolve_context(req.max_context, err)) return {model::Status::Error, err};
         m->set_diag_dump(req.diag_dump);
         m->set_diag_tier(req.diag_tier_ram, req.diag_tier_vram);
-        m->set_tiers(req);
         if (!req.peer_devices.empty()) m->set_peer_device(req.peer_devices.front());
         if (req.peer_devices.size() > 1) basalt::log::warn("basalt deepseek41", "one second card holds experts; later cards idle");
         out = std::move(m);
@@ -84,7 +84,6 @@ public:
     const char* model_name() const override { return "DeepSeek-V4.1-Flash"; }
 
     bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int& code) const override {
-        (void) code;
         if (a == "--no-prompt-skip") o.no_prompt_skip = true;
         else if (a == "--spec") { o.spec = std::atoi(args.next("--spec")); o.spec_given = true; }
         else if (a == "--spec-oracle") o.spec_oracle = args.next("--spec-oracle");
@@ -95,6 +94,16 @@ public:
         else if (a == "--diag-tier-frozen") o.diag_tier_frozen = true;
         else if (a == "--no-expert-learning") o.no_expert_learning = true;
         else if (a == "--expert-spill-cache") o.expert_spill_cache = args.next("--expert-spill-cache");
+        else if (a == "--expert-retention") o.expert_retention = true;
+        else if (a == "--expert-prefetch") o.expert_prefetch = true;
+        else if (a == "--prefill-chunk-limit") {
+            const std::string value = args.next("--prefill-chunk-limit");
+            if (value == "2048" || value == "4096" || value == "8192") o.prefill_chunk_limit = std::atoi(value.c_str());
+            else {
+                basalt::log::error("basalt deepseek41", "--prefill-chunk-limit requires 2048, 4096 or 8192");
+                code = 2;
+            }
+        }
         else if (a == "--draft-log") basalt::core::diagnostics().draft_log = args.next("--draft-log");
         else return false;
         return true;

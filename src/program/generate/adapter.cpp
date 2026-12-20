@@ -349,6 +349,9 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
         lreq.expert_profile = o.expert_profile;
         lreq.learn_experts = !o.no_expert_learning && o.expert_profile.empty() && !o.diag_tier_frozen && o.ppl_base.empty();
         lreq.expert_spill_cache = o.expert_spill_cache;
+        lreq.expert_retention = o.expert_retention;
+        lreq.expert_prefetch = o.expert_prefetch;
+        lreq.prefill_chunk_limit = o.prefill_chunk_limit;
         const std::string key = profile_key(model_file.meta());
         {   // what the engine ships for this pack must be there; --expert-profile stands in for the main one
             std::vector<std::string> need;

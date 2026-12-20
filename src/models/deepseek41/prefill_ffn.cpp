@@ -155,7 +155,7 @@ public:
             }
             by[(size_t) hid[(size_t) e]].push_back(e);
         }
-        tier_->count_routes(il, hid.data(), T * K);
+        tier_->count_prompt_routes(il, hid.data(), T * K);
         std::vector<int> used;
         for (int e = 0; e < g_.n_expert; ++e)
             if (!by[(size_t) e].empty()) used.push_back(e);
@@ -706,7 +706,7 @@ private:
             }
             by[(size_t) hid[(size_t) e]].push_back(e);
         }
-        tier_->count_routes(il, hid.data(), T * K);
+        tier_->count_prompt_routes(il, hid.data(), T * K);
         // the main card's rows first, expert by expert (the second card's experts take none here); the second card's block
         // after them
         const std::vector<uint8_t>& away = on_peer_[(size_t) il];

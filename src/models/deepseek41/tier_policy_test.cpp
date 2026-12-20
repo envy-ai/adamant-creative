@@ -1,5 +1,6 @@
 // src/models/deepseek41/tier_policy_test.cpp - the tier admission and placement rules on synthetic id streams.
 #include "models/deepseek41/tier_policy.hpp"
+#include "models/deepseek41/route_predictor.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -17,6 +18,77 @@ static int g_fail = 0;
     } while (0)
 
 int main() {
+    {
+        Demand demand[384]{};
+        demand[2].prior = 1;
+        std::vector<int32_t> ids(130 * 6);
+        for (int t = 0; t < 130; ++t)
+            for (int j = 0; j < 6; ++j) ids[t * 6 + j] = t < 2 ? j : 20 + j;
+        ids[3 * 6] = 3;
+        ids.back() = 4;
+        prompt_demand(demand, 384, ids.data(), (int) ids.size(), 6, 0);
+        CHECK(demand[0].score(0) == 0 && demand[2].score(0) == 1);
+        CHECK(demand[3].score(0) == 1 && demand[4].score(0) == 2);
+        CHECK(demand[20].score(0) == 32 && demand[20].score(16) == 16);
+        CHECK(demand[20].score(96) == 0 && demand[2].score(96) == 1);
+        demand[4].add(1, 2);
+        CHECK(admit_copy(demand[4].score(1), 2, false));
+        CHECK(!admit_copy(demand[4].score(1), 2, true));
+        CHECK(!admit_copy(2, 0, false) && !admit_copy(4, 4, false));
+        CHECK(admit_copy(5, 2, true));
+        Victim v;
+        v.consider(0, true, -1, 0, 40);
+        v.consider(1, false, 0, 40, 40);
+        CHECK(v.slot == -1);
+        v.consider(2, false, replacement_cost(2, true), 10, 40);
+        v.consider(3, false, replacement_cost(3, false), 30, 40);
+        CHECK(v.slot == 3 && v.stamp == 30);
+        v.consider(4, false, 3, 20, 40);
+        CHECK(v.slot == 4);
+        v.consider(5, false, -1, 0, 40);
+        CHECK(v.slot == 5);
+    }
+    {
+        RoutePredictor p(40, 384);
+        for (int t = 0; t < 40; ++t) {
+            int issued = 0;
+            for (int l = 0; l < 40; ++l) {
+                const int ids[] = {l, 100, 101, 102, 103, 104};
+                p.observe(l, ids, 6, ids, 1, [&](int future, int expert) {
+                    CHECK(future == (l + 2) % 40 && expert == future);
+                    ++issued;
+                    return true;
+                });
+            }
+            CHECK(issued == (t < 3 ? 0 : 2));
+        }
+        CHECK(p.hints() == 74 && p.matches() == p.hints());
+        p.reset();
+        // A refused hint spends no budget. A reset cancels the outstanding match.
+        for (int l = 0; l < 5; ++l)
+            p.observe(l, &l, 1, &l, 1, [](int future, int) { return future == 6; });
+        CHECK(p.hints() == 75 && p.matches() == 74);
+        p.reset();
+        for (int t = 0; t < 40; ++t)
+            for (int l = 0; l < 40; ++l)
+                p.observe(l, &l, 1, nullptr, 0, [](int, int) { return false; });
+        for (int l = 0; l < 40; ++l)
+            p.observe(l, &l, 1, nullptr, 0, [](int, int) { return true; });
+        CHECK(p.hints() == 75 && p.matches() == 74);
+    }
+    {
+        // The source layer varies without repetition. Only the previous token predicts layer two.
+        RoutePredictor p(40, 384);
+        for (int t = 0; t < 8; ++t)
+            for (int l = 0; l < 40; ++l) {
+                const int id = l == 2 ? 383 : t;
+                p.observe(l, &id, 1, &id, l == 2 ? 1 : 0, [](int future, int expert) {
+                    CHECK(future == 2 && expert == 383);
+                    return true;
+                });
+            }
+        CHECK(p.hints() == 4 && p.matches() == 4);
+    }
     // admission window: only a repeat inside the window counts, the first miss never does
     CHECK(!repeat_miss(0, 100, kPromoteWindow));
     CHECK(repeat_miss(10 + 1, 10 + kPromoteWindow, kPromoteWindow));

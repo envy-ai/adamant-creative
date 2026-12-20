@@ -2,6 +2,7 @@
 // CPU test can drive them with synthetic id streams.
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 
 namespace basalt::models::deepseek41::policy {
@@ -17,6 +18,59 @@ constexpr uint64_t kPeerMoveAge = 1280;         // lookups (~32 windows) the sec
 inline bool repeat_miss(uint64_t last, uint64_t token, int window) {
     return last != 0 && token + 1 - last <= (uint64_t) window;
 }
+
+// Decay lazily so a token touches only its routes and the slots considered for replacement.
+struct Demand {
+    uint64_t at = 0;
+    int heat = 0;
+    int prior = 0;
+
+    int recent(uint64_t token) const {
+        const uint64_t shifts = token / 16 - at / 16;
+        return shifts >= 6 ? 0 : heat >> shifts;
+    }
+    int score(uint64_t token) const { return prior + recent(token); }
+    void add(uint64_t token, int weight) {
+        heat = std::min(32, recent(token) + weight);
+        at = token;
+    }
+};
+
+inline void prompt_demand(Demand* row, int experts, const int32_t* ids, int n, int used, uint64_t token) {
+    for (int e = 0; e < experts; ++e) {
+        row[e].heat = row[e].recent(token) / 2;
+        row[e].at = token;
+    }
+    for (int i = std::max(0, n - 128 * used); i < n; ++i)
+        row[ids[i]].add(token, i >= n - 16 * used ? 2 : 1);
+}
+
+// A home exchange sends a second blob in the opposite direction.
+inline int replacement_cost(int score, bool home) { return score + (home ? 2 : 0); }
+inline bool admit_copy(int candidate, int victim, bool home) {
+    return candidate > replacement_cost(victim, home) && candidate >= 3;
+}
+
+// Prefer vacant slots, then low replacement cost, then older access.
+struct Victim {
+    int32_t slot = -1;
+    int cost = 0;
+    uint64_t stamp = ~0ull;
+
+    void consider(int32_t id, bool busy, int candidate, uint64_t last, uint64_t now) {
+        if (busy) return;
+        if (last == now) {
+            // Keep the age for the peer comparison even if all local slots are in use.
+            if (slot < 0) stamp = now;
+            return;
+        }
+        if (slot < 0 || candidate < cost || (candidate == cost && last < stamp)) {
+            slot = id;
+            cost = candidate;
+            stamp = last;
+        }
+    }
+};
 
 /// How many experts of every layer each place holds.
 struct Homes {

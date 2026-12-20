@@ -3,6 +3,7 @@
 #include "basalt/core/conversation_store.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/memory.hpp"
 #include "basalt/platform/system.hpp"
 
 #include <algorithm>
@@ -27,6 +28,38 @@ bool publish(const std::string& path, const void* data, size_t bytes) {
 }
 
 }  // namespace
+
+ExpertReadAhead::ExpertReadAhead() : worker_([this] {
+    std::unique_lock<std::mutex> lock(mutex_);
+    for (;;) {
+        ready_.wait(lock, [&] { return stop_ || data_; });
+        if (stop_) return;
+        const uint8_t* data = data_;
+        const uint64_t bytes = bytes_;
+        lock.unlock();
+        platform::advise_willneed(data, bytes);
+        lock.lock();
+        data_ = nullptr;
+    }
+}) {}
+
+ExpertReadAhead::~ExpertReadAhead() {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stop_ = true;
+    }
+    ready_.notify_one();
+    worker_.join();
+}
+
+bool ExpertReadAhead::submit(const uint8_t* data, uint64_t bytes) {
+    std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+    if (!lock || data_ || !data || !bytes) return false;
+    data_ = data;
+    bytes_ = bytes;
+    ready_.notify_one();
+    return true;
+}
 
 std::string SpillCache::path(uint64_t offset, uint64_t bytes) const {
     return dir_ + "/" + std::to_string(offset) + "-" + std::to_string(bytes) + ".expert";

@@ -159,7 +159,7 @@ bool DsModel::resolve_context(int64_t requested, std::string& err) {
         return false;
     }
     ctx_ = p.context;
-    prompt_limit_ = prefillp::prompt_limit(total_b);
+    prompt_limit_ = prefillp::prompt_limit(total_b, tiers_.prefill_chunk_limit);
     const uint64_t full = ctxp::context_bytes(ctx_, ratios, cache_format_);
     core::LoadProgress::kv(core::LoadProgress::cuda(0), ctxp::context_bytes(0, ratios, cache_format_), ctx_, "", full);
     basalt::log::info("basalt deepseek41", "context %lld tokens (caches of a full context: %.2f GiB, --kv %s)%s%s", (long long) ctx_,

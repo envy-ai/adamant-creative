@@ -215,3 +215,10 @@ direct reads into staging and copies from mapped cache files produced identical 
 eight requests (278 generated tokens). Both used the shipped order with 27 GPU, 246 RAM and 111 file
 experts per layer. The counters recorded all 17,112 selections per layer. This checks collection and
 cache reads. The effect of learned placement on new prompts remains unmeasured.
+
+The [DeepSeek performance experiments](../models/deepseek41-performance.md) preserve expert IDs,
+router weights and packed formats for a given router input. `--expert-retention` changes which
+products run on the CPU and GPU. `--prefill-chunk-limit` can change placement, batch width and the
+order of floating-point operations. Both can change rounding and generated tokens. `--expert-prefetch`
+only hints at mapped file reads during single-session, single-token decode. It has no arithmetic
+effect at fixed placement. Greedy parity, performance and BF16 comparisons are pending.

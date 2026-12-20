@@ -83,6 +83,13 @@ int main() {
     // Reopen without a source descriptor. Only the matching model's completed files can satisfy reads.
     cache.open(root, digest, -1, base, blobs);
     CHECK(cache.get(1) && cache.get(2));
+    {
+        ExpertReadAhead reader;
+        CHECK(!reader.submit(nullptr, 0));
+        const auto* file = cache.get(2);
+        reader.submit(file->data(), file->size());
+    }
+    CHECK(!std::memcmp(cache.get(2)->data(), bytes.data() + base + blobs[2].offset, blobs[2].bytes));
     cache.open(root, other, -1, base, blobs);
     CHECK(!cache.get(1) && !cache.get(2));
     const int short_fd = platform::open_write_utf8(dir + "/128-30000.expert");

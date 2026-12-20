@@ -67,6 +67,8 @@ int main() {
     }
     CHECK(prompt_limit(24 * GiB) == 2048 && prompt_limit(32 * GiB) == 4096);
     CHECK(prompt_limit(48 * GiB) == kMaxChunk);
+    CHECK(prompt_limit(24 * GiB, 4096) == 4096 && prompt_limit(24 * GiB, 8192) == 8192);
+    CHECK(prompt_limit(24 * GiB, 123) == 2048 && prompt_limit(48 * GiB, 2048) == 2048);
     Dims d;
     d.n_embd = 5120; d.n_used = 6; d.n_expert = 256; d.n_ff_exp = 2304; d.engram_cols = 8 * 256;
     d.expert_blob_bytes = 6ull << 20;
@@ -79,6 +81,19 @@ int main() {
     CHECK(fixed_bytes(d, 1024) < fixed_bytes(d, 4096));
 
     constexpr int kLong = 1 << 20;   // tokens of a prompt longer than any chunk
+    {
+        Dims iq2 = d;
+        iq2.n_expert = 384;
+        iq2.engram_cols = 24 * 256;
+        iq2.expert_blob_bytes = 12072960;
+        const int cap = prompt_limit(24 * GiB, 8192);
+        for (int chunk : {2048, 4096, 8192}) {
+            const uint64_t free = chunk_bytes(iq2, chunk, kLong) + kMargin;
+            CHECK(plan_chunk(iq2, free, kMargin, kLong, cap).chunk == chunk);
+            CHECK(plan_chunk(iq2, free - 1, kMargin, kLong, cap).chunk == chunk / 2);
+        }
+        CHECK(plan_chunk(iq2, 24 * GiB, kMargin, 1230, cap).chunk == 2048);
+    }
     // plenty of memory: the full chunk
     Fit f = plan_chunk(d, 24 * GiB, kMargin, kLong);
     CHECK(f.chunk == kMaxChunk && f.error.empty());
