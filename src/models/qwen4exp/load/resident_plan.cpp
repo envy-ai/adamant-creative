@@ -1,5 +1,8 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
+#include "basalt/core/device.hpp"
+#include "basalt/core/diag.hpp"
+#include "basalt/models/qwen4exp/iq3_tuning.hpp"
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -69,7 +72,37 @@ int resident_plan(Context& context) {
     // complement to size it from, so it stays at 8192.
     const int64_t kMaxAutoChunk = basalt::kernels::cpu::expert_layout().max_blob > (3u << 19) ? 32768 : 16384;
     int64_t auto_ceiling = std::max<int64_t>(8192, std::min<int64_t>(o.prefill_auto_max, o.max_context));
-    if (o.prefill_auto_fit && !o.resident_cpu_experts) auto_ceiling = 8192;
+    const bool l3 = basalt::core::exp_flag("iq3_l3") == 1;
+    const bool periodic = basalt::core::exp_flag("iq3_yield") == 1;
+    const double ceiling = basalt::core::exp_flag("iq3_prefill");
+    const bool experiment = l3 || periodic || ceiling != 0;
+    iq3::Setup setup;
+    const char* reason = "disabled";
+    uint64_t free_vram = 0;
+    const double quota = basalt::kernels::cpu::cgroup_cpu_quota();
+    if (experiment) {
+        setup.single_device = context.chosen_cards->size() == 1 && !*context.multi_gpu &&
+                              o.peer_device < 0 && o.peer_devices.empty() && o.layer_split.empty() && stages.empty();
+        setup.single_sequence = o.serve && o.batch <= 0 && *context.no_spec && !o.vision && !o.no_pool;
+        setup.standard_routing = o.route_prior == 0 && o.route_tail_skip == 0;
+        setup.layout = g.n_layers == 48 && g.n_expert == 512 && g.n_expert_used == 10 &&
+                       g.n_embd == 2560 && g.n_ff == 640 && o.kv == "int8" && o.kv_resident == 0 &&
+                       iq3::matches_formats(basalt::kernels::cpu::expert_layout().fmt);
+        setup.quota = quota;
+        int ordinal = -1;
+        std::string why;
+        if (setup.single_device && cudaGetDevice(&ordinal) == cudaSuccess &&
+            basalt::core::device_memory(ordinal, free_vram, setup.vram, why))
+            setup.pci_id = basalt::core::device_pci_id(ordinal);
+        setup.cpu = basalt::platform::cpu_domains();
+        reason = iq3::mismatch(setup);
+    }
+    if (o.prefill_auto_fit && !o.resident_cpu_experts) {
+        auto_ceiling = iq3::prompt_limit(setup, {ceiling, o.pcie_probe_gbps, o.profile_merged,
+            o.prefill_auto && !o.prefill_given && !o.vram_elastic_ssd && d_res && xcache.slots() > 128,
+            experiment ? basalt::platform::ram_budget() : 0, free_vram, (uint64_t) o.vram_reserve_mib << 20,
+            auto_ceiling});
+    }
     // The peer tier's fill.  `exclusive` (--peer-exclusive): done before the RAM complement, which then leaves the
     // peer's experts out, so they are read from the file here and held only on the peer.
     auto open_peer = [&](bool exclusive) -> bool {
@@ -222,7 +255,7 @@ int resident_plan(Context& context) {
         in.p_cores = topo.p_cores;
         in.e_cores = topo.e_cores;
         in.hybrid = topo.is_hybrid;
-        in.cpu_quota = cpu::cgroup_cpu_quota();
+        in.cpu_quota = quota;
         const uint64_t lent_bytes =
             (lend_from >= 0 ? (uint64_t) (xcache.slots() - lend_from) * basalt::kernels::cpu::expert_layout().max_blob : 0) +
             stage_lent_bytes;
@@ -277,7 +310,20 @@ int resident_plan(Context& context) {
             if (o.serve) { std::printf("%s\n", line.c_str()); std::fflush(stdout); }
             else basalt::log::info("basalt generate", "%s", line.c_str());
         }
-        auto& pool = pool_store.emplace(plan.pool_workers, affinity);
+        const bool yield = periodic && !reason;
+        pool_store.emplace(plan.pool_workers, affinity, yield);
+        bool placed = false;
+        if (l3 && !reason) {
+            const auto masks = iq3::worker_masks(setup, plan.pool_workers, o.pool_workers_given || o.pool_affinity_given);
+            if (!masks.empty()) {
+                placed = pool_store->place_workers(masks);
+                if (!placed) pool_store.emplace(plan.pool_workers, affinity, yield);
+            }
+        }
+        if (experiment)
+            basalt::log::info("basalt generate", "IQ3 setup %s, L3 %d, yield %d, auto ceiling %lld",
+                              reason ? reason : "matched", (int) placed, (int) yield, (long long) auto_ceiling);
+        auto& pool = *pool_store;
         if (pool.is_hybrid() && pool.affinity() != cpu::PoolAffinity::All) {
             const char* aff_str = pool.affinity() == cpu::PoolAffinity::PCores ? "p-cores" : "auto";
             basalt::log::info("basalt generate", "hybrid CPU detected (%d P-cores / %d threads, %d E-cores), pool workers: %d, affinity: %s",

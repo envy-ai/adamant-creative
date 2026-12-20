@@ -74,17 +74,19 @@ std::vector<int> physical_cores(bool skip_first, PoolAffinity affinity = PoolAff
 
 class ExpertPool {
 public:
-    /// `n_workers` is the worker count (at least 1); the caller sizes it (see program/auto_plan).  Workers are not pinned (the OS places them) and each owns one `ExpertScratch`, so nothing in the token path allocates.
+    /// `n_workers` is the worker count (at least 1); the caller sizes it (see program/auto_plan).  Workers start unpinned and each owns one `ExpertScratch`, so nothing in the token path allocates.
     ///
     /// The host thread joins the drain: `run()` claims jobs itself instead of spinning on `done_`, so the pool uses
     /// every core.
-    explicit ExpertPool(int n_workers, PoolAffinity affinity = PoolAffinity::All);
+    explicit ExpertPool(int n_workers, PoolAffinity affinity = PoolAffinity::All, bool periodic_yield = false);
     /// The watchdog's view of the pool: the batch, the counters, every thread's state.
     void diag(std::FILE* f) const;
     ~ExpertPool();
     ExpertPool(const ExpertPool&) = delete;
     ExpertPool& operator=(const ExpertPool&) = delete;
 
+    /// Call before the first batch. Discard the pool if any worker could not be placed.
+    bool place_workers(const std::vector<std::vector<int>>& masks);
     int workers() const { return n_; }
     /// How many of the workers take work.  The rest stay parked and never claim.
     int active_workers() const { return active_.load(std::memory_order_relaxed); }
@@ -235,6 +237,7 @@ private:
     std::vector<SplitBufMulti> split_multi_;
     PoolAffinity affinity_ = PoolAffinity::All;
     CpuTopology topo_;
+    bool periodic_yield_ = false;
 };
 
 }  // namespace basalt::kernels::cpu

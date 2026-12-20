@@ -3,6 +3,7 @@
 // read back by read_expert_profile.  CPU only: no device is touched.
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/models/qwen4exp/placement.hpp"
+#include "basalt/models/qwen4exp/iq3_tuning.hpp"
 #include "basalt/models/qwen4exp/profile_scope.hpp"
 
 #include <cstdio>
@@ -22,7 +23,62 @@ void check(bool ok, const char* what) {
 }
 }  // namespace
 
+void check_setup() {
+    using namespace basalt::models::qwen4exp::iq3;
+    Setup s;
+    s.cpu = {"AMD Ryzen 9 5950X 16-Core Processor", 25, 33, 32,
+             {{30, 28, 26, 24, 22, 20, 18, 16}, {14, 12, 10, 8, 6, 4, 2, 0}}};
+    s.pci_id = 0x268410deu;
+    s.vram = 24ull << 30;
+    s.single_device = s.single_sequence = s.standard_routing = s.layout = true;
+    const Prompt p{32768, 24, true, true, 1ull << 30, 1024, 512, 32768};
+    check(!mismatch(s) && prompt_limit(s, p) == 32768, "matching CPU, GPU, workload and headroom");
+    const auto masks = worker_masks(s, 15, false);
+    check(masks.size() == 15 && masks[0].size() == 8 && masks[1].size() == 7 && masks[1][0] == 28,
+          "physical L3 masks reserve host capacity");
+    check(worker_masks(s, 15, true).empty() && worker_masks(s, 14, false).empty(), "manual pool policy");
+    auto reject = [&](Setup x) {
+        check(mismatch(x) && worker_masks(x, 15, false).empty() && prompt_limit(x, p) == 8192, "setup fallback");
+    };
+    auto x = s;
+    x.cpu.brand.clear(); reject(x);
+    x = s; x.cpu.family++; reject(x);
+    x = s; x.cpu.model++; reject(x);
+    x = s; x.cpu.logical--; reject(x);
+    x = s; x.cpu.l3.pop_back(); reject(x);
+    x = s; x.cpu.l3[0].pop_back(); reject(x);
+    x = s; x.cpu.l3[0][2] = x.cpu.l3[1][0]; reject(x);
+    x = s; x.quota = 8; reject(x);
+    x = s; x.pci_id = 0; reject(x);
+    x = s; x.pci_id++; reject(x);
+    x = s; x.vram /= 2; reject(x);
+    x = s; x.single_device = false; reject(x);
+    x = s; x.single_sequence = false; reject(x);
+    x = s; x.standard_routing = false; reject(x);
+    x = s; x.layout = false; reject(x);
+    auto fallback = [&](Prompt test) { check(prompt_limit(s, test) == 8192, "prompt fallback"); };
+    auto t = p;
+    t.automatic = false; fallback(t);
+    t = p; t.merged = false; fallback(t);
+    t = p; t.requested = 0; fallback(t);
+    t = p; t.link_gbps = 0; fallback(t);
+    t = p; t.ram_budget = 0; fallback(t);
+    t = p; t.free_vram = t.reserve; fallback(t);
+    t = p; t.ceiling = 16384;
+    check(prompt_limit(s, t) == 16384, "respect smaller context");
+    struct Format { int gu_type, up_type, d_type; };
+    std::vector<Format> fmt;
+    for (int i = 0; i < 48; ++i) {
+        const int gate = i < 20 ? 22 : i < 37 ? 18 : i < 47 ? 21 : 23;
+        fmt.push_back({gate, gate, i < 39 ? 20 : 42});
+    }
+    check(matches_formats(fmt), "mixed IQ3 layout");
+    fmt[4].up_type = 18;
+    check(!matches_formats(fmt), "unexpected up format");
+}
+
 int main() {
+    check_setup();
     using Pair = std::pair<int32_t, int32_t>;
     const int64_t L = 3, E = 4;   // 12 pairs, index = layer * 4 + expert
     basalt::models::qwen4exp::PromptLoans loans;

@@ -13,6 +13,19 @@ Prompt CPU selection uses live expert slots after swaps and KV resizing. A tempo
 experts on the GPU. A changed CPU/GPU assignment can change rounding. Check pinned greedy output, then
 run decode PPL/KLD with adaptive placement and prompt loans. These checks are pending.
 
+The single-device server accepts `--exp iq3_profiles=1` with `--expert-profile-save PATH`. It appends a
+suffix derived from the pack header, adapter contents, scale, merge mode and startup cache byte budget.
+The ranking must agree with its inverse table. A missing or invalid ranking leaves the starting profile in place.
+Use a separate writable path. With adaptive swaps disabled a saved ranking can still be read.
+
+`--exp iq3_l3=1,iq3_yield=1` requests independent L3 worker placement and periodic yields during waits.
+Both require the mixed IQ3 layout, single-sequence text serving, int8 KV, default routing, speculation off,
+one desktop RTX 4090 and the full Ryzen 9 5950X topology. Explicit worker or affinity options skip placement.
+On builds supporting merged adapters, `--exp iq3_prefill=16384` or `32768` raises the private arena ceiling
+only with the same match, no explicit prefill flag, RAM and VRAM headroom and a measured link of at least
+20 GB/s. KV-aware loan limits and chunk balancing still apply. Chunk changes can alter rounding.
+All three experiments default off pending matched profiles, greedy checks and decode quality measurements.
+
 ## Ampere (sm_86)
 
 `include/basalt/cuda_target.hpp` accepts compute capability 8.6 alongside 8.9;
