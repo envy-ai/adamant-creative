@@ -83,6 +83,11 @@ int Runtime::next_line_within(std::string& out, int ms) {
 
 bool Runtime::halted() {
     if (stop_req.load() || stdin_lost.load()) return true;
+    const auto id = background_id.load();
+    if (id && cancel_id.load() == id) {
+        stop_req.store(true);
+        return true;
+    }
     if (basalt::platform::ram_guard_level() != basalt::platform::RamLevel::Critical) return false;
     ram_stop.store(true);
     return true;
@@ -213,6 +218,8 @@ int Runtime::init_protocol() {
         };
         while (getline_fd(l)) {
             if (!l.empty() && l.back() == '\r') l.pop_back();
+            if (l.rfind("INTERRUPT ", 0) == 0) { interrupt_id.store(std::strtoull(l.c_str() + 10, nullptr, 10)); continue; }
+            if (l.rfind("BGCANCEL ", 0) == 0) { cancel_id.store(std::strtoull(l.c_str() + 9, nullptr, 10)); continue; }
             if (l == "STOP") { stop_req.store(true); continue; }
             if (l.rfind("GENT ", 0) == 0 || l.rfind("SGENT ", 0) == 0 || l.rfind("BGENT ", 0) == 0) {
                 std::string rewritten;

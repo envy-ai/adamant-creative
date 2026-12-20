@@ -16,6 +16,14 @@ void Runtime::start_guard() {
 
 void Runtime::shed_if_low() {
     if (basalt::platform::ram_guard_level() == basalt::platform::RamLevel::Ok) return;
+    if (priority_parked && !priority_parked->discarded) {
+        priority_parked->discarded = true;
+        priority_parked->image = {};
+        std::vector<unsigned char>().swap(priority_parked->guard);
+        basalt::platform::release_free_heap();
+        basalt::log::warn("basalt priority", "RAM low, suspended request dropped");
+        return;
+    }
     const uint64_t drop = basalt::platform::ram_guard_drops();
     if (drop == shed_drop) return;
     shed_drop = drop;

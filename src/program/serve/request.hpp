@@ -100,6 +100,7 @@ protected:
     const char* finish{};
     std::string kv_stop{};   // the next window could not be backed: the request ends on this error
     int64_t produced_n{};
+    int64_t priority_rows{};
     int64_t draft_offered{};
     int64_t draft_accepted{};
     double decode_ms{};
@@ -129,6 +130,7 @@ protected:
     Flow begin_quality_gate(const std::string& base, const std::string& out, int most_rows);
     Flow read_prompt();
     std::array<int64_t, 4> prompt_cuts() const;
+    virtual Flow priority_boundary(int64_t, bool) { return Flow::proceed; }
     virtual Flow decode() = 0;
     Flow complete();
     template <class B> Flow decode_loop(B& b);

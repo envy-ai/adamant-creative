@@ -16,6 +16,10 @@ public:
     static constexpr bool kLogprobs = true;
     // ---- the window loop's calls; defined in the one file that instantiates it
     Flow decode_begin();
+    Flow background();
+    Flow priority_boundary(int64_t position, bool reading) override;
+    struct Parking;
+    Parking* parking{};
     std::unique_ptr<basalt::core::DecodeRollback> rollback;
     int64_t guard_left = 0;
     bool guard_step(bool forced, bool eos, bool& ended);

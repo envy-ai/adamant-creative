@@ -19,6 +19,8 @@ public:
     bool save_point(size_t position, std::string& error);
     bool restore_point(std::vector<int32_t>& consumed, std::string& error);
     size_t bytes() const { return bytes_; }
+    bool park(std::vector<unsigned char>& host);
+    cudaError_t resume(const std::vector<unsigned char>& host);
 
     // Observe each consumed prefix in order, starting at the first sampled head.
     bool record(size_t position, std::string& error);

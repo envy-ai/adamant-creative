@@ -166,6 +166,7 @@ public:
     bool supports_decision_scores() const override {
         return !pipe_on && !(o.batch > 0 && o.batch_groups > 1 && !stages.empty());
     }
+    bool supports_priority() const override { return o.batch <= 0 && !multi_gpu && !peer.valid(); }
     bool supports_prefix_pin() const override { return o.batch <= 0 && o.prompt_cache >= 3; }
     void at_exit() override;
     void tandem_command(const std::string& line) override;

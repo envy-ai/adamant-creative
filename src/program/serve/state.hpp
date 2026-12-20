@@ -94,6 +94,7 @@ public:
     virtual bool supports_logprobs() const { return false; }
     virtual bool supports_raw_logit() const { return false; }
     virtual bool supports_decision_scores() const { return false; }
+    virtual bool supports_priority() const { return false; }
     virtual bool supports_prefix_pin() const { return false; }
     bool supports_decision_prefix_pin() const {
         return supports_decision_scores() &&
@@ -185,6 +186,14 @@ public:
     std::map<uint64_t, std::vector<int32_t>> gent_ids{};   // tokenized prompts waiting for their request line, by sequence
     uint64_t gent_seq{};
     std::atomic<bool> stop_req{};
+    std::atomic<uint64_t> interrupt_id{}, cancel_id{}, background_id{};
+    struct ParkedRequest {
+        basalt::core::SavedConversation image;
+        std::vector<unsigned char> guard;
+        bool discarded{};
+    };
+    ParkedRequest* priority_parked{};
+    bool priority_continue{}, priority_abandon{};
     std::atomic<bool> stdin_lost{};
     std::mutex in_mu{};
     std::condition_variable in_cv{};

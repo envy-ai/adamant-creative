@@ -157,7 +157,7 @@ Flow Request::restore() {
     in_live = parked.live;
     // the disk tier, when it holds a longer start than every other source: read back cut at its match, after the
     // RAM guard's wait below (the read takes RAM)
-    on_disk = !runtime_.tandem_active && runtime_.disk.enabled() ? runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, want_cvec)
+    on_disk = !runtime_.tandem_active && !runtime_.background_id.load() && runtime_.disk.enabled() ? runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, want_cvec)
                        : basalt::core::ConversationStore::Match{};
     from_disk = on_disk.tokens > std::max({resume, slot_tokens, parked.tokens});
     if (!from_disk && parked.tokens > std::max(resume, slot_tokens)) incoming.emplace(runtime_.conversations->take(parked.index));
@@ -166,6 +166,11 @@ Flow Request::restore() {
     // wait, and the request then ends as cancelled.  A request that only continues the live conversation by a
     // few tokens (the server's wrap-up after a thinking budget) is part of a reply already streaming: no wait.
     if (!runtime_.batch_on() && basalt::platform::ram_guard_level() != basalt::platform::RamLevel::Ok) {
+        if (runtime_.background_id.load()) {
+            std::printf("ERR background parking unavailable: RAM low\n");
+            std::fflush(stdout);
+            return Flow::next;
+        }
         runtime_.shed_if_low();
         if (!basalt::platform::ram_continues_live(from_live && !incoming && !from_disk && slot_source < 0,
                                                    n - resume)) {

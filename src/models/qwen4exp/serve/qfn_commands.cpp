@@ -146,7 +146,7 @@ void QfnRuntime::print_info() {
                     "expert_slots_primary=%lld expert_cache_primary_mib=%lld spec=%d "
                     "mtp_max=%d lookup=%d vram_free_mib=%lld cvec=%s arena_mib=%lld pool_workers=%d pcie_frac=%.2f "
                     "conversation_cache_mib=%lld conversation_cache_slots=%d "
-                    "conversation_cache_min_free_mib=%lld conversation_cache_min_tokens=%d tail_role_token=%lld vram_elastic=%d%s tandem=%d quant=%s gpus=%s engine=" BASALT_VERSION "\n",
+                    "conversation_cache_min_free_mib=%lld conversation_cache_min_tokens=%d tail_role_token=%lld vram_elastic=%d%s tandem=%d quant=%s gpus=%s priority=%d engine=" BASALT_VERSION "\n",
                     (long long) n_vocab, (long long) o.max_context, o.kv.c_str(),
                     (long long) (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1
                                      ? ss.qsa_states[ss.qsa_primary()].n_slots * 4 : 0),
@@ -164,13 +164,13 @@ void QfnRuntime::print_info() {
                                    " slot0_solo=" + std::to_string(slot0_is_solo ? 1 : 0) +
                                    " solo_any_slot=" + std::to_string(slot0_is_solo ? 1 : 0)).c_str() : "",
                     o.tandem_vector && slot0_is_solo && !peer.valid() && !mtp_on && stages.empty() ? 1 : 0,
-                    quant_label.c_str(), gpu_ids.c_str());
+                    quant_label.c_str(), gpu_ids.c_str(), (int) supports_priority());
     }
 }
 
 Flow QfnRuntime::run_request() {
     QfnRequest request(*this);
-    return request.execute();
+    return background_id.load() ? request.background() : request.execute();
 }
 
 int QfnRuntime::init_before_input() {

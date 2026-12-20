@@ -75,6 +75,9 @@ public:
     /// A new request: the draft head's extra rows are cleared, and the tokens of the prompt that the
     /// draft subset lacks queue for them.
     void begin_request(const int64_t* prompt, int64_t n);
+    struct ContextRows { std::vector<int32_t> active, pending; };
+    ContextRows context_rows() const { return {xlist_, xpend_}; }
+    void restore_rows(const ContextRows& rows);
     /// The target's candidates at a window's committed rows (`n` ids, -1 skipped): the ones the subset lacks queue for
     /// context rows, while some stay free for the reply's own picks.
     void note_candidates(const int32_t* ids, int n);

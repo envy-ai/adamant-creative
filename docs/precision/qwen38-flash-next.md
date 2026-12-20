@@ -155,6 +155,30 @@ sequence, and its output does not depend on the window width either.
   of one grafted pack differed from its source and gained no speed; no BF16 gate was run on it, so such an asset is not validated as a
   production replacement.
 
+## Background inference
+
+[Background priority](../running.md#background-inference) transfers the current KV representation, indexer, GDN,
+PLE and draft state without conversion. The same request keeps its next input, penalty history, grammar, guard
+and draft decisions. Sampling uses the original seed and absolute position. Background prefill uses smaller
+parts and disables paired speculative windows. Chunk geometry can change rounding relative to foreground mode.
+Adaptive expert placement and relaxed drafting can also affect output. GPU parity, PPL/KLD and timing remain unmeasured.
+
+Run only on an idle test GPU. Use the enforced power limit in watts and a private profile. The example assumes
+a 360 W limit. Repeat with production speculation settings and multiple seeds.
+
+```sh
+python3 tests/program/priority_test.py --engine tmp/build-priority/bin/basalt --power-w 360 --tokens 81920 -- \
+  --model "$PACK" --gpu 0 --max-context 131072 --prompt-cache 6 --spec 0 --expert-cache 5750
+```
+
+The test compares uninterrupted and interrupted **background** token IDs, checks foreground prefix reuse, and
+reports time to first token measured from the interrupt, its difference from a warm control, and wall time.
+Divide token counts by the matching active seconds for throughput. Inspect `basalt priority` for `park_ms`,
+`scene_restore_ms`, `switch_ms`, `resume_ms`, snapshot bytes, process RSS and device-wide used MiB at handoff.
+These memory samples can miss transient peaks. `replayed` counts committed rows beyond the final consumed
+history, including deliberate guard rewrites. Expect zero for this test. Require one prefill and two decode
+switches. Check the ordinary decode path against the [BF16 reference](quality.md#the-bf16-reference) before rollout.
+
 ## Request grammar
 
 - **[Token prefixes](../generation-guards.md#triggered-word-beginnings)** restrict one sampled row after any forced replay. Eligible tokens retain the request's bias. Other tokens receive negative infinity. The sampler restores the request bias for subsequent rows. Reported token log probabilities use the original logits. Model weights, accumulation and cache precision stay unchanged.

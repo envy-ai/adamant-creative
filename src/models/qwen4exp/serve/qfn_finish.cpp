@@ -5,6 +5,10 @@
 namespace basalt::models::qwen4exp::serve {
 
 Flow QfnRequest::complete_begin() {
+    if (parking && !cancelled) {
+        basalt::log::info("basalt priority", "committed=%lld replayed=%lld",
+                          (long long) priority_rows, (long long) (priority_rows - (int64_t) consumed.size()));
+    }
     // the last commit (set_commit_async): the session is complete before anything reads or copies it
     if (!runtime_.ver.wait_commit(runtime_.err) || (runtime_.pipe_on && !runtime_.ver_b.wait_commit(runtime_.err))) {
         std::printf("ERR %s\n", runtime_.err.c_str());

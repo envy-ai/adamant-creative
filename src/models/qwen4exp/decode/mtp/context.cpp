@@ -46,6 +46,15 @@ void MtpDrafter::begin_request(const int64_t* prompt, int64_t n) {
     for (int64_t i = from; i < n; ++i) ctx_note(prompt[i]);
 }
 
+void MtpDrafter::restore_rows(const ContextRows& rows) {
+    if (n_xcap_ == 0) return;
+    const OnDevice on_device(device_);
+    begin_request(nullptr, 0);
+    for (auto t : rows.active) ctx_note(t);
+    ctx_flush(cs_);
+    for (auto t : rows.pending) ctx_note(t);
+}
+
 // The queued tokens' head rows into the next free context rows, ahead of the draft graphs on the same stream.
 void MtpDrafter::ctx_flush(cudaStream_t cs) {
     if (xpend_.empty()) return;

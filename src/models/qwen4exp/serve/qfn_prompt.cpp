@@ -158,6 +158,7 @@ Flow QfnRequest::read_to(int64_t to) {
         cancelled = true;   // stopped while reading the prompt: refill the lent slots below, then DONE cancel
         return Flow::quit;
     }
+    if (parking) priority_rows += rto - at;
     at = to;
     resumed_chunk = 0;   // the later parts are planned as the read they continue planned them
     runtime_.ov_post = nullptr;

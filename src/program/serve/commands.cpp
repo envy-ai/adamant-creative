@@ -10,11 +10,15 @@ struct BusyClock {
     double& total;
     bool& on;
     Clock::time_point t0;
-    BusyClock(double& total_, bool& on_, Clock::time_point& from) : total(total_), on(on_), t0(Clock::now()) {
+    bool nested;
+    BusyClock(double& total_, bool& on_, Clock::time_point& from)
+        : total(total_), on(on_), t0(Clock::now()), nested(on_) {
+        if (nested) return;
         from = t0;
         on = true;
     }
     ~BusyClock() {
+        if (nested) return;
         total += std::chrono::duration<double>(Clock::now() - t0).count();
         on = false;
     }
@@ -36,7 +40,7 @@ std::vector<ImgKey> Runtime::imgs_below(const std::vector<ImgKey>& all, int64_t 
 bool Runtime::batch_on() { if (tandem_active) return false; for (const BSlot& b : bs) if (b.active) return true; return false; }
 
 Flow Runtime::dispatch() {
-    if (tandem_active) {
+    if (tandem_active || priority_parked) {
         if (!next_line(line)) return Flow::quit;
     } else if (batch_on() || windows_in_flight()) {
         if (!try_next_line(line)) {
@@ -62,6 +66,11 @@ Flow Runtime::dispatch() {
             if (!parking) break;
         }
         if (!got && !next_line(line)) return Flow::quit;
+    }
+    if (priority_parked && (line == "CONTINUE" || line == "ABANDON")) {
+        priority_continue = line == "CONTINUE";
+        priority_abandon = !priority_continue;
+        return Flow::next;
     }
     if (line == "TBEGIN" || line == "TEND" || line.rfind("TSTEP ", 0) == 0 ||
         line.rfind("TSAVE ", 0) == 0 || line.rfind("TRESTORE ", 0) == 0 || line.rfind("TDIGEST ", 0) == 0) {
@@ -170,6 +179,19 @@ Flow Runtime::dispatch() {
         ~BusyScope() { basalt::core::progress().busy.store(false); basalt::core::progress_at("idle"); }
     } busy_scope;
     const BusyClock busy(busy_s, busy_on, busy_from);
+    if (line.rfind("BACKGROUND ", 0) == 0) {
+        const auto ticket = std::strtoull(line.c_str() + 11, nullptr, 10);
+        if (!next_line(line)) return Flow::quit;
+        if (!ticket || priority_parked || line.rfind("GEN ", 0) != 0 || !supports_priority()) {
+            std::printf("ERR bad request: background priority unavailable\n");
+            std::fflush(stdout);
+            return Flow::next;
+        }
+        background_id.store(ticket);
+        const Flow result = run_request();
+        background_id.store(0);
+        return result;
+    }
     return run_request();
 }
 

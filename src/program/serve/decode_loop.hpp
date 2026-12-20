@@ -40,6 +40,9 @@ Flow Request::decode_loop(B& b) {
     std::vector<double> decision_scores;
     const std::vector<int64_t>& eos_ids = runtime_.o.eos_ids;
     while (!runtime_.tandem_active && !cancelled && produced_n < max_new && (!in_slot || solo_req)) {   // (a batch slot's first token comes from the batch window)
+        if (runtime_.background_id.load()) {
+            if (const auto flow = priority_boundary(p, false); flow != Flow::proceed) return flow;
+        }
         int T = 1;
         if constexpr (kSpec) T = b.draft_window();
         if (first_window) T = (int) (n - fold_p0);
@@ -170,6 +173,7 @@ Flow Request::decode_loop(B& b) {
             return Flow::error;
         }
         for (int i = 0; i < keep; ++i) consumed.push_back(window[(size_t) i]);
+        if (runtime_.background_id.load()) priority_rows += keep;
         draft_offered += T - 1 - e0;
         draft_accepted += a - e0;
         first_window = false;

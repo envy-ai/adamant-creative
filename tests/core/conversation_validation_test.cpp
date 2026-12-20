@@ -207,6 +207,38 @@ void fixture(int format, int experts, bool zero_qsa, bool ple) {
     SavedConversation full,incremental;
     check(conversation_snapshot_save(full,view,ss,g,draft.st,error), "full capture through host transfer backend");
     const size_t full_copies = copied_bytes;
+    {
+        auto scene = full;
+        scene.checkpoints.front().pinned = true;
+        auto background = full;
+        background.checkpoints.clear();
+        background.live.ids.back() = 99;
+        background.live.state_a.front() ^= 1;
+        for (auto& kv : background.kv)
+            kv.k.visit(0, 1, [](uint8_t* byte, size_t, size_t) { *byte ^= 1; return true; });
+        for (int round = 0; round < 3; ++round) {
+            for (auto* saved : {&scene, &background}) {
+                check(conversation_snapshot_restore(*saved, ss, g, draft.st, error) == ConversationRestore::restored,
+                      "switch between two host images in the same session");
+                check(same(gdn, saved->live.state_a) && same(history, saved->live.state_b) &&
+                      ss.ple_prev[1] == saved->live.ids.back(), "the active image owns the running state");
+                for (size_t i = 0; i < saved->kv.size(); ++i) {
+                    const bool main = i + 1 < saved->kv.size();
+                    check(conversation_kv_verify(saved->kv[i], main ? layers[i] : draft.st, g, 9,
+                                                 main, fingerprint, error), "main and draft KV after a switch");
+                }
+                SavedConversation next;
+                const ConversationView current{saved->live.ids, saved->live.imgs, saved->checkpoints, true};
+                check(conversation_snapshot_save(next, current, ss, g, draft.st, error), "repark the active image");
+                *saved = std::move(next);
+            }
+            check(scene.checkpoints.size() == 1 && scene.checkpoints.front().pinned &&
+                  scene.checkpoints.front().ids == image.checkpoints.front().ids && background.checkpoints.empty(),
+                  "switching preserves the scene pin independently of background state");
+        }
+    }
+    check(conversation_snapshot_restore(full, ss, g, draft.st, error) == ConversationRestore::restored,
+          "restore before incremental capture");
     ConversationKvReuse reuse{full.kv,9,9,{}};
     size_t peak = 0, reused = 0;
     check(conversation_snapshot_capture_bytes(reuse,view,ss,g,draft.st,peak,error), "incremental capture admission without transfers");

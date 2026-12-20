@@ -64,6 +64,21 @@ bool DecodeRollback::reserve(SessionState& ss, const ModelGeometry& g, size_t st
     return true;
 }
 
+bool DecodeRollback::park(std::vector<unsigned char>& host) {
+    if (!buffer_ || host.size() != bytes_ ||
+        cudaMemcpy(host.data(), buffer_, bytes_, cudaMemcpyDeviceToHost) != cudaSuccess ||
+        cudaFree(buffer_) != cudaSuccess) return false;
+    buffer_ = nullptr;
+    return true;
+}
+
+cudaError_t DecodeRollback::resume(const std::vector<unsigned char>& host) {
+    if (buffer_ || host.size() != bytes_) return cudaErrorInvalidValue;
+    const auto status = cudaMalloc(&buffer_, bytes_);
+    if (status != cudaSuccess) return status;
+    return cudaMemcpy(buffer_, host.data(), bytes_, cudaMemcpyHostToDevice);
+}
+
 bool DecodeRollback::transfer(size_t pos, bool save, std::string& error) {
     auto& ss = *session_;
     ConversationStateSizes z;
