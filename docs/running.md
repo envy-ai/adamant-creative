@@ -46,6 +46,33 @@ A failed device transfer stops the engine. There is no resume after a process re
 
 See [the validation procedure](precision/qwen38-flash-next.md#background-inference) for the timing and parity checks.
 
+### Background stream progress
+
+When `GET /health` reports `background_progress: 1`, opt in on each streaming background chat request.
+Setting `include_progress` to true on a foreground or nonstreaming chat returns HTTP 400.
+
+```json
+{"model":"basalt","priority":"background","stream":true,"stream_options":{"include_progress":true},"messages":[{"role":"user","content":"Summarize the last scene."}]}
+```
+
+Read ordinary SSE `data:` chunks on this connection. Progress chunks share the completion `id` and have
+an empty `choices[0].delta`, a null `finish_reason` and this extra top-level field.
+
+```json
+{"adamant_progress":{"state":"paused","phase":"prefill","prompt_tokens":56227,"completed_tokens":52224,"cached_tokens":51712,"fresh_tokens":512}}
+```
+
+- `prompt_tokens` counts the original rendered input, including template tokens. Later internal continuations keep that total.
+- `cached_tokens` counts the exact prefix the engine restored. It stays fixed. `fresh_tokens` counts newly processed input.
+- `completed_tokens` is their sum. Divide by `prompt_tokens` for the fill fraction. Generated text never increases it.
+- `state: prefill` reports the initial cache hit (zero on a miss) and completed chunks. The first decode window
+  processes the last prompt token. `state: decode` reports full input on the first sampled row or successful completion.
+- `state: paused` means the engine parked this request. `state: resumed` means the server sent the command to
+  continue. Both preserve the counts and `phase` (`prefill` or `decode`). A restore error can still follow.
+
+Ignore keep-alive comments. Only the ordinary final chunk carries usage. Handle errors and `[DONE]` as usual.
+The stream can end while paused. Omitting the option leaves the stream unchanged.
+
 ## Text decisions
 
 Send `POST /v1/systemone` with a model from `GET /v1/models`, a text or JSON `state`, and named questions.

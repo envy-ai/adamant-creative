@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 from serve.api.prefix import REQUEST_KEY as PIN
-from serve.engine.priority import BACKGROUND, PriorityGate
+from serve.engine.priority import BACKGROUND, BACKGROUND_PROGRESS, BackgroundProgress, PriorityGate
 from serve.engine.process import ProcessEngine
 
 
@@ -16,6 +16,7 @@ class Peer:
         self.lines = queue.Queue()
         self.commands = []
         self.count = 0
+        self.cached = 0
         self.seed = 0
         self.parked = False
         self.stage = threading.Event()
@@ -37,6 +38,7 @@ class Peer:
         if cmd == "GEN" and not self.parked:
             self.seed = int(next(t[5:] for t in args if t.startswith("seed=")))
             self.rng = random.Random(self.seed)
+            self.send(f"RESUME {self.cached}")
             self.send("PP 512 1024 1 1")
             self.stage.set()
         elif cmd == "INTERRUPT":
@@ -52,9 +54,9 @@ class Peer:
             self.count += 1
             self.send(f"T {self.rng.randrange(100)}")
             if self.count == 3:
-                self.send("DONE 3 1024 1 1 stop 0 0 0")
+                self.send(f"DONE 3 1024 1 1 stop 0 0 {self.cached}")
         elif cmd == "ABANDON":
-            self.send("DONE 0 1024 0 0 cancel 0 0 0")
+            self.send(f"DONE 0 1024 0 0 cancel 0 0 {self.cached}")
         elif cmd != "BGCANCEL":
             raise AssertionError(msg)
 
@@ -143,6 +145,39 @@ class Priority(unittest.TestCase):
         self.assertNotIn("STOP", self.peer.commands)
         self.assertEqual(self.engine.last['finish'], 'cancel')
         self.assertTrue(self.peer.lines.empty())
+
+    def test_continuation_keeps_original_prompt_counts(self):
+        progress = BackgroundProgress()
+        self.assertEqual(list(progress.start(100, 50))[0].completed_tokens, 50)
+        self.assertEqual(progress.advance(64, 100).fresh_tokens, 14)
+        for pos, total in ((61, 100), (64, 100), (70, 101), (101, 100)):
+            self.assertIsNone(progress.advance(pos, total))
+        self.assertEqual(list(progress.decode())[0].completed_tokens, 100)
+        self.assertEqual(list(progress.start(125, 80)), [])
+        self.assertIsNone(progress.advance(124, 125))
+        self.assertEqual(list(progress.decode()), [])
+        self.assertEqual(progress.event("paused"), ("paused", "decode", 100, 100, 50, 50))
+
+    def test_disconnect_on_pause_event(self):
+        self.peer.cached = 256
+        release = self.turn(True)
+        bg = self.engine.generate([3]*1024, 3, {BACKGROUND: self.gate, "seed": 13,
+                                               BACKGROUND_PROGRESS: BackgroundProgress()}, self.cancel)
+        self.assertEqual(next(bg).cached_tokens, 256)
+        self.assertEqual(next(bg).fresh_tokens, 256)
+        with ThreadPoolExecutor(1) as pool:
+            fg = pool.submit(self.foreground, 10)
+            self.assertTrue(self.gate.interrupt.wait(2))
+            self.assertEqual(next(bg).state, "paused")
+            try:
+                self.assertEqual(fg.result(3), [777])
+            finally:
+                bg.close()
+                release()
+        self.assertIn("ABANDON", self.peer.commands)
+        self.assertNotIn("CONTINUE", self.peer.commands)
+        self.assertTrue(self.peer.lines.empty())
+        self.assertFalse(self.gate.paused)
 
     def test_disconnect_racing_park(self):
         release = self.turn(True)

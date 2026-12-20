@@ -5,13 +5,15 @@ import threading
 import time
 from typing import Iterator, Protocol
 
+from serve.engine.priority import ProgressEvent
 from serve.engine.slots import AdmissionQueue
 from serve.util.text import IM_END
 
 
 class Engine(Protocol):
     max_context: int
-    def generate(self, ids: list[int], max_new: int, sampling: dict, cancel: threading.Event) -> Iterator[int | dict | None]: ...
+    def generate(self, ids: list[int], max_new: int, sampling: dict,
+                 cancel: threading.Event) -> Iterator[int | dict | ProgressEvent | None]: ...
 
 
 class MockEngine:

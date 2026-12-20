@@ -43,6 +43,33 @@
 
 计时和一致性检查请参阅[验证步骤](precision/qwen38-flash-next.md#后台推理)。
 
+### 后台流式进度
+
+当 `GET /health` 返回 `background_progress: 1` 时，可为每个后台流式聊天请求单独启用进度报告。
+前台或非流式聊天请求将 `include_progress` 设为 true 会返回 HTTP 400。
+
+```json
+{"model":"basalt","priority":"background","stream":true,"stream_options":{"include_progress":true},"messages":[{"role":"user","content":"Summarize the last scene."}]}
+```
+
+从同一连接读取普通 SSE `data:` 数据块。进度块使用相同的补全 `id`，`choices[0].delta` 为空对象，
+`finish_reason` 为 null，另含以下顶层字段。
+
+```json
+{"adamant_progress":{"state":"paused","phase":"prefill","prompt_tokens":56227,"completed_tokens":52224,"cached_tokens":51712,"fresh_tokens":512}}
+```
+
+- `prompt_tokens` 是原始输入渲染后的词元总数，包含模板词元。后续内部续写保持该总数不变。
+- `cached_tokens` 是引擎实际恢复的精确前缀词元数，保持不变。`fresh_tokens` 是新处理的输入词元数。
+- `completed_tokens` 是两者之和。除以 `prompt_tokens` 即可得到填充比例。生成的文本不计入该数值。
+- `state: prefill` 报告初始缓存命中数（未命中时为零）和已完成的分块。第一个解码窗口处理最后一个提示词元。
+  首次采样或成功完成时，`state: decode` 表示输入全部处理完毕。
+- `state: paused` 表示引擎已暂停该请求并保存状态。`state: resumed` 表示服务器已发出继续指令。
+  两者都保留计数及 `phase`（`prefill` 或 `decode`）。之后仍可能发生恢复错误。
+
+忽略保活注释。只有普通的最后一个数据块包含用量。照常处理错误和 `[DONE]`。
+流可能在暂停期间结束。省略该选项时流的行为保持不变。
+
 ## 文本判定
 
 向 `POST /v1/systemone` 发送请求，包含从 `GET /v1/models` 获取的模型名、文本或 JSON 格式的

@@ -2,10 +2,50 @@
 from contextlib import contextmanager
 import itertools
 import threading
+from typing import NamedTuple
 
 
 BACKGROUND = object()
+BACKGROUND_PROGRESS = object()
 _ids = itertools.count(1)
+
+
+class ProgressEvent(NamedTuple):
+    state: str
+    phase: str
+    prompt_tokens: int
+    completed_tokens: int
+    cached_tokens: int
+    fresh_tokens: int
+
+
+class BackgroundProgress:
+    """One HTTP request, including any extra engine runs to finish thinking or a tool call."""
+
+    def __init__(self):
+        self.total = self.cached = self.completed = 0
+
+    def event(self, state):
+        phase = "decode" if self.completed == self.total else "prefill"
+        return ProgressEvent(state, phase, self.total, self.completed, self.cached, self.completed - self.cached)
+
+    def start(self, total, cached):
+        if self.total or not 0 <= cached < total:
+            return
+        self.total = total
+        self.cached = self.completed = cached
+        yield self.event("prefill")
+
+    def advance(self, position, total):
+        # PP positions include reused tokens. The last input row is committed by the first decode window.
+        if total == self.total and self.completed < position < total:
+            self.completed = position
+            return self.event("prefill")
+
+    def decode(self):
+        if self.completed < self.total:
+            self.completed = self.total
+            yield self.event("decode")
 
 
 class PriorityGate:
@@ -94,12 +134,14 @@ class PriorityGate:
         if not self.foreground:
             self.interrupt.clear()
 
-    def park(self):
+    def park(self, paused=None):
         """On generator close still wait for the foreground reader before sending cancellation."""
         with self.cv:
             self.paused = True
             self.cv.notify_all()
         try:
+            if paused is not None:
+                yield paused
             while True:
                 with self.cv:
                     if self.cv.wait_for(lambda: not self.foreground, 5):

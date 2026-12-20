@@ -25,7 +25,7 @@ from serve.engine.guards import available as guards_available, creative_availabl
 from serve.api.logprobs import check_engine as check_logprobs_engine, requested as requested_logprobs
 from serve.api.prefix import REQUEST_KEY as PREFIX_KEY, checked as checked_prefix, supported as prefix_supported
 from serve.config import checked_sampling
-from serve.engine.priority import BACKGROUND
+from serve.engine.priority import BACKGROUND, BACKGROUND_PROGRESS, BackgroundProgress
 from serve.frontend import anthropic_to_messages, forced_call, images_of, openai_to_messages
 from serve.api.openai import openai_chunks, openai_collect
 from serve.slop import SLOP_KEY, SlopLog
@@ -346,6 +346,7 @@ def make_handler(target: Service | Router):
                                  "tinybrain_sessions": int(self._sessions_available(shown)),
                                  "tandem": int(getattr(shown.engine, "info", {}).get("tandem") == 1),
                                  "background_priority": int(getattr(shown.engine, "info", {}).get("priority") == 1),
+                                 "background_progress": int(getattr(shown.engine, "info", {}).get("priority") == 1),
                                  "generation_guards": int(guards_available(shown)),
                                  "creative_decoding": int(creative_available(shown)),
                                  "token_prefix": int(creative_available(shown)),
@@ -782,6 +783,12 @@ def make_handler(target: Service | Router):
             if priority not in ("foreground", "background"):
                 raise ValueError("priority must be foreground or background")
             background = priority == "background"
+            options = req.get("stream_options")
+            progress = options.get("include_progress", False) if isinstance(options, dict) else False
+            if not isinstance(progress, bool):
+                raise ValueError("stream_options.include_progress must be a boolean")
+            if progress and (not background or req.get("stream") is not True):
+                raise ValueError("stream_options.include_progress requires stream=true and priority=background")
             prefix = checked_prefix(req.get("strata_prefix"))
             source_order = [] if prefix is not None and "tokens" not in prefix else None
             messages, tools, kw = openai_to_messages(req, source_order=source_order)
@@ -814,6 +821,8 @@ def make_handler(target: Service | Router):
                 if getattr(self.svc.engine, "info", {}).get("priority") != 1:
                     raise ValueError("background priority requires a supported single-session engine")
                 req[BACKGROUND] = self.svc.priority
+                if progress:
+                    req[BACKGROUND_PROGRESS] = BackgroundProgress()
             if guarded:
                 if not guards_available(self.svc):
                     raise ValueError("generation_guards requires a configured worker and single-slot non-speculative engine")

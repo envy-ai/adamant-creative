@@ -38,6 +38,8 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
     for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel, force=force, scored=scored or internal_scores):
         if kind == "ping":
             yield x if req.get("stream") else None
+        elif kind == "progress":
+            yield {**chunk({}), "adamant_progress": x}
         elif kind == "event":
             ev: Event = x
             if ev.kind == "reasoning" and ev.text:

@@ -16,7 +16,7 @@ from jinja2 import TemplateError
 
 from serve.engine.errors import EngineDied, EngineError, EngineSilent, EngineStartError, EngineStarting, EngineStuck, GpuBusy, ModelBusy
 from serve.engine.mock import Engine
-from serve.engine.priority import BACKGROUND, PriorityGate
+from serve.engine.priority import BACKGROUND, PriorityGate, ProgressEvent
 from serve.frontend import CALL_START, ChatTemplate, Event, images_of, mark_think_literals, unmark_think_literals
 from serve.util.logbuf import LogBuffer
 from serve.security import LOOPBACK_NAMES
@@ -1056,7 +1056,7 @@ class Service:
         return now
 
     def run(self, ids, thinking, tools, max_new, sampling, cancel, force=None, *, scored=False) -> Iterator[tuple[str, object]]:
-        """Yield ("event", Event) as text arrives, ("ping", None) as heartbeat, then ("done", {...}).
+        """Yield text events, heartbeats, optional background progress, then ("done", {...}).
         `force`: the opening of the call the reply must make (see prepare)."""
         budget = self.reasoning_budget(sampling) if thinking else None
         budget_req = sampling
@@ -1229,11 +1229,16 @@ class Service:
                                 if thinking and not budget_ready and (not isinstance(ids, PromptText) or ids.n is not None):
                                     budget = self.answer_budget(budget_req, max_new, budget)
                                     budget_ready = True
+                                if background and isinstance(t, ProgressEvent):
+                                    last_out = time.monotonic()
+                                    yield "progress", t._asdict()
+                                    continue
                                 if t is None or t is GUARD_PROGRESS:
                                     if isinstance(ids, PromptText) and ids.n is not None and st.get("prompt_tokens") != ids.n:
                                         with self.status_lock:  # the engine has counted the prompt
                                             st.update(prompt_tokens=ids.n, max_tokens=ids.max_new or max_new)
-                                    last_print = self._progress(last_print, st=st)
+                                    if not (background and self.priority.paused):
+                                        last_print = self._progress(last_print, st=st)
                                     last_out = time.monotonic()
                                     yield "ping", t
                                     continue

@@ -44,7 +44,7 @@ from serve.engine import lifeline, suspend
 from serve.engine.flags import flag_value
 from serve.engine.errors import ClientGone, EngineDied, EngineError, EngineSilent, EngineStartError, EngineStuck
 from serve.engine.slots import AdmissionQueue
-from serve.engine.priority import BACKGROUND
+from serve.engine.priority import BACKGROUND, BACKGROUND_PROGRESS
 from serve.engine.tandem import TandemPair
 from serve.prompt import PromptText
 from serve.util.console import tagged
@@ -1444,7 +1444,7 @@ class ProcessEngine:
         return scores
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
-        """Yield token IDs or scored samples, and None as a 10 s heartbeat. An early-leaving consumer or
+        """Yield token IDs, scored samples, optional progress events and None as a heartbeat. An early-leaving consumer or
         `cancel` makes the engine STOP."""
         if not self.alive():
             raise EngineDied("the engine is unavailable; this request was not sent")
@@ -1473,6 +1473,7 @@ class ProcessEngine:
         gate = (sampling or {}).get(BACKGROUND)
         if gate and self.info.get("priority") != 1:
             raise ValueError("background priority unavailable")
+        progress = sampling.get(BACKGROUND_PROGRESS) if gate else None
         ticket = gate.ticket() if gate else 0
         interrupted = False
         stream = self.proc
@@ -1537,7 +1538,8 @@ class ProcessEngine:
                     resumed = False
                     try:
                         if not cancel.is_set():
-                            yield from gate.park()
+                            paused = progress.event("paused") if progress and progress.total else None
+                            yield from gate.park(paused)
                         resumed = not cancel.is_set()
                     finally:
                         if self.proc is not stream or not self.alive():
@@ -1548,6 +1550,8 @@ class ProcessEngine:
                         self.proc.stdin.flush()
                     heard = beat = time.monotonic()
                     interrupted = False
+                    if resumed and progress and progress.total:
+                        yield progress.event("resumed")
                     continue
                 if line.startswith(("T ", "TL ")):
                     allow = silence
@@ -1555,6 +1559,10 @@ class ProcessEngine:
                         return
                     if raw_expected and not line.startswith("TL "):
                         raise EngineError("expected raw logit for scored token")
+                    if progress and progress.completed < progress.total:
+                        yield from progress.decode()
+                        if cancel.is_set():
+                            return
                     if guard is None:
                         yield parse_sample(line, raw_expected=raw_expected) if line.startswith("TL ") else int(line[2:])
                     elif pending is not None or not line.startswith("TL "):
@@ -1596,8 +1604,11 @@ class ProcessEngine:
                     yield None
                 elif line.startswith("PP "):
                     f = line.split()
+                    event = None
                     if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
                         self.progress = (int(f[1]), int(f[2]))
+                        if progress:
+                            event = progress.advance(int(f[1]), int(f[2]))
                         self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
                         rate, chunk = self.prefill_tok_s_mean or 0.0, int(f[1]) - read_to
                         read_to = int(f[1])
@@ -1605,7 +1616,7 @@ class ProcessEngine:
                             allow = max(silence, PP_SLACK * chunk / rate)
                     if cancel.is_set():
                         return
-                    yield None                            # PP lines reset the 10 s wait, so heartbeat here
+                    yield event                           # heartbeat when no new progress is available
                 elif line.startswith("PL "):              # live progress inside a chunk: only the display moves
                     self._note_live(line)
                     if cancel.is_set():
@@ -1615,12 +1626,16 @@ class ProcessEngine:
                     try:
                         read_to = int(line.split()[1])
                     except (IndexError, ValueError):
-                        pass
+                        continue
+                    if progress and not cancel.is_set() and (text is None or text.n is not None):
+                        yield from progress.start(len(ids), read_to)
                 elif line.startswith("DONE"):
                     self._parse_done(line)
                     done = True
                     if guard is not None and not guard.done and self.last["finish"] != "cancel":
                         raise EngineError("generation ended without a guard decision")
+                    if progress and self.last["finish"] != "cancel" and not cancel.is_set():
+                        yield from progress.decode()
                     return
                 elif line.startswith("ERR"):
                     done = True
