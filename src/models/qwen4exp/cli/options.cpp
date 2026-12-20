@@ -83,6 +83,9 @@ std::optional<int> resolve_lora_options(Options& o, bool no_spec, bool multiple_
             basalt::log::error("basalt", "--lora needs one GPU, --serve --spec 0, pinned experts, default routing, no batch, vision or CV");
             return 2;
         }
+        o.profile_adapter = o.lora;
+        o.profile_scale = o.lora_scale;
+        o.profile_merged = o.lora_merge;
         o.conversation_cache_disk_mib = 0;
         o.conversation_cache_dir.clear();
     }
