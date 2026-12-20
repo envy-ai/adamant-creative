@@ -47,14 +47,14 @@ bool Prefill::Run::Chunk::Experts::Group::cpu_download() {
 
 void Prefill::Run::Chunk::Experts::Group::cpu_select() {
     if (cpu_maybe) {
-        // Experts outside the VRAM cache with a host copy and few rows go to the CPU, fewest rows first, up to the
-        // share at which the CPU and the GPU's streaming end together.  "Outside" is the cache's own table, not
-        // the residency of this read: the slots a read lends, and which lent experts keep a RAM copy, follow its
-        // loan (its chunk, the K/V mode's staging), and the CPU rounds an expert differently from the GPU.
+        // Use live placement after swaps. A temporary loan must not change CPU rounding.
         std::vector<std::pair<int32_t, int32_t>> cand;   // (rows, expert)
         for (int32_t e = 0; e < m.g->n_expert; ++e) {
             const int32_t c = m.cnt[(size_t) e];
-            if (c == 0 || (m.cache && m.cache->slot_of(l, e) >= 0) || (!on_peer.empty() && on_peer[(size_t) e]) ||
+            const size_t i = (size_t) (l * m.g->n_expert + e);
+            if (c == 0) continue;
+            const int32_t slot = m.host_res ? m.host_res[i] : m.cache ? m.cache->slot_of(l, e) : -1;
+            if ((m.cache && m.loans.on_gpu(i, slot)) || (!on_peer.empty() && on_peer[(size_t) e]) ||
                 (m.ring_peer && m.ring_peer->exclusive() && m.ring_peer->has(l, e)))
                 continue;
             ++n_stream;

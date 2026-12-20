@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.hpp"
+#include "basalt/models/qwen4exp/placement.hpp"
 #include "staging.hpp"
 #include "peer.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
@@ -27,6 +28,7 @@ struct Prefill::Impl {
     core::ExpertSource* src = nullptr;
     const core::ExpertCache* cache = nullptr;
     const int32_t* host_res = nullptr;
+    basalt::models::qwen4exp::PromptLoans loans;
     int64_t T = 0, T_max = 0;
     bool borrowed = false;
     uint32_t* hist = nullptr;                // routed-entry counts per (layer, expert); see route_hist_reset

@@ -65,14 +65,13 @@ bool QfnRuntime::split_region(PromptStage& st, int64_t cells, int64_t chunk, int
 // its own cache and its own device - a slot refilled into the wrong cache would leave that stage's cache
 // holding an expert it does not own, which is silent and produces plausible tokens.
 // (split in two halves so a layer split can queue every stage's copies before it waits for any)
-bool QfnRequest::refill_issue(PfPart& p, std::string& e, bool assign) {
+bool QfnRequest::refill_issue(PfPart& p, std::string& e) {
     const basalt::core::OnDevice on(p.dev);
     for (const auto& [i, slot] : p.lent) {   // queued, one wait
         const uint8_t* b = runtime_.srcp->blob(i / runtime_.g.n_expert, i % runtime_.g.n_expert);
         const int64_t nb = (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(i / runtime_.g.n_expert);
         if (b == nullptr || !(p.cache->fill_slot_queued(slot, b, e, nb)))
             return false;
-        if (assign) runtime_.host_res[(size_t) i] = slot;
     }
     return true;
 }
@@ -80,6 +79,8 @@ bool QfnRequest::refill_issue(PfPart& p, std::string& e, bool assign) {
 bool QfnRequest::refill_wait(PfPart& p, std::string& e) {
     const basalt::core::OnDevice on(p.dev);
     if (!p.cache->sync_queued(e)) return false;
+    for (const auto& [i, slot] : p.lent) runtime_.host_res[(size_t) i] = slot;
+    p.sp->set_lent({});
     p.lent.clear();
     p.lent_chunk = 0;
     return true;
@@ -89,6 +90,7 @@ bool QfnRequest::refill_one(PfPart& p, std::string& e) {
     if (p.lent.empty()) return true;
     if (ov_copied) {
         for (const auto& [i, slot] : p.lent) runtime_.host_res[(size_t) i] = slot;
+        p.sp->set_lent({});
         p.lent.clear();
         p.lent_chunk = 0;
         ov_copied = false;
@@ -213,6 +215,7 @@ bool QfnRequest::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
                     any = true;
                 }
             }
+        p.sp->set_lent(p.lent);
         p.lent_chunk = want;
     }
     if (any) runtime_.res_upload();

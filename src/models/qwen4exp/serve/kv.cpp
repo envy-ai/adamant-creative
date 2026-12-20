@@ -112,17 +112,22 @@ bool QfnRuntime::kv_drain(std::string& e) {
 // back: each with the expert it held, or (when that one is resident again, or has no RAM copy any more) the
 // layer's most-routed expert that no GPU holds and RAM does
 bool QfnRuntime::cache_regrow(std::string& e) {
-    if (!xcache.segmented() || xcache.mapped_bytes() >= xcache.full_bytes()) return true;
+    if (!xcache.segmented()) return true;
+    if (xcache.mapped_bytes() >= xcache.full_bytes() && vram_evicted.empty()) return true;
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
     const int64_t room = (int64_t) free_b - ((int64_t) o.vram_reserve_mib << 20);
-    if (room <= 0) return true;
+    if (room <= 0 && vram_evicted.empty()) return true;
     std::string gerr;
-    (void) xcache.grow(xcache.mapped_bytes() + room, gerr);   // what it could not map stays with the driver
+    if (room > 0 && xcache.mapped_bytes() < xcache.full_bytes())
+        (void) xcache.grow(xcache.mapped_bytes() + room, gerr);   // what it could not map stays with the driver
     const int64_t live = xcache.slots();
+    if (room <= 0 && std::none_of(vram_evicted.begin(), vram_evicted.end(),
+                                 [&](const auto& entry) { return entry.second < live; })) return true;
+    auto next_res = host_res;
     auto usable = [&](int64_t j) {
         const int64_t l = j / g.n_expert, ex = j % g.n_expert;
-        return host_res[(size_t) j] < 0 && (!src.complement_ready() || src.has_resident(l, ex)) &&
+        return next_res[(size_t) j] < 0 && (!src.complement_ready() || src.has_resident(l, ex)) &&
                !(peer.valid() && peer.has(l, ex));
     };
     std::vector<std::pair<int32_t, int32_t>> keep_out;
@@ -144,13 +149,16 @@ bool QfnRuntime::cache_regrow(std::string& e) {
         const uint8_t* b = srcp->blob(layer, pick % g.n_expert);
         if (b == nullptr || !xcache.fill_slot_queued(slot, b, ferr,
                 (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(layer))) {
+            std::string drain;
+            (void) xcache.sync_queued(drain);
             e = "elastic KV: refilling the cache failed: " + ferr;
             return false;
         }
-        host_res[(size_t) pick] = slot;
+        next_res[(size_t) pick] = slot;
     }
-    vram_evicted.swap(keep_out);
     if (!xcache.sync_queued(ferr)) { e = "elastic KV: " + ferr; return false; }
+    vram_evicted.swap(keep_out);
+    std::copy(next_res.begin(), next_res.end(), host_res.begin());
     res_upload();
     relend();
     return true;

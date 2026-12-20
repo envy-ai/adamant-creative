@@ -119,7 +119,7 @@ Flow QfnRequest::read_to(int64_t to) {
             if (p.lent.empty()) continue;
             std::string re;
             const basalt::core::OnDevice on(p.dev);
-            if (!refill_issue(p, re, false) || !p.cache->sync_queued(re)) { runtime_.ckpt_why = ": " + re; return false; }
+            if (!refill_issue(p, re) || !p.cache->sync_queued(re)) { runtime_.ckpt_why = ": " + re; return false; }
         }
         ov_copied = true;
         return true;
