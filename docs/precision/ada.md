@@ -183,5 +183,24 @@ The attention index key projection uses a single block with shared memory. Prefi
 per chunk through 24 GiB of device memory and 4,096 through 32 GiB. Larger cards can use up to 16,384.
 The planner reduces the chunk further when memory is tight.
 
-Development checks on an RTX 4090 at 360 W passed 13 GPU parity tests. CPU row tests matched the Q8_0
-and scaled MXFP8 references exactly. Decode PPL and KLD against BF16 remain unmeasured.
+Prompts above 1,024 tokens can use a larger chunk when space permits. The short-chunk path reads
+selected file experts while computing resident experts, then combines the results in router slot order.
+Startup read-ahead stops at the first prefill. Cards whose maximum chunk never uses the long-chunk read
+ring can use that RAM for expert weights instead. The quantization and router are unchanged. Regrouping experts can change
+the matrix tile width. This, chunk size and placement can affect rounding and greedy output.
+
+A development comparison on an RTX 4090 at 360 W used UD-IQ1_M, Q8_0 Engram, FP8 KV, 131,072 context,
+no prompt cache and no speculation. With placement frozen at 34 GPU and 286 RAM experts per layer,
+prefill fell from 5.84 to 4.08 s for 512 tokens and from 16.64 to 6.95 s for 1,536 tokens. The first
+48-token sample changed little (3.25 to 3.14 s). These are single runs sensitive to file cache state.
+
+At that placement, 10 of 12 greedy continuations matched the previous build. Both optimized builds
+matched on all 12. With automatic placement, two of four repeated prompts changed wording. The arithmetic
+and log retrieval answers matched. All 13 DeepSeek GPU parity tests passed on the RTX 4090 at 360 W.
+CPU row tests matched Q8_0 and scaled MXFP8 references exactly. Decode PPL and KLD against BF16 remain
+unmeasured.
+
+With automatic placement on the same RTX 4090 at 360 W, the RAM tier grew from 286 to 293 experts
+per layer and the file tier fell from 64 to 57. In one development run per build, `basalt-bench -p 512,1536,4096`
+read 507, 1,470 and 3,878 tokens in order. Prefill times fell from 20.29 to 8.66 s on the first request,
+15.70 to 6.02 s on the second and 21.85 to 13.50 s on the third. The benchmark varies four prefix tokens.

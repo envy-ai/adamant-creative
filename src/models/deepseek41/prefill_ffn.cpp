@@ -6,7 +6,6 @@
 // experts and a share of the RAM ones, read over its own link, beside the main card (prefill::PeerShare); in a short chunk
 // the CPU also takes RAM experts with few rows. Their rows join the main card's before the weighted sum. Shared: the dense
 // matvec over columns of up to eight tokens.
-#include "basalt/log.hpp"
 #include "models/deepseek41/prefill_ffn.hpp"
 
 #include "basalt/core/on_device.hpp"
@@ -65,7 +64,6 @@ public:
                 return false;
             }
         // the host buffers were allocated with the tier, before it took the free RAM
-        tier_tried_ = true;
         tier_ = ops_.expert_tier(err);
         if (!tier_) {
             if (err.empty()) err = "deepseek41: the prompt path needs the expert tier";
@@ -138,21 +136,18 @@ public:
             return false;
         }
         cudaStream_t st = (cudaStream_t) stream;
-        if (!tier_ && !tier_tried_) {
-            tier_tried_ = true;
-            std::string terr;
-            tier_ = ops_.expert_tier(terr);
-            if (!tier_ && !terr.empty()) basalt::log::warn("basalt deepseek41", "prefill reads experts from the file (%s)", terr.c_str());
-        }
         if (il == 0) {
             stop_prefetch();
             ahead_ = false;
-            if (tier_ && (int64_t) T * K >= prefillp::kAheadPairs) ahead_ = start_ahead();
+            if (prefillp::needs_read_ring(T, K)) ahead_ = start_ahead();
         }
         if (ahead_) return routed_ahead(il, T, x, ids, w, out, st, err);
         std::vector<int32_t> hid((size_t) T * K);
-        cudaStreamSynchronize(st);
-        cudaMemcpy(hid.data(), ids, hid.size() * 4, cudaMemcpyDeviceToHost);
+        if (cudaStreamSynchronize(st) != cudaSuccess ||
+            cudaMemcpy(hid.data(), ids, hid.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            err = "deepseek41: reading routed expert ids failed";
+            return false;
+        }
         std::vector<std::vector<int32_t>> by((size_t) g_.n_expert);   // pair = t * K + slot
         for (int e = 0; e < T * K; ++e) {
             if (hid[(size_t) e] < 0 || hid[(size_t) e] >= g_.n_expert) {
@@ -165,15 +160,47 @@ public:
         for (int e = 0; e < g_.n_expert; ++e)
             if (!by[(size_t) e].empty()) used.push_back(e);
         Share share;
-        if (tier_ && !plan_share(il, T, x, by, used, share, stream, err)) return false;
+        if (!plan_share(il, T, x, by, used, share, stream, err)) return false;
 
-        // the main card's rows first, in launch order; the second card's and the CPU's blocks after them
+        const size_t resident = prefillp::resident_first(used, [&](int e) {
+            const auto src = tier_->locate(il, e);
+            return src.dev || src.pinned;
+        });
+        // The routing barrier drained the previous layer. Pack reads into the two pinned buffers
+        // independently of device launch order, then wait only at the first product that needs them.
+        prefillp::FileBatch batch(resident, used.size());
+        auto host_slot = [&](size_t i) {
+            return stage_[batch.buffer(i)].host + batch.slot(i) * slot_;
+        };
+        std::atomic<size_t> next{0};
+        std::atomic<bool> read_ok{true};
+        std::vector<std::jthread> readers;
+        auto issue = [&] {
+            next = batch.first;
+            const size_t n = std::min<size_t>(kReadThreads, batch.end - batch.first);
+            for (size_t j = 0; j < n; ++j) readers.emplace_back([&] {
+                for (size_t i; (i = next.fetch_add(1, std::memory_order_relaxed)) < batch.end;) {
+                    const uint64_t off = m_.pack().experts_range.offset + el.offset + (uint64_t) used[i] * el.blob_bytes;
+                    if (!platform::pread_all(m_.experts_fd(), host_slot(i), L.bytes, off)) read_ok = false;
+                }
+            });
+        };
+        issue();
         int64_t pos = 0;
         for (size_t b0 = 0; b0 < used.size();) {
+            if (b0 == batch.end) {
+                // All slots of this group were consumed. Let both copies finish before reusing them.
+                if (cudaStreamSynchronize(copy_) != cudaSuccess) {
+                    err = "deepseek41: copying staged experts failed";
+                    return false;
+                }
+                batch = prefillp::FileBatch(batch.end, used.size());
+                issue();
+            }
             // experts of this launch: up to kStageExperts, up to max_rows_ rows
             int nb = 0;
             int64_t rows = 0, max_rows = 0;
-            while (b0 + (size_t) nb < used.size() && nb < kStageExperts) {
+            while (b0 + (size_t) nb < batch.end && nb < kStageExperts) {
                 const int64_t c = (int64_t) by[(size_t) used[b0 + (size_t) nb]].size();
                 if (nb > 0 && rows + c > max_rows_) break;
                 rows += c;
@@ -181,44 +208,24 @@ public:
                 ++nb;
             }
             Stage& B = stage_[launch_++ & 1];
-            cudaEventSynchronize(B.copied);                  // the pinned staging of the launch before last is free
-            cudaStreamWaitEvent(copy_, B.done, 0);           // so is its device buffer
-            std::vector<int> from_file;
+            cudaStreamWaitEvent(copy_, B.done, 0);
             for (int q = 0; q < nb; ++q) {
-                const int e = used[b0 + (size_t) q];
+                const size_t i = b0 + (size_t) q;
                 uint8_t* dst = B.blobs + staged_stride(el) * (size_t) q;
-                ExpertTier::Source src;
-                if (tier_) src = tier_->locate(il, e);
-                if (src.dev) {
-                    cudaMemcpyAsync(dst, src.dev, L.bytes, cudaMemcpyDeviceToDevice, copy_);
-                } else if (src.pinned) {
-                    cudaMemcpyAsync(dst, src.pinned, L.bytes, cudaMemcpyHostToDevice, copy_);
+                if (i < resident) {
+                    const auto src = tier_->locate(il, used[i]);
+                    if (src.dev) cudaMemcpyAsync(dst, src.dev, L.bytes, cudaMemcpyDeviceToDevice, copy_);
+                    else cudaMemcpyAsync(dst, src.pinned, L.bytes, cudaMemcpyHostToDevice, copy_);
                 } else {
-                    from_file.push_back(q);
-                }
-            }
-            if (!from_file.empty()) {
-                std::atomic<bool> read_ok{true};
-                std::atomic<size_t> next{0};
-                auto worker = [&] {
-                    for (size_t i; (i = next.fetch_add(1)) < from_file.size();) {
-                        const int q = from_file[i];
-                        const int e = used[b0 + (size_t) q];
-                        const uint64_t off = m_.pack().experts_range.offset + el.offset + (uint64_t) e * el.blob_bytes;
-                        if (!platform::pread_all(m_.experts_fd(), B.host + slot_ * (size_t) q, L.bytes, off)) read_ok = false;
+                    if (i == batch.first) {
+                        readers.clear();
+                        if (!read_ok) {
+                            err = "deepseek41: short read of an expert blob";
+                            return false;
+                        }
                     }
-                };
-                std::vector<std::thread> th;
-                for (int i = 1; i < std::min<int>(kReadThreads, (int) from_file.size()); ++i) th.emplace_back(worker);
-                worker();
-                for (std::thread& t : th) t.join();
-                if (!read_ok) {
-                    err = "deepseek41: short read of an expert blob";
-                    return false;
+                    cudaMemcpyAsync(dst, host_slot(i), L.bytes, cudaMemcpyHostToDevice, copy_);
                 }
-                for (int q : from_file)
-                    cudaMemcpyAsync(B.blobs + staged_stride(el) * (size_t) q, B.host + slot_ * (size_t) q, L.bytes,
-                                    cudaMemcpyHostToDevice, copy_);
             }
             cudaEventRecord(B.copied, copy_);
             std::vector<int32_t> tok, bounds{0};
@@ -407,7 +414,7 @@ private:
     bool plan_share(int il, int T, const float* x, const std::vector<std::vector<int32_t>>& by, std::vector<int>& used, Share& s,
                     void* stream, std::string& err) {
         const int K = g_.n_used;
-        if ((int64_t) T * K >= prefillp::kAheadPairs) return true;
+        if (prefillp::needs_read_ring(T, K)) return true;
         int pinned = 0;
         for (int e : used) pinned += tier_->locate(il, e).pinned != nullptr;
         if (pinned == 0 && !tier_->peer()) return true;
@@ -687,8 +694,11 @@ private:
             return false;
         }
         std::vector<int32_t> hid((size_t) T * K);
-        cudaStreamSynchronize(st);
-        cudaMemcpy(hid.data(), ids, hid.size() * 4, cudaMemcpyDeviceToHost);
+        if (cudaStreamSynchronize(st) != cudaSuccess ||
+            cudaMemcpy(hid.data(), ids, hid.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            err = "deepseek41: reading routed expert ids failed";
+            return false;
+        }
         std::vector<std::vector<int32_t>> by((size_t) NE);   // pair = t * K + slot
         for (int e = 0; e < T * K; ++e) {
             if (hid[(size_t) e] < 0 || hid[(size_t) e] >= NE) {
@@ -876,7 +886,6 @@ private:
     const Geometry& g_;
     LayerOps& ops_;
     ExpertTier* tier_ = nullptr;
-    bool tier_tried_ = false;
     struct Stage {
         uint8_t *blobs = nullptr, *host = nullptr;
         int32_t *tok = nullptr, *bounds = nullptr;

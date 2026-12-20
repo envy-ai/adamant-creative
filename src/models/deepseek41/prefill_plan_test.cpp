@@ -2,6 +2,8 @@
 #include "models/deepseek41/prefill_plan.hpp"
 
 #include <cstdio>
+#include <numeric>
+#include <random>
 
 using namespace basalt::models::deepseek41::prefillp;
 
@@ -16,6 +18,35 @@ static int g_fail = 0;
 
 int main() {
     constexpr uint64_t GiB = 1ull << 30;
+    // Only a chunk large enough to start staged reads needs the pinned ring.
+    CHECK(!needs_read_ring(prompt_limit(24 * GiB), 6));
+    CHECK(!needs_read_ring(prompt_limit(32 * GiB), 6));
+    CHECK(needs_read_ring(prompt_limit(48 * GiB), 6));
+    CHECK(!needs_read_ring(8333, 6) && needs_read_ring(8334, 6));
+    // Every expert retains its routed rows across split launches and host-buffer reuse.
+    {
+        std::mt19937 rng(41);
+        for (int used : {0, 1, 31, 32, 33, 64, 65, 128, 384}) {
+            for (int files = 0; files <= used; ++files) {
+                std::vector<int> ids((size_t) used);
+                std::iota(ids.begin(), ids.end(), 0);
+                std::shuffle(ids.begin(), ids.end(), rng);
+                std::vector<int> want;
+                for (int e : ids) if (e >= files) want.push_back(e);
+                for (int e : ids) if (e < files) want.push_back(e);
+                const size_t cut = resident_first(ids, [files](int e) { return e >= files; });
+                CHECK(cut == (size_t) (used - files) && ids == want);
+                for (size_t i = cut; i < ids.size();) {
+                    const FileBatch batch(i, ids.size());
+                    CHECK(batch.end == std::min(ids.size(), i + 2 * kStageExperts));
+                    for (; i < batch.end; ++i) {
+                        CHECK(batch.buffer(i) < 2 && batch.slot(i) < kStageExperts);
+                        CHECK(batch.buffer(i) * kStageExperts + batch.slot(i) == i - batch.first);
+                    }
+                }
+            }
+        }
+    }
     // a read's rows left short: nothing from one window before its stop on reads one, at the last layer either
     {
         constexpr int kLayers = 40, kSkip = 20, kWin = 128;
@@ -70,6 +101,9 @@ int main() {
     CHECK(plan_chunk(d, 24 * GiB, kMargin, 554).chunk == 1024);
     CHECK(plan_chunk(d, 24 * GiB, kMargin, kMaxChunk / 2).chunk == kMaxChunk / 2);
     CHECK(plan_chunk(d, 24 * GiB, kMargin, kMaxChunk / 2 + 1).chunk == kMaxChunk);
+    const uint64_t room = workspace_bytes(d, 2048) + kMargin;
+    CHECK(plan_chunk(d, room, kMargin, 1536, prompt_limit(24 * GiB)).chunk == 2048);
+    CHECK(plan_chunk(d, room - 1, kMargin, 1536, prompt_limit(24 * GiB)).chunk == kShortChunk);
     // the staged groups count from the pairs a chunk of this prompt holds
     CHECK(chunk_bytes(d, 1024, 554) == workspace_bytes(d, 1024));
     CHECK(chunk_bytes(d, 1024, 5000) == workspace_bytes(d, 1024));

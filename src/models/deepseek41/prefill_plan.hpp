@@ -4,6 +4,7 @@
 
 #include "models/deepseek41/context_policy.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -26,10 +27,27 @@ constexpr int kEngramRows = 2048;                  // tokens of Engram rows a ch
 constexpr int kAheadSlots = 6;                     // staged groups of experts in flight in a long chunk
 constexpr int kShareRows = 2048;                   // rows a layer of a short read may compute on the CPU
 constexpr int kStepPrompt = 12;                    // a prompt this short reads one decode step at a time, faster than a chunk's bus copies
-constexpr int kShortPrompt = 2048;                 // a prompt this short takes no staged groups and reads beside a tier's copies
-constexpr int kShortChunk = 1024;                  // ... in chunks of this many tokens
+constexpr int kShortChunk = 1024;                  // retained workspace beside the tier copies
 constexpr double kPreRouteCycles = 4.3e6;           // main card SM-cycles a token takes in a layer before its routing (measured)
 constexpr int64_t kAheadPairs = 50000;              // (token, slot) pairs from which a chunk stages its groups ahead: past a short chunk
+
+inline bool needs_read_ring(int limit, int n_used) {
+    return (int64_t) limit * n_used >= kAheadPairs;
+}
+
+// Keep the routed set intact. Resident products can run while the host reads the file suffix.
+template<class Resident>
+size_t resident_first(std::vector<int>& used, Resident resident) {
+    return (size_t) (std::stable_partition(used.begin(), used.end(), resident) - used.begin());
+}
+
+// A file batch can span several launches. Both pinned buffers are reusable after its last copy.
+struct FileBatch {
+    size_t first, end;
+    FileBatch(size_t start, size_t total) : first(start), end(std::min(total, start + 2 * kStageExperts)) {}
+    size_t buffer(size_t i) const { return (i - first) / kStageExperts; }
+    size_t slot(size_t i) const { return (i - first) % kStageExperts; }
+};
 
 /// Bound the prompt reserve on smaller devices so more resident experts can stay on the card.
 inline int prompt_limit(uint64_t total_bytes) {
@@ -90,8 +108,7 @@ struct Fit {
 
 /// What a chunk of `chunk` tokens takes on the device for a prompt of `tokens`: its workspaces and, in a long one, the staged groups.
 inline uint64_t chunk_bytes(const Dims& d, int chunk, int tokens) {
-    const int64_t pairs = (int64_t) (chunk < tokens ? chunk : tokens) * d.n_used;
-    return workspace_bytes(d, chunk) + (pairs >= kAheadPairs ? ahead_bytes(d) : 0);
+    return workspace_bytes(d, chunk) + (needs_read_ring(std::min(chunk, tokens), d.n_used) ? ahead_bytes(d) : 0);
 }
 
 /// The largest chunk a prompt of `tokens` can use (halving from `max_chunk`, never below `min_chunk`) that leaves `margin` free.

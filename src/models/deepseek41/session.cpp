@@ -231,7 +231,7 @@ public:
             const int batched = r.n_tokens;
             const int plan_tokens = std::max(r.total_tokens, r.n_tokens);
             {
-                if (plan_tokens > prefillp::kShortPrompt) release_short_prompt();
+                if (plan_tokens > prefillp::kShortChunk) release_short_prompt();
                 open_prompt_path(plan_tokens);
                 if (plan_tokens >= kLendTierTokens) {
                     std::string te;
@@ -477,7 +477,7 @@ public:
         sync_rewind(pos);
         settle_tier();
         std::string err;
-        if (n_rows > prefillp::kShortPrompt) release_short_prompt();
+        if (n_rows > prefillp::kShortChunk) release_short_prompt();
         open_prompt_path(n_rows);
         if (!ops_->ensure_positions(pos + n_rows, err)) return prompt_failed(err);
         if (!prefill_ && !make_prefill_fit(n_rows, err)) {
@@ -552,7 +552,7 @@ private:
         // the tier opens at its normal size before anything else takes the card; the workspaces size to what is left
         ExpertTier* t = ops_->expert_tier(e);
         if (!t || prefill_) return;
-        short_prompt_ = n_tokens <= prefillp::kShortPrompt;   // its workspaces fit beside the copies
+        short_prompt_ = n_tokens <= prefillp::kShortChunk;   // its workspaces fit beside the copies
         if (!short_prompt_) t->shrink();
     }
     void settle_tier() {

@@ -145,7 +145,8 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, std::string& err) {
     const int ram_cap = ram_given ? -1 : (int) std::min<uint64_t>(places_in(total > host_.bytes() ? total - host_.bytes() : 0), 1u << 20);
     homes_ = policy::plan_homes(n_expert_, main_homes, peer_slots, ram_slots, ram_cap);
     if (homes_.file > 0) {   // experts stay in the file: the ring of its reads takes RAM before the tier is sized
-        if (!host_.set_ring(prefillp::kRingPieces, err)) return false;
+        if (prefillp::needs_read_ring(m_.prompt_limit(), g.n_used) &&
+            !host_.set_ring(prefillp::kRingPieces, err)) return false;
         avail = available();
         // and they read through the OS file cache, which keeps its floor beside the reserve (the ring holds a prompt's
         // reads, so only the layers count)
@@ -560,6 +561,8 @@ void ExpertTier::drain() {
 }
 
 void ExpertTier::settle() {
+    // Give demand reads the full storage bandwidth once a request arrives.
+    preread_quit_.store(true, std::memory_order_relaxed);
     flush_queue();
     cudaStreamSynchronize(copy_stream_);
     cudaStreamSynchronize(fetch_stream_);
