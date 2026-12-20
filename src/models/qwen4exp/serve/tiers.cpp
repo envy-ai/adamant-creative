@@ -417,6 +417,8 @@ bool QfnRuntime::xq_round(std::vector<Swap>* ranked) {
         if (!plan(swaps[i])) return false;
     }
     xq_swapped += (int64_t) xq.size();
+    if (!swap_pools.empty())
+        for (const auto& x : xq) xq_cross_layer += x.layer != x.lout;
     xq_noplace += (int64_t) n_noplace;
     if (!xq.empty()) {
         cudaEventRecord(adapt_ev, adapt_stream);

@@ -35,6 +35,8 @@ Build with `-DCMAKE_CUDA_ARCHITECTURES="86;89"` for a binary covering both targe
 - `--exp iq3_pools=1` shares adaptive slots between layers with exactly equal expert byte counts.
   A smoothed CPU time per missed expert weights recent usage. Check slot ownership through prompt loans,
   KV growth and repeated swaps. Compare misses, transfers and decode quality with the per-layer policy.
+  Placement resets match slots by size and clear the CPU cost estimates. The request log counts
+  cross-layer swaps and staged experts.
 - `--exp iq3_yield=1` periodically yields during worker waits. It accepts Ryzen family 25 or 26, including
   Threadripper, on a single socket with one, two or four L3 groups, each with the same number of physical
   cores (six or eight) and at least 32 MiB of L3. Require both SMT threads of every core, full affinity,

@@ -87,6 +87,7 @@ struct DecMoe {
     unsigned long long* stage_src = nullptr;
     unsigned long long* stage_host = nullptr;
     uint64_t stage_gen = 0;
+    bool stage_retry = false;
     int32_t* stage_k = nullptr;
     std::vector<int32_t> stage_table;
     int stage_slots = 0;

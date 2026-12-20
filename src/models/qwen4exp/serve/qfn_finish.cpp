@@ -120,6 +120,10 @@ void QfnRequest::report_request(const DoneCounts& dc) {
         basalt::log::info("basalt serve", "relaxed drafting %.2f: %lld of the %lld accepted drafts were kept by it",
                      (double) req_relax, (long long) relaxed_kept, (long long) draft_accepted);
     report_expert_counts(dc);
+    if (!runtime_.swap_pools.empty() || runtime_.o.iq3_stage)
+        basalt::log::info("basalt serve", "IQ3 decode: %lld cross-layer swaps, %lld staged experts",
+                          (long long) (runtime_.xq_cross_layer - cross_layer0),
+                          (long long) (runtime_.drive.d.pcie_experts - ds0.pcie));
     // the adaptive swaps this request queued: the resident RAM line's exchanges count only swaps through the
     // exchange buffers, not those whose evicted expert takes a free place in the RAM copy
     if (runtime_.adapt_fast && !runtime_.drive.d.usage.empty())

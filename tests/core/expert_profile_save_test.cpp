@@ -165,6 +165,9 @@ int main() {
     check_pools();
     using Pair = std::pair<int32_t, int32_t>;
     const int64_t L = 3, E = 4;   // 12 pairs, index = layer * 4 + expert
+    const auto restored = basalt::models::qwen4exp::restore_slots(
+        {{0, 0}, {1, 4}, {2, 5}, {3, 1}}, {3, -1, 0, -1, 2, -1, 1, -1}, {2, 6, 4, 0}, {1024, 2048}, 4);
+    check(restored == std::vector<Pair>{{1, 5}, {0, 1}}, "reset leftover slots by exact size");
     basalt::models::qwen4exp::PromptLoans loans;
     const std::vector<Pair> lent = {{2, 0}, {5, 1}};
     loans.set(12, lent);

@@ -124,46 +124,55 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     return run_slot_segs(rows, nullptr, S, tokens, pos, pool, user, out, err);
 }
 
+void Verifier::reset_miss_costs() {
+    for (auto& cost : miss_costs) cost = {};
+    if (dm_) dm_->stage_windows = 0;
+}
+
 // The staged share's RAM addresses (a mapped, 16-byte aligned copy or 0), read again when the source's places moved
 // since: between windows, on the window's stream ahead of it.  The last window synchronized its stream, so the host
 // copy is free to rewrite.
 bool Verifier::dm_stage_places(std::string& err) {
     DecMoe* d = dm_;
     if (d == nullptr || d->stage_src == nullptr) return true;
-    if (!d->stage_table.empty() && ++d->stage_windows % 64 == 0) {
+    if (!d->stage_table.empty() && d->stage_windows++ % 64 == 0) {
         const auto& lay = basalt::kernels::cpu::expert_layout();
-        bool dirty = false;
+        auto next = d->stage_table;
         for (size_t l = 0; l < miss_costs.size(); ++l) {
             for (int m = 2; m <= ss_->k; ++m) {
                 const int k = basalt::models::qwen4exp::iq3::stage_count(
                     m, d->stage_slots, lay.blob_bytes((int64_t) l), stage_link_gbps, miss_costs[l].us);
-                auto& entry = d->stage_table[l * (kernels::kDmCap + 1) + m];
-                dirty |= k != entry;
-                entry = k;
+                next[l * (kernels::kDmCap + 1) + m] = k;
             }
         }
-        if (dirty && cudaMemcpyAsync(d->stage_k, d->stage_table.data(), d->stage_table.size() * sizeof(int32_t),
-                                     cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
-            err = "verify: cannot update the staged share";
-            return false;
+        if (next != d->stage_table) {
+            if (cudaMemcpyAsync(d->stage_k, next.data(), next.size() * sizeof(int32_t),
+                                cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+                d->stage_windows = 0;
+                err = "verify: cannot update the staged share";
+                return false;
+            }
+            d->stage_table.swap(next);
         }
     }
     const uint64_t gen = warm_src_->places_generation();
     if (gen == d->stage_gen) return true;
     const ModelGeometry& g = *g_;
     const int64_t LE = g.n_layers * g.n_expert;
-    bool changed = false;
+    bool changed = d->stage_retry;
     for (int64_t i = 0; i < LE; ++i) {
         const unsigned long long p = (unsigned long long) warm_src_->device_alias(i / g.n_expert, i % g.n_expert);
         const unsigned long long v = (p & 15ull) == 0 ? p : 0ull;
         changed = changed || d->stage_host[i] != v;
         d->stage_host[i] = v;
     }
-    d->stage_gen = gen;
     if (changed && cudaMemcpyAsync(d->stage_src, d->stage_host, (size_t) LE * 8, cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+        d->stage_retry = true;
         err = std::string("verify: the staged share's addresses: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
+    d->stage_retry = false;
+    d->stage_gen = gen;
     return true;
 }
 
