@@ -422,9 +422,9 @@ const int8_t* const iq4nl_values = kvalues_iq4nl;
 
 // R rows from row0 against NT tokens.  `pf` walks the call's bytes `prefetch_ahead` ahead of the reads, one prefetch per
 // 64-byte line.
-template <int R, int NT>
+template <int R, int NT, int Phase = 0>
 inline void iq4nl_pass(const uint8_t* row0, size_t row_bytes, int nb, const block_q8_0* const* y, const float* dy,
-                       const __m256i* seed, float* const* out, int r, const uint8_t*& pf) {
+                       const __m256i* seed, float* const* out, int r, const uint8_t*& pf, float* partial = nullptr) {
     const __m256i values = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) iq4nl_values));
     const __m256i m4b = _mm256_set1_epi8(0x0f);
     const __m256i nibble = _mm256_setr_epi32(0, 0, 0, 0, 4, 4, 4, 4);   // values 0..15 in the low lane, 16..31 high
@@ -433,8 +433,11 @@ inline void iq4nl_pass(const uint8_t* row0, size_t row_bytes, int nb, const bloc
 #endif
     __m256 acc[R][NT];
     for (int i = 0; i < R; ++i)
-        for (int t = 0; t < NT; ++t) acc[i][t] = _mm256_setzero_ps();
-    for (int ib = 0; ib < nb; ++ib) {
+        for (int t = 0; t < NT; ++t) {
+            if constexpr (Phase == 2) acc[i][t] = _mm256_loadu_ps(partial + 8 * i);
+            else acc[i][t] = _mm256_setzero_ps();
+        }
+    for (int ib = Phase == 2 ? 16 : 0; ib < nb; ++ib) {
         for (const uint8_t* lim = row0 + (size_t) (ib + 1) * R * sizeof(block_iq4_nl) + prefetch_ahead; pf < lim; pf += 64)
             _mm_prefetch((const char*) pf, _MM_HINT_T0);
         __m256i q8[NT];
@@ -464,7 +467,10 @@ inline void iq4nl_pass(const uint8_t* row0, size_t row_bytes, int nb, const bloc
         }
     }
     for (int i = 0; i < R; ++i)
-        for (int t = 0; t < NT; ++t) out[t][r + i] = hsum8(acc[i][t]);
+        for (int t = 0; t < NT; ++t) {
+            if constexpr (Phase == 1) _mm256_storeu_ps(partial + 8 * i, acc[i][t]);
+            else out[t][r + i] = hsum8(acc[i][t]);
+        }
 }
 
 // Rows [r0, r1) in passes of R; n / 32 <= iq4nl_max_blocks (iq4nl256_fits).

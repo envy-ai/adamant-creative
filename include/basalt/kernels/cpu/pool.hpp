@@ -82,6 +82,7 @@ public:
     /// The watchdog's view of the pool: the batch, the counters, every thread's state.
     void diag(std::FILE* f) const;
     ~ExpertPool();
+    void set_block_pipeline(bool enabled) { pipeline_enabled_ = enabled; }
     ExpertPool(const ExpertPool&) = delete;
     ExpertPool& operator=(const ExpertPool&) = delete;
 
@@ -218,9 +219,12 @@ private:
     // intermediate is quantized
     struct alignas(64) FusedExpert {
         std::atomic<int> gu_left{0};
+        std::atomic<int> prefix_left{0};
         std::atomic<int> ready{0};
         std::atomic<bool> projected{false};
     };
+    bool pipeline_enabled_ = false, pipeline_batch_ = false;
+    void pipeline_task(int task);
     std::unique_ptr<FusedExpert[]> fused_;
     int fused_n_ = 0, fused_gu_parts_ = 1, fused_d_parts_ = 1, fused_tail_ = 1, fused_projects_ = 0;
     /// The first row of `part` of `parts` over `rows` rows (`part == parts` gives `rows`): equal parts, then

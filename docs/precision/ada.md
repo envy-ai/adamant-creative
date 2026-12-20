@@ -149,3 +149,9 @@ The gate is not complete. Kernel parity and memory, race, initialization and
 synchronization checks pass on sm_89; end-to-end quality results and performance
 claims have not been established. The development measurements taken so far, with
 their power limit and configuration, are in the [README](../../README.md#measured-on-ada).
+
+## Experimental single-token CPU pipeline
+
+`--fuckit` lets workers pack each completed block of 32 gate/up outputs with the existing Q8_0 activation converter. An eligible AVX2 IQ4_NL down projection can begin with 16 blocks while the final four are still being produced. The eight accumulator lanes and block order are preserved. The path requires 2,560 × 640 geometry, single-token jobs and no live expert adapter operations. Other jobs keep the ordinary schedule.
+
+Compare `pool_native_test --bench` and pinned-placement greedy decode with the flag off and on. Record worker wait and p95 latency at the same power limit. End-to-end measurements are pending.

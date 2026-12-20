@@ -14,6 +14,7 @@
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
+#include "basalt/kernels/cpu/iq_avx2.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -235,9 +236,26 @@ int main(int argc, char** argv) {
     if (!test_lora_pool(pool, formats.front(), W)) ++bad;
     std::mt19937 rng(5);
     for (const Format& fm : formats) {
+        if (fm.d == GGML_TYPE_IQ4_NL) {
+            alignas(64) uint8_t h[cpu::kNativeHBytes]{};
+            float ff[FF], ref[H], got[H], partial[32 * 8];
+            for (auto& x : ff) x = float(int(rng() % 1001) - 500) / 501;
+            cpu::native_quant_h(fm.f, ff, h);
+            const void* hs[] = {h};
+            float* dst[] = {ref};
+            const auto* b = fm.blobs[0].data();
+            cpu::native_down_rows(fm.f, b, hs, 1, dst, 0, H);
+            for (int r = 0; r < H; r += 32) {
+                const auto* w = b + fm.f.down_off + r * fm.f.d_row;
+                cpu::iq4nl256_partial(w, fm.f.d_row, h, got + r, 32, partial, false);
+                cpu::iq4nl256_partial(w, fm.f.d_row, h, got + r, 32, partial, true);
+            }
+            if (std::memcmp(got, ref, sizeof got)) ++bad;
+        }
         for (int n : ns) {
             std::vector<int> nts((size_t) n), idx((size_t) n);
             for (int e = 0; e < n; ++e) { nts[(size_t) e] = 1 + (int) (rng() % MAXT); idx[(size_t) e] = (int) (rng() % kBlobs); }
+            if (n <= 3) std::fill(nts.begin(), nts.end(), 1);
             std::vector<std::vector<float>> want((size_t) n * MAXT, std::vector<float>(H)), got((size_t) n * MAXT, std::vector<float>(H));
             for (int e = 0; e < n; ++e) {
                 float* o[MAXT];
@@ -258,7 +276,11 @@ int main(int argc, char** argv) {
             for (int k : {W, 1, 2, std::max(1, W / 2), W, W}) {
                 pool.set_active_workers(k);
                 for (auto& v : got) std::fill(v.begin(), v.end(), kSentinel);
-                pool.run_split_multi_native(fm.f, jobs.data(), n);
+                pool.set_block_pipeline(k != 2);
+                if (k == 1) {
+                    pool.start_split_multi_native(fm.f, jobs.data(), n);
+                    pool.finish_split_multi_native();
+                } else pool.run_split_multi_native(fm.f, jobs.data(), n);
                 ++checked;
                 bool ok = true;
                 for (int e = 0; e < n && ok; ++e)
@@ -307,7 +329,8 @@ int main(int argc, char** argv) {
 
     if (bench) {   // a decode layer (15 experts x 2 tokens) and a prompt-sized one (96 x 8), experts far apart in memory
         for (const Format& fm : formats) {
-            for (auto shape : {std::pair<int, int>{15, 2}, {96, 8}}) {
+            for (auto shape : {std::pair<int, int>{1, 1}, {2, 1}, {15, 2}, {96, 8}}) {
+                pool.set_block_pipeline(shape.second == 1);
                 const int n = shape.first, nt = shape.second, reps = n > 32 ? 40 : 200;
                 std::vector<std::vector<float>> got((size_t) n * (size_t) nt, std::vector<float>(H));
                 std::vector<cpu::ExpertJobMulti> jobs((size_t) n);

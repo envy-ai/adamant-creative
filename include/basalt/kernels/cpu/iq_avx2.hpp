@@ -38,6 +38,8 @@ void iq256_rows_vnni(int ggml_type, const uint8_t* w, size_t row_bytes, int n, c
 /// IQ4_NL is a 32-value-block format, so this does not go through iq256_rows (QK_K blocks, Q8_K acts).
 /// Rows of n values where iq4nl256_fits(n) (at most 2048).
 bool iq4nl256_fits(int n) noexcept;
+/// Four-row groups of a single 640-wide dot. Keep all eight accumulator lanes across the producer boundary.
+void iq4nl256_partial(const uint8_t* w, size_t stride, const void* h, float* out, int rows, float* partial, bool finish);
 void iq4nl256_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* hq, int nt,
                         float* const* out, int r0, int r1);
 

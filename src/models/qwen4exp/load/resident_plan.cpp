@@ -356,6 +356,8 @@ int resident_plan(Context& context) {
             std::snprintf(quota_note, sizeof quota_note, " (quota %.2f CPUs)", in.cpu_quota);
         basalt::log::info("basalt generate", "%d expert-pool workers%s + the host thread%s", pool.workers(), quota_note,
                      o.no_pool ? " (UNUSED: --no-pool)" : "");
+        pool.set_block_pipeline(o.pipeline_cpu);
+        if (o.pipeline_cpu) basalt::log::info("basalt generate", "CPU IQ4_NL block pipeline requested");
         drive.d.pool = &pool;
     }
     auto& pool = *pool_store;

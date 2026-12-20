@@ -203,6 +203,18 @@ void quantize_q8_K_avx2_packed(const float* x, void* dst, int64_t k) {
     }
 }
 
+void iq4nl256_partial(const uint8_t* w, size_t stride, const void* h, float* out, int rows, float* partial, bool finish) {
+    const block_q8_0* y = static_cast<const block_q8_0*>(h);
+    float dy[20];
+    for (int i = finish ? 16 : 0; i < (finish ? 20 : 16); ++i) dy[i] = h2f(y[i].d);
+    const uint8_t* pf = w + prefetch_ahead;
+    for (int r = 0; r < rows; r += 4) {
+        const uint8_t* row = w + r * stride;
+        if (finish) iq4nl_pass<4, 1, 2>(row, stride, 20, &y, dy, nullptr, &out, r, pf, partial + r * 8);
+        else iq4nl_pass<4, 1, 1>(row, stride, 16, &y, dy, nullptr, &out, r, pf, partial + r * 8);
+    }
+}
+
 bool iq256_supported(int type) noexcept {
     return type == 16 || type == 17 || type == 18 || type == 21 || type == 22 || type == 23;
 }

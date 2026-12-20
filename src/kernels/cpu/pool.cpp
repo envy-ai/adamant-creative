@@ -1,5 +1,7 @@
 // src/kernels/cpu/pool.cpp - the CPU expert pool.  Read pool.hpp first; it explains the protocol.
 #include "basalt/kernels/cpu/pool.hpp"
+#include "basalt/kernels/cpu/iq_avx2.hpp"
+#include "basalt/ggml/ggml.h"
 #include "basalt/core/progress.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 
@@ -299,6 +301,8 @@ void ExpertPool::drain(int id, uint32_t epoch) {
         else { hstate_.store(ci, std::memory_order_relaxed); hstate_ms_.store(now_ms(), std::memory_order_relaxed); }
         if (mode_ == 7) {
             idle_fn_(idle_ctx_, (int) i, active_.load(std::memory_order_relaxed), idle_halt_);
+        } else if (pipeline_batch_) {
+            pipeline_task(ci);
         } else {
             // a native layer in one batch: gate/up parts, then down parts, each down part after its expert's quantize
             const int n = fused_n_, pg = fused_gu_parts_, pd = fused_d_parts_;
@@ -328,6 +332,45 @@ void ExpertPool::drain(int id, uint32_t epoch) {
         }
         done_.fetch_add(1, std::memory_order_release);
     }
+}
+
+void ExpertPool::pipeline_task(int task) {
+    constexpr int block = 32, blocks = 20, rows = 32;
+    const int gu = fused_n_ * blocks;
+    if (task < gu) {
+        const int e = task / blocks, b = task % blocks;
+        auto& sb = split_multi_[e];
+        auto& fe = fused_[e];
+        native_gu_range(e, b * block, (b + 1) * block);
+        NativeFmt part = *nfmt_;
+        part.n_ff = block;
+        native_quant_h(part, sb.ff[0] + block * b, sb.hq[0] + b * (part.h_bytes / blocks));
+        if (b < 16) fe.prefix_left.fetch_sub(1, std::memory_order_acq_rel);
+        if (fe.gu_left.fetch_sub(1, std::memory_order_acq_rel) == 1) fe.ready.store(1, std::memory_order_release);
+        return;
+    }
+    // All producers are claimed before any consumer waits for them.
+    const int e = (task - gu) / fused_d_parts_, r = (task - gu) % fused_d_parts_ * rows;
+    auto& fe = fused_[e];
+    const auto& j = mjobs_[e];
+    const uint8_t* w = j.blob + nfmt_->down_off + r * nfmt_->d_row;
+    if (fe.prefix_left.load(std::memory_order_acquire) != 0) {
+        prefetch_until_ready(e, w, rows * nfmt_->d_row);
+        StallClock clock;
+        while (fe.prefix_left.load(std::memory_order_acquire) != 0) {
+            clock.pause(periodic_yield_);
+            if (clock.expired(done_.load(std::memory_order_relaxed))) stalled();
+        }
+    }
+    if (fe.ready.load(std::memory_order_acquire)) {
+        native_down_range(e, r, r + rows);
+        return;
+    }
+    alignas(32) float partial[rows * 8];
+    const void* h = split_multi_[e].hq[0];
+    iq4nl256_partial(w, nfmt_->d_row, h, j.out[0] + r, rows, partial, false);
+    wait_ready(e);
+    iq4nl256_partial(w, nfmt_->d_row, h, j.out[0] + r, rows, partial, true);
 }
 
 int ExpertPool::part_row(int part, int parts, int rows) const {
@@ -490,6 +533,20 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
     // The share of tasks follows the share of bytes of the two projections.
     gu_share = (double) f.down_off / (double) (f.down_off + f.d_row * (size_t) f.n_embd);
     fused_n_ = nb;
+    pipeline_batch_ = pipeline_enabled_ && f.n_ff == 640 && f.n_embd == 2560 &&
+        f.d_type == GGML_TYPE_IQ4_NL && f.d_act == GGML_TYPE_Q8_0 && f.h_bytes == 20 * 34 &&
+        !f.tail && cpu_avx2_ok() && std::all_of(jobs, jobs + nb, [](const ExpertJobMulti& j) {
+            return j.nt == 1 && !j.lora.gu_a && !j.lora.down_a;
+        });
+    if (pipeline_batch_) {
+        fused_d_parts_ = 80;
+        for (int e = 0; e < nb; ++e) {
+            fused_[e].gu_left.store(20, std::memory_order_relaxed);
+            fused_[e].prefix_left.store(16, std::memory_order_relaxed);
+            fused_[e].ready.store(0, std::memory_order_relaxed);
+        }
+        return nb * (20 + fused_d_parts_);
+    }
     fused_tail_ = threads;
     fused_gu_parts_ = (std::min)((int) f.n_ff, (std::max)(1, (int) std::lround(kTasksPerThread * threads * gu_share / nb)));
     fused_d_parts_ = (std::min)((int) f.n_embd, (std::max)(1, (int) std::lround(kTasksPerThread * threads * (1.0 - gu_share) / nb)));
