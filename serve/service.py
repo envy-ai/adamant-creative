@@ -1105,9 +1105,11 @@ class Service:
         def events(evs):
             for ev in evs:
                 if aligner is None:
+                    ev.completion_tokens = n
                     yield "event", ev
                 else:
                     for segment in aligner.annotate(ev):
+                        segment.completion_tokens = n
                         yield "event", segment
             if aligner is not None:
                 pending = parser.source_end - len(parser.buf)

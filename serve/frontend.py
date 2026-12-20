@@ -521,6 +521,7 @@ class Event:
     call: ToolCall | None = None
     source_offset: int | None = None
     logprob: dict | None = None
+    completion_tokens: int | None = None
 
 
 THINK_END = "</think>"

@@ -70,6 +70,14 @@
 忽略保活注释。只有普通的最后一个数据块包含用量。照常处理错误和 `[DONE]`。
 流可能在暂停期间结束。省略该选项时流的行为保持不变。
 
+## 实时输出词元数
+
+向 `POST /v1/chat/completions` 发送任意优先级的请求时，可设置 `stream: true` 和
+`stream_options.adamant_token_counts: true`。输出数据块将包含 `adamant_completion_tokens`，
+表示服务器发出增量时累计的补全词元数。多个增量可能共用同一个计数，一个增量也可能包含多个词元。
+可用相邻采样的差值测量近期输出速度。最终的 `usage.completion_tokens` 包括可能存在的终止词元。
+输出计数独立于输入进度。
+
 ## 文本判定
 
 向 `POST /v1/systemone` 发送请求，包含从 `GET /v1/models` 获取的模型名、文本或 JSON 格式的

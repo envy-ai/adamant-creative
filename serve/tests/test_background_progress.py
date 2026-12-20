@@ -111,6 +111,11 @@ class BackgroundStream(unittest.TestCase):
                 self.fail("missing [DONE]")
         self.assertEqual(len({c["id"] for c in chunks}), 1)
         self.assertEqual("".join(c["choices"][0]["delta"].get("content", "") for c in chunks), "AB")
+        counts = [c["adamant_completion_tokens"] for c in chunks if "adamant_completion_tokens" in c]
+        if (fields.get("stream_options") or {}).get("adamant_token_counts"):
+            self.assertEqual(counts, [1, 2])
+        else:
+            self.assertEqual(counts, [])
         usage = chunks[-1]["usage"]
         self.assertEqual(usage["completion_tokens"], 2)
         self.assertEqual(usage["prompt_tokens"], 56227)
@@ -126,7 +131,8 @@ class BackgroundStream(unittest.TestCase):
         self.assertEqual(self.stream("repeat"), [("prefill", "prefill", 56226), ("decode", "decode", 56227)])
 
     def test_foreground_during_cached_prefill_and_decode(self):
-        self.assertEqual(self.stream("cached interrupt"), [
+        options = {"include_progress": True, "adamant_token_counts": True}
+        self.assertEqual(self.stream("cached interrupt", stream_options=options), [
             ("prefill", "prefill", 51712), ("prefill", "prefill", 52224),
             ("paused", "prefill", 52224), ("resumed", "prefill", 52224),
             ("prefill", "prefill", 56226), ("decode", "decode", 56227),

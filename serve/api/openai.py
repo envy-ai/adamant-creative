@@ -13,6 +13,9 @@ from serve.slop import SLOP_KEY
 def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, force=None, *, session=None):
     cid, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
     model = svc.model
+    options = req.get("stream_options")
+    counts = req.get("stream") and isinstance(options, dict) and options.get("adamant_token_counts") is True
+    completion_tokens = None
 
     scored = req.get("logprobs") is True
     report = req.get(SLOP_KEY)
@@ -27,8 +30,11 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
         choice = {"index": 0, "delta": delta, "finish_reason": finish}
         if scores is not None:
             choice["logprobs"] = scores
-        return {"id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
-                "choices": [choice]}
+        result = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
+                  "choices": [choice]}
+        if counts and delta and completion_tokens is not None:
+            result["adamant_completion_tokens"] = completion_tokens
+        return result
 
     yield chunk({"role": "assistant", "content": ""})
     reply = [] if session is not None else None
@@ -42,6 +48,7 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
             yield {**chunk({}), "adamant_progress": x}
         elif kind == "event":
             ev: Event = x
+            completion_tokens = ev.completion_tokens
             if ev.kind == "reasoning" and ev.text:
                 yield chunk({"reasoning_content": ev.text})
             elif ev.kind == "content" and ev.text:

@@ -60,6 +60,16 @@ class PrefixHttp(unittest.TestCase):
             self.assertEqual(self.post({"tokens": 3}, stream=streaming)[0], 200)
             self.assertEqual(self.engine.requests[-1][1][REQUEST_KEY], 3)
 
+    def test_streaming_output_counts_are_opt_in(self):
+        for enabled in (False, True):
+            status, body = self.post(None, stream=True, stream_options={"adamant_token_counts": enabled},
+                                     reasoning_effort="none")
+            self.assertEqual(status, 200)
+            chunks = [json.loads(line[6:]) for line in body.splitlines() if line.startswith("data: {")]
+            counts = [c["adamant_completion_tokens"] for c in chunks if "adamant_completion_tokens" in c]
+            self.assertEqual(counts, [1, 2] if enabled else [])
+            self.assertEqual(chunks[-1]["usage"]["completion_tokens"], 3)
+
     def test_hints_reach_engine_as_token_prefixes(self):
         for spec in ({"tokens": 3}, {"messages": 1}, {"message": 0, "chars": 4}):
             for stream in (False, True):

@@ -73,6 +73,14 @@ an empty `choices[0].delta`, a null `finish_reason` and this extra top-level fie
 Ignore keep-alive comments. Only the ordinary final chunk carries usage. Handle errors and `[DONE]` as usual.
 The stream can end while paused. Omitting the option leaves the stream unchanged.
 
+## Live output token counts
+
+For either priority on `POST /v1/chat/completions`, set `stream: true` and
+`stream_options.adamant_token_counts: true`. Output chunks then include `adamant_completion_tokens`,
+the cumulative completion count when the server emitted the delta. Several deltas can share a count and
+one delta can represent multiple tokens. Use differences between samples to measure recent output speed.
+The final `usage.completion_tokens` includes any terminal token. Counts are independent of input progress.
+
 ## Text decisions
 
 Send `POST /v1/systemone` with a model from `GET /v1/models`, a text or JSON `state`, and named questions.
