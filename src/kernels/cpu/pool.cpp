@@ -373,7 +373,7 @@ void ExpertPool::native_gu_range(int e, int r0, int r1) {
         if (j.lora.gu_a) {
             StallClock clock;
             while (!fused_[(size_t) e].projected.load(std::memory_order_acquire)) {
-                _mm_pause();
+                clock.pause(periodic_yield_);
                 if (clock.expired(done_.load(std::memory_order_relaxed))) {
                     basalt::log::error("basalt", "the CPU expert pool stalled: LoRA projection of expert %d", e);
                     stalled();
