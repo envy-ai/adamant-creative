@@ -17,6 +17,10 @@
 namespace basalt::kernels::cpu {
 
 namespace {
+// The two passes of iq4nl256_partial consume a fixed prefix and tail of activation blocks.
+constexpr int kPipelineBlock = 32, kPipelineBlocks = 20, kPipelinePrefix = 16;
+constexpr int kPipelineRows = 32, kPipelineParts = 80;
+
 constexpr uint64_t pack_head(uint32_t epoch, uint32_t n, uint32_t i) {
     return ((uint64_t) epoch << 32) | ((uint64_t) n << 16) | (uint64_t) i;
 }
@@ -335,7 +339,7 @@ void ExpertPool::drain(int id, uint32_t epoch) {
 }
 
 void ExpertPool::pipeline_task(int task) {
-    constexpr int block = 32, blocks = 20, rows = 32;
+    constexpr int block = kPipelineBlock, blocks = kPipelineBlocks, rows = kPipelineRows;
     const int gu = fused_n_ * blocks;
     if (task < gu) {
         const int e = task / blocks, b = task % blocks;
@@ -345,7 +349,7 @@ void ExpertPool::pipeline_task(int task) {
         NativeFmt part = *nfmt_;
         part.n_ff = block;
         native_quant_h(part, sb.ff[0] + block * b, sb.hq[0] + b * (part.h_bytes / blocks));
-        if (b < 16) fe.prefix_left.fetch_sub(1, std::memory_order_acq_rel);
+        if (b < kPipelinePrefix) fe.prefix_left.fetch_sub(1, std::memory_order_acq_rel);
         if (fe.gu_left.fetch_sub(1, std::memory_order_acq_rel) == 1) fe.ready.store(1, std::memory_order_release);
         return;
     }
@@ -533,19 +537,20 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
     // The share of tasks follows the share of bytes of the two projections.
     gu_share = (double) f.down_off / (double) (f.down_off + f.d_row * (size_t) f.n_embd);
     fused_n_ = nb;
-    pipeline_batch_ = pipeline_enabled_ && f.n_ff == 640 && f.n_embd == 2560 &&
-        f.d_type == GGML_TYPE_IQ4_NL && f.d_act == GGML_TYPE_Q8_0 && f.h_bytes == 20 * 34 &&
+    pipeline_batch_ = pipeline_enabled_ && f.n_ff == kPipelineBlocks * kPipelineBlock &&
+        f.n_embd == kPipelineParts * kPipelineRows &&
+        f.d_type == GGML_TYPE_IQ4_NL && f.d_act == GGML_TYPE_Q8_0 && f.h_bytes == kPipelineBlocks * 34 &&
         !f.tail && cpu_avx2_ok() && std::all_of(jobs, jobs + nb, [](const ExpertJobMulti& j) {
             return j.nt == 1 && !j.lora.gu_a && !j.lora.down_a;
         });
     if (pipeline_batch_) {
-        fused_d_parts_ = 80;
+        fused_d_parts_ = kPipelineParts;
         for (int e = 0; e < nb; ++e) {
-            fused_[e].gu_left.store(20, std::memory_order_relaxed);
-            fused_[e].prefix_left.store(16, std::memory_order_relaxed);
+            fused_[e].gu_left.store(kPipelineBlocks, std::memory_order_relaxed);
+            fused_[e].prefix_left.store(kPipelinePrefix, std::memory_order_relaxed);
             fused_[e].ready.store(0, std::memory_order_relaxed);
         }
-        return nb * (20 + fused_d_parts_);
+        return nb * (kPipelineBlocks + fused_d_parts_);
     }
     fused_tail_ = threads;
     fused_gu_parts_ = (std::min)((int) f.n_ff, (std::max)(1, (int) std::lround(kTasksPerThread * threads * gu_share / nb)));
