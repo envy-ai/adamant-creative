@@ -45,7 +45,7 @@ bool Adapter::load(const std::string& path, float scale, const core::WeightTable
         if (storage) {
             p = {storage + used, storage + used + a, in, out, 2.0f * scale, storage + elements + idx * scratch};
             const auto* data = reinterpret_cast<const float*>(file->data() + offset);
-            if (host && !merge_requested) *host = {data, data + a};
+            if (host && (!merge_requested || layerwise)) *host = {data, data + a};
             std::vector<float> tiled;
             if (axis != Axis::none) {
                 // Training groups three value heads per key. Native recurrence uses key = head % 16.
@@ -108,7 +108,7 @@ bool Adapter::load(const std::string& path, float scale, const core::WeightTable
     if (idx != count || offset != file->size()) { err = "LoRA incomplete"; return false; }
     if (!check(cudaDeviceSynchronize())) return false;
     if (storage) {
-        if (!merge_requested) host_file = std::move(*file);
+        if (!merge_requested || layerwise) host_file = std::move(*file);
         current = this;
     }
     log::info("basalt lora", "%zu pairs, rank 8, alpha 16, scale %.6g, %s", idx, scale, path.c_str());

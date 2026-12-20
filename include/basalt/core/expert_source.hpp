@@ -29,6 +29,7 @@
 #include <condition_variable>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -308,6 +309,8 @@ public:
     uint64_t resident_bytes() const { return complement_bytes_; }
     bool complement_pinned() const { return complement_pinned_; }
     bool complement_ready() const { return complement_ready_; }
+    /// The private resident copy and device slots now own all values. No future read may use the original pack.
+    void detach_backing();
     uint64_t locked_bytes() const { return complement_locked_; }
     /// SLEEP and WAKE: the RAM copy's registration with the driver.  `unpin_complement` drops it, so a process
     /// checkpoint does not map the whole copy into every context again on restore; false (nothing changed) when the
@@ -423,7 +426,7 @@ public:
 private:
     struct AdviseWorker;
     mutable std::unique_ptr<AdviseWorker> advise_worker_;
-    mutable std::once_flag advise_once_;
+    mutable std::optional<std::once_flag> advise_once_{std::in_place};
     const uint8_t* mapped_blob(int64_t layer, int64_t expert) const;
     /// The blob's bytes from the mapped file into `dst`.
     bool copy_from_files(int64_t layer, int64_t expert, uint8_t* dst) const;

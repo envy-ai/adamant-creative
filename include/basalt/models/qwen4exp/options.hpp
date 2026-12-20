@@ -22,6 +22,7 @@ struct Options : CommonOptions {
     bool pipeline_cpu = false;
     bool pair_prefill = false;
     bool lend_head = false;
+    bool exclusive_merged = false;
     /// THE CONTEXT EXTENSION (rope scaling, rope_scaling.hpp).  These knobs resolve to ONE process config,
     /// set once before `session_init` builds the rope table and the graphs capture the kernels.  There is
     /// deliberately no per-request form: K sits in the cache POST-RoPE, so one cache must never mix two

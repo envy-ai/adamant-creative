@@ -1,5 +1,6 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
+#include "basalt/models/qwen4exp/lora.hpp"
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -36,7 +37,20 @@ int resident_load(Context& context) {
     // streamed during a prompt and copied back after it, so those are kept in RAM too as far as RAM allows.  The
     // bytes are the file's bytes and the placement is the same, so the answers are the plain mmap mode's; the
     // share-of-pinned figure above (which sizes the prompt path) is left as the mmap mode's for the same reason.
-    if (o.resident_cpu_experts) {
+    if (o.exclusive_merged) {
+        if (!xcache.valid() || xcache.resident() == 0 || !qfn_lora::current)
+            return fatal_start_error("--exclusive-merged needs a populated GPU cache");
+        if (adapt_fast_on) src.set_spares(o.adapt_swaps * kSatBoost);
+        if (!src.pin_cache_complement(xcache, err, true, {}, -1))
+            return fatal_start_error(err);
+        if (adapt_fast_on && !src.spares_free())
+            return fatal_start_error("no RAM for merged expert exchanges");
+        src.detach_backing();
+        if (!qfn_lora::current->merge_experts(src, err, &xcache)) return fatal_start_error(err);
+        measure_pinned_share();
+        basalt::log::info("basalt generate", "exclusive merged experts: %.2f GiB in RAM including swap space",
+                          (double) src.resident_bytes() / 1073741824.0);
+    } else if (o.resident_cpu_experts) {
         // the RAM copy is sized from the available RAM: without a reading the experts would silently stay in the file
         if (basalt::core::detail::HostMemory hm; !basalt::core::detail::host_available_memory(hm))
             return fatal_start_error(

@@ -35,10 +35,10 @@ void QfnRuntime::relend() {   // the prompt path's loan: the end of the slots le
 }
 
 // Keep RAM backing for the new prompt loan. The SSD mode uses the pack for released slots without a RAM copy.
-bool QfnRuntime::home_given_up(int64_t live, bool spill_to_file, const char* why, std::string& e) {
+bool QfnRuntime::home_given_up(int64_t live, bool spill_to_file, const char* why, std::string& e, int64_t first) {
     if (!src.complement_ready()) return true;
-    int64_t from = live;
-    if (!pf_parts.empty() && pf_parts[0].first >= 0) {
+    int64_t from = first >= 0 ? first : live;
+    if (!o.exclusive_merged && first < 0 && !pf_parts.empty() && pf_parts[0].first >= 0) {
         int64_t c = 0;
         from = std::min<int64_t>(live, loan_plan(live, c));
     }
@@ -85,7 +85,7 @@ bool QfnRuntime::home_given_up(int64_t live, bool spill_to_file, const char* why
 // The loan's own slots keep theirs: a prompt overwrites them and reads those experts from RAM.
 size_t QfnRuntime::release_loan_homes(const char* why) {
     if (!src.complement_ready()) return 0;
-    const int64_t loan_from = pf_parts.empty() || pf_parts[0].first < 0 ? INT64_MAX : pf_parts[0].first;
+    const int64_t loan_from = o.exclusive_merged || pf_parts.empty() || pf_parts[0].first < 0 ? INT64_MAX : pf_parts[0].first;
     size_t released = 0;
     for (size_t j = 0; j < host_res.size(); ++j)
         if (host_res[j] >= 0 && host_res[j] < loan_from &&
@@ -246,7 +246,7 @@ int QfnRuntime::init_memory() {
         basalt::log::info("basalt serve", "RAM: %.2f GiB held for host buffers not made, given back",
                           (double) held / 1073741824.0);
     if (g.dense()) return 0;   // no experts: no RAM copy to top up, no tiers to report
-    if (srcp == &src && src.complement_ready() && o.resident_budget == 0) {
+    if (!o.exclusive_merged && srcp == &src && src.complement_ready() && o.resident_budget == 0) {
         int64_t n_top = 0;
         const uint64_t add = src.top_up(stages.empty() ? profile : profile_all, [&](int32_t l, int32_t e) {
             return host_res[(size_t) l * g.n_expert + (size_t) e] >= 0 || (peer.valid() && peer.has(l, e));

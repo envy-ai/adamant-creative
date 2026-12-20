@@ -324,10 +324,10 @@ bool QfnRuntime::kv_fit(basalt::core::SessionState& s, int64_t cells, std::strin
         // whole tail segments: everything from the first one at or past `keep` goes
         const int64_t gran = (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
         const int64_t keep = std::max<int64_t>(0, (xcache.mapped_bytes() - (add - room)) / gran * gran);
-        if (kv_keep_routed && !move_routed_below(xcache.slots_after_shrink(keep), "elastic KV", e)) return false;
-        // The experts these cells displace keep no RAM copy: a tail's worth is several GiB copied on the request's
-        // path, and that burst is what pushes free RAM under the guard when slots grow together.  They are read from
-        // the file like any expert no tier holds.
+        if (o.exclusive_merged) {
+            if (!home_given_up(xcache.slots_after_shrink(keep), false, "elastic KV", e)) return false;
+        } else if (kv_keep_routed && !move_routed_below(xcache.slots_after_shrink(keep), "elastic KV", e)) return false;
+        // File-backed experts can be read again. Merged experts must have a home before the shrink.
         if (!xcache.shrink(keep, e)) return false;
         const int64_t live = xcache.slots();
         std::vector<int32_t> off;

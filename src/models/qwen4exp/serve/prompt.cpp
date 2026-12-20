@@ -125,7 +125,10 @@ bool QfnRequest::refill(std::string& e) {
         for (PfPart& p : runtime_.pf_parts)
             if (!p.lent.empty() && !refill_one(p, e)) return false;
     }
-    if (n_parts > 0) runtime_.res_upload();
+    if (n_parts > 0) {
+        runtime_.res_upload();
+        if (runtime_.o.exclusive_merged) runtime_.release_loan_homes("prompt refill");
+    }
     ov_copied = false;
     return true;
 }
@@ -217,6 +220,8 @@ bool QfnRequest::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
         const bool special = paired || head_loan;
         const auto slots = special ? serve_loans::cache_slots_for(*p.cache, need(want, paired)) : runtime_.part_slots(p, want);
         const int32_t first = std::max<int32_t>(p.first, (int32_t) (p.cache->slots() - slots));
+        if (runtime_.o.exclusive_merged &&
+            !runtime_.home_given_up(p.cache->slots(), false, "prompt loan", e, first)) return false;
         std::vector<serve_loans::LentEntry> again;   // taken again: their slots hold no expert
         if (!p.lent.empty()) {
             if (!special && !p.sp->special_layout() && want <= p.lent_chunk &&

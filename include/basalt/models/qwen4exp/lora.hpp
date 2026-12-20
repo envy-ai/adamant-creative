@@ -3,7 +3,7 @@
 #include <cstdint>
 #include <string>
 
-namespace basalt::core { class WeightTable; class ArenaExpertSource; }
+namespace basalt::core { class WeightTable; class ExpertSource; class ExpertCache; }
 
 namespace basalt::qfn_lora {
 struct Pair {
@@ -28,9 +28,10 @@ struct Layer {
 struct Adapter {
     bool merge_requested = false;
     bool merged = false;
+    bool layerwise = false;
     bool merge_dense(const core::WeightTable& wt, std::string& err);
     bool merge_head(void* weights, int type, std::string& err);
-    bool merge_experts(core::ArenaExpertSource& src, std::string& err);
+    bool merge_experts(core::ExpertSource& src, std::string& err, core::ExpertCache* cache = nullptr);
     Layer layers[48];
     Pair head;
     float* storage = nullptr;
@@ -39,5 +40,5 @@ struct Adapter {
     ~Adapter();
 };
 inline Adapter* current = nullptr;
-inline bool active() { return current != nullptr && !current->merged; }
+inline bool active() { return current != nullptr && !current->merged && !(current->layerwise && !current->storage); }
 }  // namespace basalt::qfn_lora

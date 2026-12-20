@@ -367,7 +367,7 @@ bool available_memory_bytes(uint64_t& bytes) {
 // ================================ THE FILE-BACKED SOURCE ================================
 
 FileExpertSource::FileExpertSource() = default;
-FileExpertSource::~FileExpertSource() { advise_worker_.reset(); close(); }
+FileExpertSource::~FileExpertSource() { close(); }
 
 bool FileExpertSource::open(const FileRange& experts, int64_t n_layers, int64_t n_expert, std::string& err) {
     close();
@@ -463,6 +463,7 @@ bool FileExpertSource::open(const FileRange& experts, int64_t n_layers, int64_t 
 
 void FileExpertSource::close() {
     repin_join();
+    detach_backing();
     if (complement_arena_ != nullptr) {
         if (complement_pinned_ && !complement_partial_) (void) cudaFreeHost(complement_arena_);
         else {
@@ -525,20 +526,25 @@ void FileExpertSource::close() {
     ram_reads_.store(0);
     file_read_bytes_.store(0);
     file_us_.store(0);
-    basalt::platform::ram_guard_reclaim_view(nullptr, 0);   // before the view is unmapped
+    blobs_ = 0;
+    n_layers_ = 0;
+    n_expert_ = 0;
+    layer_offsets_.clear();
+    layer_blob_bytes_.clear();
+    reads_ = 0;
+}
+
+void FileExpertSource::detach_backing() {
+    advise_worker_.reset();
+    advise_once_.emplace();
+    basalt::platform::ram_guard_reclaim_view(nullptr, 0);
     view_.reset();
     platform::close_fd(fd_);
     fd_ = -1;
     path_.clear();
     base_ = nullptr;
-    blobs_ = 0;
-    n_layers_ = 0;
-    n_expert_ = 0;
     mapped_bytes_ = 0;
     file_off_ = 0;
-    layer_offsets_.clear();
-    layer_blob_bytes_.clear();
-    reads_ = 0;
 }
 
 
@@ -576,6 +582,7 @@ bool ExpertSource::read_blobs(const std::pair<int32_t, int32_t>* pairs, int64_t 
 
 bool FileExpertSource::read_blobs(const std::pair<int32_t, int32_t>* pairs, int64_t n,
                                  const BlobSink& sink, std::string& err) {
+    if (!base_) return ExpertSource::read_blobs(pairs, n, sink, err);
     // A blob copied out of the mapping leaves its pages in this process, so each one goes back to the OS as soon as
     // the sink has it: a fill of every expert must not leave the whole pack resident.
     const BlobSink drop_after = [&](int64_t i, int w, const uint8_t* blob, std::string& e) {
@@ -728,7 +735,7 @@ uint64_t FileExpertSource::expert_bytes() const {
 }
 
 bool FileExpertSource::copy_blob(int64_t layer, int64_t expert, uint8_t* dst) {
-    if (base_ == nullptr || dst == nullptr || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_)
+    if (dst == nullptr || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_)
         return false;
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
     const uint64_t bytes = layer_blob_bytes_[(size_t) layer];
@@ -1550,7 +1557,7 @@ int64_t FileExpertSource::commit_exchanges() {
 }
 
 const uint8_t* FileExpertSource::blob(int64_t layer, int64_t expert) {
-    if (base_ == nullptr || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return nullptr;
+    if (layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return nullptr;
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
     const uint8_t* result = nullptr;
     bool from_files = true;
@@ -1616,7 +1623,7 @@ struct FileExpertSource::AdviseWorker {
 
 void FileExpertSource::advise_cpu(int64_t layer, const int32_t* ids, int64_t n) const {
     if (base_ == nullptr || ids == nullptr || n <= 0 || !basalt::platform::read_ahead_enabled()) return;
-    std::call_once(advise_once_, [this] { advise_worker_.reset(new AdviseWorker(this)); });
+    std::call_once(*advise_once_, [this] { advise_worker_.reset(new AdviseWorker(this)); });
     AdviseWorker& w = *advise_worker_;
     {
         std::lock_guard<std::mutex> g(w.mu);

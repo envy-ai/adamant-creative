@@ -77,6 +77,10 @@ std::optional<int> resolve_lora_options(Options& o, bool no_spec, bool multiple_
         basalt::log::error("basalt", "--pair-prefill and --lend-head require one GPU, --serve --spec 0, no batch or vision");
         return 2;
     }
+    if (o.exclusive_merged && (!o.lora_merge || o.lora_scale == 0 || o.expert_profile.empty())) {
+        basalt::log::error("basalt", "--exclusive-merged requires --lora-merge with a nonzero scale and an expert profile");
+        return 2;
+    }
     if (o.lora.empty() && (o.lora_scale_given || o.lora_merge)) {
         basalt::log::error("basalt", "--lora-scale and --lora-merge require --lora");
         return 2;

@@ -6,12 +6,19 @@ namespace cli = basalt::models::qwen4exp::cli;
 
 int main() {
     Options options;
-    if (options.pipeline_cpu || options.pair_prefill || options.lend_head) return 7;
+    if (options.pipeline_cpu || options.pair_prefill || options.lend_head || options.exclusive_merged) return 7;
     options.pair_prefill = options.lend_head = true;
     if (!cli::resolve_lora_options(options, true, false)) return 8;
     options.serve = true;
     if (cli::resolve_lora_options(options, true, false) || !cli::resolve_lora_options(options, false, false) ||
         !cli::resolve_lora_options(options, true, true)) return 9;
+    options.exclusive_merged = true;
+    if (!cli::resolve_lora_options(options, true, false)) return 10;
+    options.expert_profile = "test.prof";
+    options.lora = "test.qla";
+    options.lora_merge = true;
+    options.lora_scale = 1;
+    if (cli::resolve_model_options(options, false) || cli::resolve_lora_options(options, true, false)) return 11;
     Options disabled;
     disabled.lora = "disabled.qla";
     disabled.lora_scale = 0;

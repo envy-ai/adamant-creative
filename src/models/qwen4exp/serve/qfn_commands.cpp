@@ -154,7 +154,8 @@ void QfnRuntime::print_info() {
                     (long long) slots_primary, (long long) mib_primary,
                     o.spec, o.mtp_max_t,
                     o.suffix_draft, (long long) (free_b >> 20), cvec_summary.c_str(),
-                    (long long) ((o.mmap_experts ? src.resident_bytes() : basalt::kernels::cpu::expert_layout().total) >> 20),
+                    (long long) ((o.exclusive_merged ? src.resident_bytes() + src.homes_bytes() :
+                                  o.mmap_experts ? src.resident_bytes() : basalt::kernels::cpu::expert_layout().total) >> 20),
                     pool.workers(), o.pcie_frac,
                     (long long) o.conversation_cache_mib, o.conversation_cache_slots,
                     (long long) o.conversation_cache_min_free_mib, o.conversation_cache_min_tokens, (long long) o.tail_role_token, o.vram_elastic && xcache.segmented() ? 1 : 0,

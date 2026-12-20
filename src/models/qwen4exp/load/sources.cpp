@@ -54,6 +54,14 @@ int sources(Context& context) {
     basalt::core::ExpertSource* srcp = nullptr;
     if (g.dense()) {
         // a dense model has no experts: no source, arena or pool (the stages that read them skip themselves)
+    } else if (o.exclusive_merged) {
+        auto* adapter = qfn_lora::current;
+        if (!adapter || !adapter->layerwise || !adapter->host_file || !adapter->storage ||
+            cudaFree(adapter->storage) != cudaSuccess)
+            return fatal_start_error("cannot prepare layerwise expert merge");
+        adapter->storage = nullptr;
+        if (!src.open(expert_files.experts, g.n_layers, g.n_expert, err)) return fatal_start_error(err);
+        srcp = &src;
     } else if (o.mmap_experts) {
         // The low-RAM mode: the experts come from the model file through the OS cache instead of a pinned copy in
         // RAM, for a machine whose GPU holds most of them but whose RAM cannot hold them all.

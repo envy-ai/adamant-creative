@@ -427,7 +427,7 @@ private:
     void rewind_steered_slot(int b);
     int32_t loan_plan(int64_t live, int64_t& chunk);
     void relend();
-    bool home_given_up(int64_t live, bool spill_to_file, const char* why, std::string& e);
+    bool home_given_up(int64_t live, bool spill_to_file, const char* why, std::string& e, int64_t first = -1);
     size_t release_loan_homes(const char* why);
     bool vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply = nullptr) override;
     int64_t cache_floor_slots();

@@ -164,3 +164,9 @@ On one GPU with `--serve --spec 0`, without batching or vision, two independent 
 - `--lend-head` uses part of the output projection allocation for staging on eligible prompt segments of at least 8,192 tokens. It keeps a pinned host copy of the actual loaded head, including any merged updates, and restores the original bytes before decode. This reduces the number of borrowed expert slots at the cost of host RAM and a restore transfer.
 
 GPU checks are pending. Compare long prompts with each option separately and together, including checkpoint resume and cancellation. Measure streamed bytes, prefill time, peak RAM and VRAM at a fixed power limit. Check greedy identity for head lending at fixed chunk sizes and BF16-reference PPL/KLD plus long-context output for pairing.
+
+## Experimental merged expert placement
+
+`--exclusive-merged` requires `--lora`, a nonzero scale, `--lora-merge` and `--expert-profile`. It keeps private merged experts in GPU slots or host RAM. Startup stages device-only experts one layer at a time and disconnects the unmerged pack as an expert source. The existing merge is lossy. Placement changes copy those same bytes without any additional quantization.
+
+Prompt loans and KV growth need temporary RAM to preserve displaced experts. Insufficient space can fail a request. A failed device restore can stop the engine. Compare with ordinary merging at the same placement, checking greedy output across repeated loans, cache hits, adaptive swaps and KV shrink/regrowth. Peak memory, transfer costs and GPU parity are pending.

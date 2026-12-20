@@ -155,6 +155,11 @@ int run() {
     require(cache.verify_slot(slot, mapped, err, (int64_t) blob), "pack refill changed the expert: " + err);
     require(src.homes_bytes() == before && src.resident_blob(home_l, home_e) == home &&
                 src.resident_blob(0, 63) == complement, "reading from the pack moved an existing RAM copy");
+    src.detach_backing();
+    require(!src.blob(1, held - 1) && !src.copy_blob(1, held - 1, out_blob.data()), "detached source read the pack");
+    require(src.blob(home_l, home_e) == home && src.blob(0, 63) == complement, "detach lost private bytes");
+    require(src.copy_blob(home_l, home_e, out_blob.data()) && std::equal(out_blob.begin(), out_blob.end(), home),
+            "detached home copy changed bytes");
     return 0;
 }
 

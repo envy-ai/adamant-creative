@@ -172,6 +172,12 @@ void test_native_variable_layout() {
     require(opened, "source failed to reopen after size errors: " + err);
     const uint8_t* reopened = source.blob(1, 0);
     require(reopened && source.reads() == 1 && reopened[0] == 'c', "reopened native source kept stale state");
+    source.detach_backing();
+    std::vector<uint8_t> tmp((size_t) first_fmt.bytes);
+    require(!source.blob(0, 0) && !source.copy_blob(0, 0, tmp.data()), "detached source exposed base weights");
+    require(!source.read_blobs(pairs, count, [](int64_t, int, const uint8_t*, std::string&) {
+        return true;
+    }, err), "detached bulk read used base weights");
     source.close();
 }
 

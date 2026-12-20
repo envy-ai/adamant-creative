@@ -1,6 +1,7 @@
 // src/models/qwen4exp/serve/tiers.cpp - tiers operations for the persistent engine.
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_state.hpp"
+#include <cstdlib>
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -324,9 +325,16 @@ bool QfnRuntime::adapt() {
     return true;
 }
 
+// A failed transfer may leave the only merged copy in a slot about to be reused.
+static void check_merged_swap(bool exclusive, cudaError_t status) {
+    if (!exclusive || status == cudaSuccess) return;
+    basalt::log::error("basalt serve", "merged expert transfer failed: %s", cudaGetErrorString(status));
+    std::exit(1);
+}
+
 void QfnRuntime::xq_settle() {
     if (!xq_unsettled) return;
-    cudaEventSynchronize(adapt_ev);
+    check_merged_swap(o.exclusive_merged, cudaEventSynchronize(adapt_ev));
     for (const auto& [l, e] : xq_released) srcp->release(l, e);
     xq_released.clear();
     res_upload();
@@ -354,6 +362,10 @@ bool QfnRuntime::xq_round(std::vector<Swap>* ranked) {
     std::set<size_t> taken;   // the round's victims
     for (const Swap& s : swaps) taken.insert((size_t) s.lout * g.n_expert + s.out);
     auto plan = [&](Swap s) -> bool {
+        if (o.exclusive_merged && !src.has_resident(s.layer, s.in)) {
+            basalt::log::error("basalt serve", "missing merged expert (layer %d, expert %d)", (int) s.layer, (int) s.in);
+            return false;
+        }
         // an expert only the peer holds is copied from its VRAM; it needs a RAM place for the one it replaces
         const bool p2p = peer_excl && peer.has(s.layer, s.in) && !src.has_resident(s.layer, s.in);
         if (p2p && src.has_resident(s.layer, s.out)) {
@@ -421,7 +433,7 @@ bool QfnRuntime::xq_round(std::vector<Swap>* ranked) {
         for (const auto& x : xq) xq_cross_layer += x.layer != x.lout;
     xq_noplace += (int64_t) n_noplace;
     if (!xq.empty()) {
-        cudaEventRecord(adapt_ev, adapt_stream);
+        check_merged_swap(o.exclusive_merged, cudaEventRecord(adapt_ev, adapt_stream));
         xq_stage = 1;
     }
     for (float& v : drive.d.usage) v *= fast_decay;
@@ -433,7 +445,7 @@ bool QfnRuntime::xq_advance(bool wait) {
     if (xq_stage == 0) return true;
     if (xq_stage == 2) ver.flush_post_launch();
     const bool nowait = xq_stage == 2 && xq_words && !wait;
-    if (!nowait) cudaEventSynchronize(adapt_ev);
+    if (!nowait) check_merged_swap(o.exclusive_merged, cudaEventSynchronize(adapt_ev));
     if (xq_stage == 1) {
         for (const XSwap& x : xq) {
             if (x.xchg && !src.spare_land(x.lout, x.out, x.off)) {
@@ -491,8 +503,10 @@ bool QfnRuntime::xq_advance(bool wait) {
                 for (size_t k = 0; k < ord.size(); ++k) {
                     const XSwap& x = xq[ord[k]];
                     const uint8_t* b = srcp->blob(x.layer, x.in);
-                    if (b == nullptr || cudaMemcpyAsync(xcache.device_slot(x.slot), b, (size_t) lay2.blob_bytes(x.layer),
-                                                        cudaMemcpyHostToDevice, adapt_stream) != cudaSuccess)
+                    const auto status = b ? cudaMemcpyAsync(xcache.device_slot(x.slot), b,
+                        (size_t) lay2.blob_bytes(x.layer), cudaMemcpyHostToDevice, adapt_stream) : cudaErrorInvalidValue;
+                    check_merged_swap(o.exclusive_merged, status);
+                    if (status != cudaSuccess)
                         basalt::log::warn("basalt serve", "adaptive swap copy failed (layer %d, slot %d): %s",
                                      (int) x.layer, (int) x.slot, cudaGetErrorString(cudaGetLastError()));
                     if (pw != nullptr && (k + 1 == ord.size() || xq[ord[k + 1]].layer != x.layer) &&
@@ -501,7 +515,7 @@ bool QfnRuntime::xq_advance(bool wait) {
                         basalt::log::warn("basalt serve", "the landed word's copy failed (layer %d): %s", (int) x.layer,
                                      cudaGetErrorString(cudaGetLastError()));
                 }
-                cudaEventRecord(adapt_ev, adapt_stream);
+                check_merged_swap(o.exclusive_merged, cudaEventRecord(adapt_ev, adapt_stream));
             };
             // a copy from pageable RAM holds the calling thread until the copy runs, and a window launched ahead of it
             // waits for that thread to serve its rings: such a round's copies are queued here, before the window
@@ -510,7 +524,7 @@ bool QfnRuntime::xq_advance(bool wait) {
             else
                 copies();
         } else {
-            cudaEventRecord(adapt_ev, adapt_stream);
+            check_merged_swap(o.exclusive_merged, cudaEventRecord(adapt_ev, adapt_stream));
         }
         xq_stage = 2;
         return true;

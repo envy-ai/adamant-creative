@@ -25,7 +25,7 @@ int weights(Context& context) {
         expert_total_bytes += (uint64_t) g.n_expert * basalt::kernels::cpu::expert_layout().blob_bytes(l);
     // The default expert mode copies every expert into RAM and keeps it there, so a machine that cannot hold them
     // would swap until it froze.  Refuse before anything is allocated.  (A shared arena may already be in RAM.)
-    if (!o.mmap_experts && o.shared_expert_arena.empty()) {
+    if (!o.exclusive_merged && !o.mmap_experts && o.shared_expert_arena.empty()) {
         bool known = false;
         const uint64_t budget = basalt::platform::ram_budget(&known);
         if (known && expert_total_bytes > budget) {
@@ -53,7 +53,7 @@ int weights(Context& context) {
             basalt::core::LoadProgress::announce_total(model_bytes);
             // the experts' places follow once the cache is sized; with the arena every expert goes to RAM first
             basalt::core::LoadProgress::plan("cuda0", cuda0_fixed_bytes);
-            if (!o.mmap_experts) basalt::core::LoadProgress::plan("ram", expert_total_bytes);
+            if (!o.mmap_experts && !o.exclusive_merged) basalt::core::LoadProgress::plan("ram", expert_total_bytes);
         } else {
             basalt::log::warn("basalt generate", "load total not computed: %s", err.c_str());
         }
@@ -101,6 +101,7 @@ int weights(Context& context) {
             g.ssm_conv_channels != 10240 || g.ssm_value_dim != 6144)
             return fatal_start_error("LoRA requires 48x512 Flash-Next");
         adapter.merge_requested = o.lora_merge && o.lora_scale != 0;
+        adapter.layerwise = o.exclusive_merged;
         if (!adapter.load(o.lora, o.lora_scale, wt, err)) return fatal_start_error(err);
     }
     if (!hc8_names.empty()) {
