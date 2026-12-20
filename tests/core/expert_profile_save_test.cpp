@@ -4,6 +4,7 @@
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/models/qwen4exp/placement.hpp"
 #include "basalt/models/qwen4exp/iq3_tuning.hpp"
+#include "basalt/models/qwen4exp/iq3_decode.hpp"
 #include "basalt/models/qwen4exp/profile_scope.hpp"
 
 #include <cstdio>
@@ -137,8 +138,27 @@ void check_setup() {
     check(!matches_formats(fmt), "unexpected up format");
 }
 
+void check_pools() {
+    using namespace basalt::models::qwen4exp::iq3;
+    const auto pools = compatible_layers({1024, 2048, 1024});
+    std::vector<MissCost> costs(3);
+    std::vector<Move> swaps;
+    auto rank = [&] { rank_compatible(pools, 2, {4, 3, 0, 1, 12, 6}, {0, -1, 1, -1, 2, -1}, costs, swaps); };
+    rank();
+    check(swaps.size() == 1 && swaps[0].layer == 2 && swaps[0].lout == 0 &&
+          swaps[0].in == 1 && swaps[0].out == 0, "reuse only exact-size slots across layers");
+    costs[0].observe(0, 1);
+    costs[0].observe(63, 6.3);
+    check(costs[0].us == 0, "sparse readings stay neutral");
+    costs[0].observe(1, 0.1);
+    costs[2].observe(64, 1.6);
+    rank();
+    check(swaps.empty(), "retain costly resident on marginal gain");
+}
+
 int main() {
     check_setup();
+    check_pools();
     using Pair = std::pair<int32_t, int32_t>;
     const int64_t L = 3, E = 4;   // 12 pairs, index = layer * 4 + expert
     basalt::models::qwen4exp::PromptLoans loans;

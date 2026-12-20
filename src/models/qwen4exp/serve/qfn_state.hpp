@@ -292,7 +292,8 @@ private:
     static constexpr size_t kOnceSwaps = 16;
     // the round's swaps, best first: the most-routed missing experts against the least-routed resident ones, per
     // layer, or over all layers (`across`: the incoming expert takes a slot of the outgoing one's layer `lout`)
-    struct Swap { float gain; int32_t layer, in, out, lout; };
+    using Swap = iq3::Move;
+    iq3::Pools swap_pools;
     // a layer whose peer experts take more than this share of its 10 routed entries per token promotes them without
     // the margin (a layer's peer share, not the step's, sets how late the peer is)
     static constexpr float promote_load = 0.0f;

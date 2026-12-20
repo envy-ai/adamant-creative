@@ -305,6 +305,8 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
         const double ms_layer = ms_since(b);
         ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
         ms_pool += ms_layer;
+        if (!miss_costs.empty() && dm_ && T == 1)
+            miss_costs[(size_t) l].observe(dm_->h_ring[k].n_cpu, ms_layer);
         if (l >= 0 && (size_t) l < ms_pool_layer.size()) {   // the PCIe balance reads these per layer
             ms_pool_layer[(size_t) l] += ms_layer;
             int64_t cpu_entries = 0;

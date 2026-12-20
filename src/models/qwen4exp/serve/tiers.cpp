@@ -142,6 +142,10 @@ void QfnRuntime::apply_pending(bool wait, bool exchanges) {
 }
 
 void QfnRuntime::rank_swaps(std::vector<Swap>& swaps, bool across) {
+    if (!swap_pools.empty()) {
+        iq3::rank_compatible(swap_pools, g.n_expert, drive.d.usage, host_res, ver.miss_costs, swaps);
+        return;
+    }
     swaps.clear();
     if (across) {
         // one ranking over every layer: a layer that routes more experts than its slots hold takes the slots of
@@ -603,6 +607,10 @@ int QfnRuntime::init_tiers() {
     for (int64_t l = 1; xq_across && l < g.n_layers; ++l)
         xq_across = basalt::kernels::cpu::expert_layout().blob_bytes(l) == basalt::kernels::cpu::expert_layout().blob_bytes(0);
 
+    if (o.iq3_pools && adapt_fast && !peer.valid() && !xq_across && !drive.d.usage.empty()) {
+        swap_pools = iq3::compatible_layers(basalt::kernels::cpu::expert_layout().bytes);
+        basalt::log::info("basalt serve", "adaptive IQ3 cache: %zu slot sizes", swap_pools.size());
+    }
     xq_stage = 0;   // 0 idle, 1 evictions copying to RAM, 2 incoming experts copying to their slots
     xq_saturated = false;   // the last round had at least kSatRatio times --adapt-swaps misses to swap
     xq_swapped = 0;

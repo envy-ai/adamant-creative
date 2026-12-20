@@ -72,7 +72,8 @@ int resident_plan(Context& context) {
     const bool l3 = basalt::core::exp_flag("iq3_l3") == 1;
     const bool periodic = basalt::core::exp_flag("iq3_yield") == 1;
     const double ceiling = basalt::core::exp_flag("iq3_prefill");
-    const bool experiment = l3 || periodic || ceiling != 0;
+    const bool pools = basalt::core::exp_flag("iq3_pools") == 1;
+    const bool experiment = l3 || periodic || ceiling != 0 || pools;
     iq3::Setup setup;
     const char* reason = "disabled";
     uint64_t free_vram = 0;
@@ -98,6 +99,7 @@ int resident_plan(Context& context) {
         }
         if (l3 || periodic) setup.cpu = basalt::platform::cpu_domains();
         reason = iq3::mismatch(setup);
+        o.iq3_pools = pools && !reason && !o.vram_elastic_ssd && d_res && xcache.slots() > 0;
     }
     if (o.prefill_auto_fit && !o.resident_cpu_experts) {
         bool known = false;
