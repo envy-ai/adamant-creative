@@ -43,6 +43,9 @@ class Arch:
         """Keys added to `meta`: `tensors` are the `gguf` tensors' entries, `own` the own-section tensors' ones."""
         return {}
 
+    def own_section_bytes(self, name, tensor):
+        return tensor.expected_bytes()
+
     def check(self, kv: dict, own: dict) -> None:
         """Raise ConvertError when the source does not fit this architecture."""
 
@@ -57,5 +60,5 @@ def register(arch: Arch, *names: str) -> None:
 
 def for_architecture(name) -> Arch:
     """The rules for `general.architecture`; an architecture without its own entry is converted as Flash-Next."""
-    from . import qwen35moe, qwen4exp  # noqa: F401  (register themselves)
+    from . import deepseek41, qwen35moe, qwen4exp  # noqa: F401  (register themselves)
     return REGISTRY.get(name) or REGISTRY["qwen4exp"]

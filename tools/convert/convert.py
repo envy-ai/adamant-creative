@@ -346,7 +346,8 @@ def convert(a) -> None:
     err = None
     try:
         print("reading the source GGUFs ...", flush=True)
-        model = S.SourceModel(paths, frozenset(arch.own_sections) if base is not None else frozenset())
+        model = S.SourceModel(paths, frozenset(arch.own_sections) if base is not None else frozenset(),
+                              size_of=arch.own_section_bytes)
         if arch.name == "qwen4exp":
             arch.split_source(model, model.files[0].metadata)
         kv, tensors = source_tensors(model, arch.own_sections)
@@ -404,7 +405,7 @@ def convert(a) -> None:
             for name, section in arch.own_sections.items():
                 t = own[name]
                 if name in model.short:   # its shard stops after the header: the same tensor's section in the base
-                    size = t.expected_bytes()
+                    size = arch.own_section_bytes(name, t)
                     bt = base_meta.get("tensors", {}).get(name, {})
                     if (bt.get("section"), bt.get("type_id"), bt.get("shape"), bt.get("bytes")) != \
                             (section, t.type_id, [int(d) for d in t.shape], size) or section not in base.sections:

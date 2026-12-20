@@ -84,7 +84,7 @@ def check_split(files) -> None:
 class SourceModel:
     """All shards of one model: name -> (GGUFFile, TensorInfo, shard path), in file order."""
 
-    def __init__(self, paths, described=frozenset()):
+    def __init__(self, paths, described=frozenset(), size_of=None):
         """`described`: tensors whose shard may stop after its header; their names land in `short`."""
         self.paths = [pathlib.Path(p) for p in paths]
         self.files = [GGUFFile(p) for p in self.paths]
@@ -93,9 +93,10 @@ class SourceModel:
         self._maps: dict[pathlib.Path, np.ndarray] = {}
         self.where: dict[str, tuple] = {}
         self.short: set[str] = set()
+        self.size_of = size_of or (lambda name, t: t.expected_bytes())
         for p, g, size in zip(self.paths, self.files, self.sizes):
             for t in g.tensors:
-                n = t.expected_bytes()
+                n = self.size_of(t.name, t)
                 if n is not None and g.data_start + t.offset + n > size and t.name in described:
                     self.short.add(t.name)
                 elif n is None or g.data_start + t.offset + n > size:
@@ -109,12 +110,12 @@ class SourceModel:
         if p not in self._maps:
             self._maps[p] = np.memmap(p, dtype=np.uint8, mode="r")
         a = g.data_start + t.offset
-        return self._maps[p][a:a + t.expected_bytes()]
+        return self._maps[p][a:a + self.size_of(name, t)]
 
     def abs_range(self, name: str):
         """(shard path, absolute offset, size) of a tensor's bytes."""
         g, t, p = self.where[name]
-        return p, g.data_start + t.offset, t.expected_bytes()
+        return p, g.data_start + t.offset, self.size_of(name, t)
 
 
 def is_expert(name: str) -> bool:
