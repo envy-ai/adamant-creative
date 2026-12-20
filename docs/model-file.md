@@ -66,6 +66,9 @@ come from the pack. The pack is still required for normal loading and Engram rea
 and keep its contents unmodified. A new ranking can add startup time while the cache copies newly spilled
 experts. Delete the model's cache directory while idle to rebuild it.
 
+See the [DeepSeek performance plan](models/deepseek41-performance.md) for optional expert retention,
+predictive read-ahead and larger prefill chunks.
+
 ## Flash-Next NVFP4 pack
 
 The official file is NVIDIA's checkpoint ([nvidia/Qwen3.8-Flash-Next-NVFP4](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4),

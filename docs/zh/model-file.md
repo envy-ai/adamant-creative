@@ -54,6 +54,8 @@ Adamant 统计预填充与解码期间专家实际被选中的次数。正常退
 请使用私有目录，不要修改其中的内容。排序变化后，复制新分配到磁盘的专家可能会增加启动时间。
 可在引擎空闲且未加载模型时删除该模型的缓存目录以便重建。
 
+可选的专家保留、预测性预读和更大预填充分块详见 [DeepSeek 性能优化计划](models/deepseek41-performance.md)。
+
 ## Flash-Next NVFP4 pack
 
 官方文件是 NVIDIA 的 checkpoint（[nvidia/Qwen3.8-Flash-Next-NVFP4](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4)，修订 `fc694b54`），稠密投影为 Q6_K。转换器直接读取 safetensors：专家逐位搬移，稠密 tensor 从 BF16 量化一次。
