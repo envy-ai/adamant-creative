@@ -24,6 +24,10 @@ CPU/GPU 分配变化可能改变舍入。应先检查固定放置时的贪心输
 仍按 KV 占用限制借用并平衡分块。分块变化可能影响舍入。
 三项实验均默认关闭，尚待同条件性能分析、贪心检查和解码质量测量。
 
+当 CPU 专家使用 AVX2 时，`--exp iq3_avx2=1` 选择打包的 Q8_K 激活路径。
+该路径保留绝对值并列最大时的首次出现顺序、最近偶数舍入和每块的求和结果。异常块沿用原路径。
+权重字节不变。逐字节一致性和速度尚未验证。
+
 ## Ampere（sm_86）
 
 `include/basalt/cuda_target.hpp` 在 8.9 之外接受 compute capability 8.6；`CMAKE_CUDA_ARCHITECTURES`

@@ -1292,7 +1292,21 @@ int check_q8k_quant() {
     int failures = 0;
     if (cpu::cpu_avx512_ok()) failures += check_q8k_one("AVX-512", cpu::quantize_q8_K_avx512);
     else std::printf("q8_K quantizer: no AVX-512 on this CPU, skipped\n");
-    if (cpu::cpu_avx2_ok()) failures += check_q8k_one("AVX-2", cpu::quantize_q8_K_avx2);
+    if (cpu::cpu_avx2_ok()) {
+        failures += check_q8k_one("AVX-2", cpu::quantize_q8_K_avx2);
+        failures += check_q8k_one("AVX-2 packed", cpu::quantize_q8_K_avx2_packed);
+        std::vector<float> x((size_t) H);
+        std::vector<uint8_t> ref(ggml_row_size(GGML_TYPE_Q8_K, H)), got(ref.size());
+        for (int at = 0; at < 256; ++at) {
+            for (int j = 0; j < H; ++j) {
+                const int i = j % 256;
+                x[(size_t) j] = i == at ? 127.f : i == (at ^ 128) ? -127.f : (i - 128) * 0.5f;
+            }
+            cpu::quantize_q8_K_avx2(x.data(), ref.data(), H);
+            cpu::quantize_q8_K_avx2_packed(x.data(), got.data(), H);
+            if (ref != got) ++failures;
+        }
+    }
     return failures;
 }
 

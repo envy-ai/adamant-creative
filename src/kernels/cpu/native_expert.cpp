@@ -2,6 +2,7 @@
 // See the header.  The activation quantizers and the row dot products here are ggml's (src/kernels/cpu/ggml), so an
 // IQ expert computes what llama.cpp's CPU backend computes for it.
 #include "basalt/kernels/cpu/native_expert.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/kernels/cpu/expert.hpp"
 #include "basalt/kernels/cpu/iq_avx512.hpp"
 #include "basalt/kernels/cpu/iq_avx2.hpp"
@@ -146,7 +147,9 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
 static void quantize_input(int type, int64_t n, const float* x, void* dst) {
     static const bool avx512 = cpu_avx512_ok();
     if (type == GGML_TYPE_Q8_K) {
+        static const bool packed = cpu_avx2_ok() && basalt::core::exp_flag("iq3_avx2") == 1;
         if (avx512) quantize_q8_K_avx512(x, dst, n);
+        else if (packed) quantize_q8_K_avx2_packed(x, dst, n);
         else quantize_q8_K_avx2(x, dst, n);
     } else {
         traits(type)->from_float(x, dst, n);

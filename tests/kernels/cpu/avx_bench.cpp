@@ -204,9 +204,10 @@ int main(int argc, char** argv) {
         };
         std::vector<uint8_t> q(ggml_row_size(GGML_TYPE_Q8_K, NH));
         auto time_512 = [&](const std::function<void()>& f) { return avx512 ? time_us(f) : NAN; };
-        std::printf("q8_K quantize 2560   ggml scalar %.2f us   avx2 %.2f us   avx512 %.2f us\n",
+        std::printf("q8_K quantize 2560   ggml scalar %.2f us   avx2 %.2f us   packed %.2f us   avx512 %.2f us\n",
                     time_us([&] { tq8k->from_float(xs[0].data(), q.data(), NH); }),
                     time_us([&] { cpu::quantize_q8_K_avx2(xs[0].data(), q.data(), NH); }),
+                    time_us([&] { cpu::quantize_q8_K_avx2_packed(xs[0].data(), q.data(), NH); }),
                     time_512([&] { cpu::quantize_q8_K_avx512(xs[0].data(), q.data(), NH); }));
         std::vector<uint8_t> q0(ggml_row_size(GGML_TYPE_Q8_0, NH));
         std::printf("q8_0 quantize 2560   ggml avx2 %.2f us   ggml avx512 %.2f us\n",

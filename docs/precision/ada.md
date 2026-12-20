@@ -26,6 +26,10 @@ only with the same match, no explicit prefill flag, RAM and VRAM headroom and a 
 20 GB/s. KV-aware loan limits and chunk balancing still apply. Chunk changes can alter rounding.
 All three experiments default off pending matched profiles, greedy checks and decode quality measurements.
 
+`--exp iq3_avx2=1` selects the packed Q8_K activation path when CPU expert dispatch uses AVX2.
+It keeps first-maximum tie order, nearest-even rounding and per-block sums. Exceptional blocks use the
+original path. Weight bytes are unchanged. Byte parity and speed are unverified.
+
 ## Ampere (sm_86)
 
 `include/basalt/cuda_target.hpp` accepts compute capability 8.6 alongside 8.9;
