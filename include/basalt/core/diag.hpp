@@ -1,6 +1,7 @@
 // include/basalt/core/diag.hpp - the engine's diagnostic switches, set from the command line before any work starts.
 #pragma once
 
+#include <cstdlib>
 #include <map>
 #include <string>
 
@@ -18,6 +19,19 @@ struct Diag {
 inline Diag& diagnostics() {
     static Diag d;
     return d;
+}
+
+inline bool parse_experiments(const std::string& list) {
+    for (size_t at = 0; at < list.size();) {
+        size_t end = list.find(',', at);
+        if (end == std::string::npos) end = list.size();
+        const std::string kv = list.substr(at, end - at);
+        at = end + 1;
+        const size_t eq = kv.find('=');
+        if (eq == std::string::npos || eq == 0) return false;
+        diagnostics().exp[kv.substr(0, eq)] = std::atof(kv.c_str() + eq + 1);
+    }
+    return true;
 }
 
 // The value of experiment gate `name` (--exp name=V), or `def` when it was not given.

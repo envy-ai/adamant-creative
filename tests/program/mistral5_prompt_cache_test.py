@@ -9,15 +9,19 @@ def main():
     parser.add_argument("--engine", required=True)
     parser.add_argument("--model", required=True, type=Path)
     parser.add_argument("--spec", default="0")
+    parser.add_argument("--adaptive", action="store_true")
     args = parser.parse_args()
     if not args.model.is_file():
         print("SKIP: Mistral 5 pack unavailable")
         return 77
 
+    slots = "512" if args.adaptive else "auto"
     command = [args.engine, "--model", str(args.model), "--serve", "--gpu", "0",
-               "--spec", args.spec, "--expert-cache", "auto", "--max-context", "4096",
+               "--spec", args.spec, "--expert-cache", slots, "--max-context", "4096",
                "--prompt-cache", "4", "--prompt-cache-every", "64",
                "--prompt-cache-root", "16", "--turn-token", "501"]
+    if args.adaptive:
+        command += ["--exp", "m5_adapt=1,m5_prefill=4096"]
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           text=True, bufsize=1) as proc:
         def line():

@@ -198,6 +198,10 @@ target_include_directories(model_mistral5 PRIVATE src src/program/tokenizer ${_g
 target_link_libraries(model_mistral5 PUBLIC model tokenizer kernels tiers core vision_core mmq ${_gpu_runtime_target} CUDA::cublas)
 target_link_libraries(models PUBLIC model_mistral5)
 if(BUILD_TESTING)
+  add_executable(mistral5_placement_test tests/models/mistral5/placement_test.cpp)
+  target_include_directories(mistral5_placement_test PRIVATE src)
+  basalt_embed_manifest(mistral5_placement_test)
+  basalt_cpu_test(NAME mistral5_placement_test COMMAND mistral5_placement_test)
   add_executable(mistral5_kernels_parity src/models/mistral5/kernels/kernels_parity.cpp)
   target_link_libraries(mistral5_kernels_parity PRIVATE model_mistral5)
   basalt_gpu_test(NAME mistral5_kernels_parity COMMAND mistral5_kernels_parity)
@@ -633,7 +637,11 @@ if(Python3_Interpreter_FOUND)
                   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/mistral5_prompt_cache_test.py
                           --engine $<TARGET_FILE:basalt>
                           --model ${CMAKE_CURRENT_SOURCE_DIR}/models/NemoChonk-Nano-APEX-Quality.basalt)
-  set_tests_properties(mistral5_prompt_cache_test PROPERTIES TIMEOUT 900 SKIP_RETURN_CODE 77)
+  basalt_gpu_test(NAME mistral5_adaptive_cache_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/mistral5_prompt_cache_test.py
+                          --engine $<TARGET_FILE:basalt> --adaptive
+                          --model ${CMAKE_CURRENT_SOURCE_DIR}/models/NemoChonk-Nano-APEX-Quality.basalt)
+  set_tests_properties(mistral5_prompt_cache_test mistral5_adaptive_cache_test PROPERTIES TIMEOUT 900 SKIP_RETURN_CODE 77)
   basalt_gpu_test(NAME generate_prompt_test
                   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/generate_prompt_test.py
                           --engine $<TARGET_FILE:basalt>

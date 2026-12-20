@@ -40,6 +40,16 @@ optional MTP hidden row byte for byte. Resuming discards later window and draft 
 converted. Chunk boundaries and reuse of previously decoded rows can affect rounding relative to a cold read.
 `mistral5_prompt_cache_test` checks greedy replay and reuse counts on a model pack.
 
+Two independent, single-session experiments require one GPU and an unfrozen cache.
+
+- `--exp m5_adapt=1` fills an unprofiled tier from the first large prompt chunk in descending usage order.
+  Short windows may promote one requested expert per layer when its decayed count exceeds a cold resident's
+  by at least two. Every expert needed in that window keeps its slot. The incoming copy replaces an ordinary
+  staging transfer. The router, MXFP4 bytes and computation order stay unchanged.
+- `--exp m5_prefill=4096` requests larger prompt chunks when the context fits and the session, vision and
+  staging budgets leave at least seven eighths of the regular expert slots. Check chunk rounding and decode
+  speed separately. Measure both experiments alone and together on cold and cached prompts, including images.
+
 Validation is pending on actual GPUs. Record the enforced power limit for every profile, repeat greedy decoding at
 multiple window widths, and measure PPL, KLD and top-1 agreement against the release reference through the decode path.
 The upstream scorer's reference and corpus are in [Basalt's quality dataset](https://huggingface.co/datasets/jesdga/basalt-quality-v2).

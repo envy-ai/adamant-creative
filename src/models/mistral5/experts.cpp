@@ -1,5 +1,7 @@
 #include "models/mistral5/experts.hpp"
 #include "basalt/core/progress.hpp"
+#include "basalt/core/diag.hpp"
+#include "basalt/log.hpp"
 #include "basalt/core/on_device.hpp"
 #include <algorithm>
 #include <array>
@@ -65,6 +67,12 @@ bool TierExperts::open(const Pack& pack, const model::LoadRequest& req, int laye
         if (!cache_.open(slots, layers_, pack.geo.n_expert, slot_bytes_, err)) return false;
     }
     if (!open_peer(req, err)) return false;
+    if (core::exp_flag("m5_adapt") == 1 && !frozen_ && req.peer_devices.empty() && req.sessions <= 1 &&
+        cache_.valid() && slots < max_slots) {
+        usage_.resize((size_t) layers_);
+        for (auto& u : usage_) u.cold = req.expert_profile.empty();
+        log::info("basalt mistral5", "adaptive expert cache: %lld slots", (long long) slots);
+    }
     if ((cache_.valid() || peer_cache_.valid()) && (!req.expert_profile.empty() || peer_cache_.valid()))
         return fill_profile(req.expert_profile, err);
     return true;
@@ -125,12 +133,38 @@ bool TierExperts::prepare(int layer, const int32_t* ids, int pairs, cudaStream_t
     if (cudaMemcpyAsync(host_ids_, ids, pairs * sizeof(*ids), cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
         cudaStreamSynchronize(stream) != cudaSuccess) {
         err = "cannot read routed expert choices";
+        if (pending_layer_ >= 0) error_ = err;
         return false;
+    }
+    // The previous slot copy precedes this stream's read of the next router choices.
+    if (pending_layer_ >= 0) {
+        cache_.replace(pending_layer_, pending_.out, pending_.in);
+        pending_layer_ = -1;
     }
     std::array<const uint8_t*, 512> selected{};
     std::array<bool, 512> cached{};
     int staged = 0;
     const size_t bytes = pack_->experts[layer].blob_bytes;
+    LayerUsage::Swap promote;
+    if (!usage_.empty()) {
+        auto& u = usage_[(size_t) layer];
+        const auto& g = pack_->geo;
+        if (!u.observe(host_ids_, pairs, g.n_expert, g.n_used)) {
+            err = "routed expert id outside the pack";
+            return false;
+        }
+        if (u.cold && pairs > kRows * g.n_used) {
+            for (int e : u.hottest(g.n_expert)) {
+                const int32_t slot = cache_.admit(layer, e);
+                if (slot < 0) break;
+                if (!cache_.fill_slot(slot, blob(layer, e), stream, err, bytes)) { error_ = err; return false; }
+                cached[e] = true;   // admitted here, so the first use is a miss
+            }
+        } else if (pairs <= kRows * g.n_used) {
+            promote = u.promotion(g.n_expert, [&](int e) { return cache_.slot_of(layer, e) >= 0; });
+        }
+        u.cold = false;
+    }
     for (int p = 0; p < pairs; ++p) {
         const int e = host_ids_[p];
         if (e < 0 || e >= pack_->geo.n_expert) {
@@ -145,7 +179,7 @@ bool TierExperts::prepare(int layer, const int32_t* ids, int pairs, cudaStream_t
         }
         const int32_t resident = cache_.slot_of(layer, e);
         if (resident >= 0) {
-            ++hits_;
+            if (!cached[e]) ++hits_;
             selected[e] = cache_.device_slot(resident);
             cached[e] = true;
         } else {
@@ -155,6 +189,13 @@ bool TierExperts::prepare(int layer, const int32_t* ids, int pairs, cudaStream_t
                 if (!cache_.fill_slot(slot, blob(layer, e), stream, err, bytes)) { error_ = err; return false; }
                 selected[e] = cache_.device_slot(slot);
                 cached[e] = true;
+            } else if (promote.in == e) {
+                const int32_t victim = cache_.slot_of(layer, promote.out);
+                if (!cache_.fill_slot(victim, blob(layer, e), stream, err, bytes)) { error_ = err; return false; }
+                selected[e] = cache_.device_slot(victim);
+                cached[e] = true;
+                pending_layer_ = layer;
+                pending_ = promote;
             } else {
                 uint8_t* dest = staging_ + (size_t) staged++ * slot_bytes_;
                 const cudaError_t copied = peer_slot >= 0

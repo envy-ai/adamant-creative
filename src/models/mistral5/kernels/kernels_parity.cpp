@@ -873,6 +873,7 @@ int main() {
         test_fp32_projection(3072, 512, 9);
         test_fp32_projection(3072, 144, 187);
         test_fp32_projection(256, 48, 2048);
+        test_fp32_projection(256, 48, 4096);
         test_prompt_product(8, 4096);
         test_prompt_product(14, 4608);
         test_mx8(128, 16);

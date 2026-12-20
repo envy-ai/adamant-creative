@@ -5,6 +5,7 @@
 #include "models/mistral5/experts.hpp"
 
 #include "basalt/core/progress.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
 
@@ -263,8 +264,20 @@ model::Result Mistral5Model::open(const model::LoadRequest& req) {
     const uint64_t reserve = (uint64_t) reserve_mib_ * kMiB;
     // Size the prompt workspace and one copy of each distinct staged expert before filling the cache.
     uint64_t need = 0;
-    const uint64_t slot = (pack_.experts.front().blob_bytes + 255) / 256 * 256;
-    for (prompt_rows_ = want < kChunk ? kChunk / 2 : kChunk; ; prompt_rows_ /= 2) {
+    uint64_t slot = 0;
+    for (const auto& layer : pack_.experts) slot = std::max(slot, (layer.blob_bytes + 255) / 256 * 256);
+    prompt_rows_ = want < kChunk ? kChunk / 2 : kChunk;
+    const int larger = 2 * kChunk;
+    if (core::exp_flag("m5_prefill") == larger && want >= larger && req.peer_devices.empty() &&
+        req.sessions <= 1 && req.diag_tier_vram < 0 && !req.diag_tier_frozen) {
+        const uint64_t fixed = reserve + vision_room + slot * g.n_expert;
+        const uint64_t cap = (uint64_t) (g.n_moe + (mtp_ ? 1 : 0)) * g.n_expert;
+        if (free_b > fixed && fits_larger_chunk(free_b - fixed, session_bytes(g, want, kv_, mtp_, kChunk),
+                                               session_bytes(g, want, kv_, mtp_, larger), slot,
+                                               req.expert_cache < 0 ? cap : std::min(cap, (uint64_t) req.expert_cache)))
+            prompt_rows_ = larger;
+    }
+    for (;; prompt_rows_ /= 2) {
         need = session_bytes(g, want, kv_, mtp_, prompt_rows_) + vision_room;
         const int staged = std::min(g.n_expert, prompt_rows_ * g.n_used);
         if (need + reserve + slot * staged <= free_b) break;

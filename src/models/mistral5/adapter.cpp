@@ -1,5 +1,6 @@
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/log.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/model/flags.hpp"
 #include "basalt/program/options.hpp"
 #include "models/mistral5/meta.hpp"
@@ -41,7 +42,12 @@ public:
     program::grammar::ReplyForm reply_form() const override { return {"[THINK]", "[/THINK]", true}; }
     bool parse_flag(const std::string& name, model::FlagArgs& args, program::CommonOptions& o, int& code) const override {
         if (name == "--kv") o.kv = args.next("--kv");
-        else if (name == "--spec") {
+        else if (name == "--exp") {
+            if (!core::parse_experiments(args.next("--exp"))) {
+                log::error("basalt mistral5", "--exp needs NAME=VALUE");
+                code = 2;
+            }
+        } else if (name == "--spec") {
             const std::string_view value = args.next("--spec");
             auto r = std::from_chars(value.data(), value.data() + value.size(), o.spec);
             if (r.ec != std::errc{} || r.ptr != value.data() + value.size()) {

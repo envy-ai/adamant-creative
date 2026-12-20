@@ -4,6 +4,7 @@
 #include "basalt/platform/mapped_file.hpp"
 #include "basalt/model/adapter.hpp"
 #include "models/mistral5/pack.hpp"
+#include "models/mistral5/placement.hpp"
 #include <cuda_runtime.h>
 #include <memory>
 
@@ -43,6 +44,9 @@ private:
     kernels::Mxfp4Group *groups_ = nullptr, *host_groups_ = nullptr;
     int group_count_ = 0;
     int64_t hits_ = 0, lookups_ = 0;
+    std::vector<LayerUsage> usage_;
+    int pending_layer_ = -1;
+    LayerUsage::Swap pending_;
     bool frozen_ = false;
 };
 
