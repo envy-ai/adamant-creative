@@ -43,6 +43,7 @@ struct CpuDomains {
     std::string brand;
     unsigned family = 0, model = 0;
     int logical = 0;
+    std::vector<unsigned> l3_kib;
     std::vector<std::vector<int>> l3;   ///< One permitted logical processor per physical core.
 };
 

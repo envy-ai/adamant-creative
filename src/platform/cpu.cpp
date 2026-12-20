@@ -339,54 +339,75 @@ CpuDomains cpu_domains() {
     out.family = family + (family == 15 ? (r[0] >> 20) & 255 : 0);
     out.model = ((r[0] >> 4) & 15) | (family == 6 || family == 15 ? (r[0] >> 12) & 240 : 0);
     std::map<int, int> cache;
+    std::map<int, unsigned> sizes;
 #if defined(_WIN32)
     DWORD_PTR process = 0, system = 0;
     GROUP_AFFINITY current{};
     if (GetActiveProcessorGroupCount() != 1 || !GetProcessAffinityMask(GetCurrentProcess(), &process, &system) ||
         process != system || !GetThreadGroupAffinity(GetCurrentThread(), &current) || current.Mask != system) return {};
     DWORD len = 0;
-    GetLogicalProcessorInformationEx(RelationCache, nullptr, &len);
+    GetLogicalProcessorInformationEx(RelationAll, nullptr, &len);
     std::vector<unsigned char> data(len);
-    if (!len || !GetLogicalProcessorInformationEx(RelationCache,
+    if (!len || !GetLogicalProcessorInformationEx(RelationAll,
         reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(data.data()), &len)) return {};
+    int packages = 0;
     for (DWORD at = 0; at < len;) {
         const auto* rec = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(data.data() + at);
         if (!rec->Size || rec->Size > len - at) return {};
-        if (rec->Cache.Level == 3 && rec->Cache.Type == CacheUnified && rec->Cache.GroupMask.Group == 0) {
+        if (rec->Relationship == RelationProcessorPackage) ++packages;
+        if (rec->Relationship == RelationCache && rec->Cache.Level == 3 &&
+            rec->Cache.Type == CacheUnified && rec->Cache.GroupMask.Group == 0) {
+            sizes[(int) at] = rec->Cache.CacheSize / 1024;
             for (int cpu = 0; cpu < 64; ++cpu)
                 if ((rec->Cache.GroupMask.Mask >> cpu) & 1)
                     if (!cache.emplace(cpu, (int) at).second) return {};
         }
         at += rec->Size;
     }
-    if (cache.size() != GetActiveProcessorCount(0)) return {};
+    if (packages != 1 || cache.size() != GetActiveProcessorCount(0)) return {};
 #else
     std::vector<unsigned long> mask;
     std::vector<int> allowed;
     if (detail::get_thread_affinity(mask, &allowed) != 0 || (long) allowed.size() != sysconf(_SC_NPROCESSORS_ONLN))
         return {};
+    int socket = -1;
     for (int cpu : allowed) {
         const auto root = "/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/";
         int core = -1, package = -1;
         if (!(std::ifstream(root + "topology/core_id") >> core) || core < 0 ||
             !(std::ifstream(root + "topology/physical_package_id") >> package) || package < 0) return {};
+        if (socket < 0) socket = package;
+        if (package != socket) return {};
         for (int i = 0; i < 16; ++i) {
             const auto dir = root + "cache/index" + std::to_string(i) + "/";
             int level = 0, id = -1;
             if (!(std::ifstream(dir + "level") >> level)) break;
             if (level != 3) continue;
             if (!(std::ifstream(dir + "id") >> id) || id < 0 || !cache.emplace(cpu, id).second) return {};
+            unsigned kib = 0;
+            char unit = 0;
+            std::string type;
+            if (!(std::ifstream(dir + "type") >> type) || type != "Unified" ||
+                !(std::ifstream(dir + "size") >> kib >> unit) || unit != 'K' || !kib) return {};
+            if (sizes.emplace(id, kib).first->second != kib) return {};
         }
         if (!cache.count(cpu)) return {};
     }
 #endif
     out.logical = (int) cache.size();
     std::map<int, std::vector<int>> groups;
-    for (int cpu : detect_cpu_topology(false).worker_cores) {
+    const auto topo = detect_cpu_topology(false);
+    if (topo.is_hybrid) return {};
+    for (int cpu : topo.worker_cores) {
         if (!cache.count(cpu)) return {};
         groups[cache.at(cpu)].push_back(cpu);
     }
-    for (auto& group : groups) out.l3.push_back(std::move(group.second));
+    if (groups.size() != sizes.size()) return {};
+    for (auto& [id, cores] : groups) {
+        if (!sizes[id]) return {};
+        out.l3_kib.push_back(sizes[id]);
+        out.l3.push_back(std::move(cores));
+    }
     return out;
 }
 

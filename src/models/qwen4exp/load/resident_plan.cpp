@@ -88,17 +88,30 @@ int resident_plan(Context& context) {
         setup.quota = quota;
         int ordinal = -1;
         std::string why;
+        cudaDeviceProp prop{};
         if (setup.single_device && cudaGetDevice(&ordinal) == cudaSuccess &&
-            basalt::core::device_memory(ordinal, free_vram, setup.vram, why))
-            setup.pci_id = basalt::core::device_pci_id(ordinal);
-        setup.cpu = basalt::platform::cpu_domains();
+            cudaGetDeviceProperties(&prop, ordinal) == cudaSuccess &&
+            basalt::core::device_memory(ordinal, free_vram, setup.vram, why)) {
+            setup.major = prop.major;
+            setup.minor = prop.minor;
+            setup.pci_id = prop.gpuPciDeviceID;
+        }
+        if (l3 || periodic) setup.cpu = basalt::platform::cpu_domains();
         reason = iq3::mismatch(setup);
     }
     if (o.prefill_auto_fit && !o.resident_cpu_experts) {
+        bool known = false;
+        const uint64_t budget = ceiling > 0 ? basalt::platform::ram_budget(&known) : 0;
         auto_ceiling = iq3::prompt_limit(setup, {ceiling, o.pcie_probe_gbps, o.profile_merged,
             o.prefill_auto && !o.prefill_given && !o.vram_elastic_ssd && d_res && xcache.slots() > 128,
-            experiment ? basalt::platform::ram_budget() : 0, free_vram, (uint64_t) o.vram_reserve_mib << 20,
-            auto_ceiling});
+            known ? budget : 0, free_vram, (uint64_t) o.vram_reserve_mib << 20,
+            std::min(auto_ceiling, kMaxAutoChunk)});
+        if (auto_ceiling > 8192) {
+            // Budget staging only for rows that the current KV-aware loan can hold.
+            int64_t fit = auto_ceiling;
+            const auto slots = serve_loans::plan_lend(fit, xcache, g, ss, true, auto_ceiling, (int) auto_lend_pct);
+            auto_ceiling = slots > 0 ? std::max<int64_t>(8192, fit) : 8192;
+        }
     }
     // The peer tier's fill.  `exclusive` (--peer-exclusive): done before the RAM complement, which then leaves the
     // peer's experts out, so they are read from the file here and held only on the peer.
@@ -307,21 +320,23 @@ int resident_plan(Context& context) {
             if (o.serve) { std::printf("%s\n", line.c_str()); std::fflush(stdout); }
             else basalt::log::info("basalt generate", "%s", line.c_str());
         }
-        const bool yield = periodic && !reason;
+        const char* wait_reason = periodic ? iq3::cpu_mismatch(setup, false) : "off";
+        const bool yield = !wait_reason;
         pool_store.emplace(plan.pool_workers, affinity, yield);
-        bool placed = false;
-        if (l3 && !reason) {
-            const auto masks = iq3::worker_masks(setup, plan.pool_workers, o.pool_workers_given || o.pool_affinity_given);
-            if (!masks.empty()) {
-                placed = pool_store->place_workers(masks);
-                if (!placed) pool_store.emplace(plan.pool_workers, affinity, yield);
+        const char* placement = l3 ? iq3::cpu_mismatch(setup, true) : "off";
+        if (!placement) {
+            const bool overridden = o.pool_workers_given || o.pool_affinity_given;
+            const auto masks = iq3::worker_masks(setup, plan.pool_workers, overridden);
+            if (masks.empty()) placement = overridden ? "overridden" : "worker count";
+            else if (!pool_store->place_workers(masks)) {
+                pool_store.emplace(plan.pool_workers, affinity, yield);
+                placement = "affinity unavailable";
             }
         }
         if (experiment) {
-            const char* placement = !l3 || reason ? "off" : placed ? "on" :
-                o.pool_workers_given || o.pool_affinity_given ? "overridden" : "unavailable";
-            basalt::log::info("basalt generate", "IQ3 setup %s, L3 %s, yield %d, auto ceiling %lld",
-                              reason ? reason : "matched", placement, (int) yield, (long long) auto_ceiling);
+            basalt::log::info("basalt generate", "IQ3 setup %s, L3 %s, yield %s, auto ceiling %lld",
+                              reason ? reason : "matched", placement ? placement : "on",
+                              wait_reason ? wait_reason : "on", (long long) auto_ceiling);
         }
         auto& pool = *pool_store;
         if (pool.is_hybrid() && pool.affinity() != cpu::PoolAffinity::All) {

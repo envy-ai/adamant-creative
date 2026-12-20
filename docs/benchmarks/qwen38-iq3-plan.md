@@ -23,11 +23,10 @@ These observations motivate experiments. They cannot predict the improvement fro
 ## When tuning applies
 
 1. Respect explicit settings, including zero, for each affected option. Keep ordinary automatic sizing and dispatch as the fallback.
-2. Require a positive runtime match for any default derived from this machine. Check the CPU brand and CPUID
-   (Ryzen 9 5950X, AMD family 25 model 33), 16 available physical cores in two disjoint eight-core L3 groups,
-   and one selected desktop RTX 4090 (PCI vendor/device `10de:2684`, 24 GiB class). Resolve the selected CUDA
-   device after visibility filtering. Exclude peer tiers, layer splits, incomplete topology and restricted core sets.
-   A matching core count, GPU name substring or compute capability alone is insufficient.
+2. Keep the 5950X and desktop RTX 4090 as the baseline. Apply the [runtime checks](../precision/ada.md#flash-next-placement)
+   to each experiment separately. Compare two groups of six cores, two of eight and four of six or eight.
+   On asymmetric caches and single-group CPUs compare yielding alone. For prompt experiments, compare eligible
+   cards at the same link rate and record the actual cache loan. Resolve the CUDA device after visibility filtering.
 3. Scope the tuning to the tested Flash-Next expert layout, adapter mode, one active sequence and speculation off.
    Check current free RAM, VRAM, reserve, KV footprint and measured link rate before applying memory or transfer settings.
    Keep compute capability selection in `cuda_target.hpp`. Put OS topology and affinity operations in the platform layer.

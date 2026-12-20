@@ -18,13 +18,25 @@ suffix derived from the pack header, adapter contents, scale, merge mode and sta
 The ranking must agree with its inverse table. A missing or invalid ranking leaves the starting profile in place.
 Use a separate writable path. With adaptive swaps disabled a saved ranking can still be read.
 
-`--exp iq3_l3=1,iq3_yield=1` requests independent L3 worker placement and periodic yields during waits.
-Both require the mixed IQ3 layout, single-sequence text serving, int8 KV, default routing, speculation off,
-one desktop RTX 4090 and the full Ryzen 9 5950X topology. Explicit worker or affinity options skip placement.
-On builds supporting merged adapters, `--exp iq3_prefill=16384` or `32768` raises the private arena ceiling
-only with the same match, no explicit prefill flag, RAM and VRAM headroom and a measured link of at least
-20 GB/s. KV-aware loan limits and chunk balancing still apply. Chunk changes can alter rounding.
-All three experiments default off pending matched profiles, greedy checks and decode quality measurements.
+The following independent experiments require the mixed IQ3 layout, single-sequence text serving, int8 KV,
+default routing, an enabled CPU pool, speculation off and one identified Ada or Ampere GPU. All default off.
+Build with `-DCMAKE_CUDA_ARCHITECTURES="86;89"` for a binary covering both targets.
+
+- `--exp iq3_yield=1` periodically yields during worker waits. It accepts Ryzen family 25 or 26, including
+  Threadripper, on a single socket with one, two or four L3 groups, each with the same number of physical
+  cores (six or eight) and at least 32 MiB of L3. Require both SMT threads of every core, full affinity,
+  one processor group and no limiting CPU quota.
+- `--exp iq3_l3=1` also requires two or four groups with equal L3 capacity. Workers alternate between groups,
+  with one physical core outside their masks. Explicit worker count or affinity skips placement.
+  Single-group CPUs and asymmetric V-Cache configurations can still try yielding.
+- `--exp iq3_prefill=16384` or `32768` can raise the automatic ceiling for an existing private LoRA merge
+  independently of CPU placement. Eligible PCI IDs cover desktop RTX 3090/Ti, 4090/D, RTX A5000/A6000,
+  RTX 4500/5000/5880/6000 Ada, A10, A40, L4, L20, L40 and L40S. Require at least 22 GiB reported VRAM,
+  free space above the reserve, known RAM headroom, a measured link of at least 20 GB/s and no explicit
+  prefill flag. Host staging and the KV-aware loan bound the chunk. This option never enables a merge.
+
+Chunk changes can affect rounding. Compare matched runs and check greedy output and decode quality before
+drawing performance conclusions. See the [IQ3 plan](../benchmarks/qwen38-iq3-plan.md).
 
 `--exp iq3_avx2=1` selects the packed Q8_K activation path when CPU expert dispatch uses AVX2.
 It keeps first-maximum tie order, nearest-even rounding and per-block sums. Exceptional blocks use the

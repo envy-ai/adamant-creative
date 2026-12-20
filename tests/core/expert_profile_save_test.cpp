@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -26,46 +27,102 @@ void check(bool ok, const char* what) {
 void check_setup() {
     using namespace basalt::models::qwen4exp::iq3;
     Setup s;
-    s.cpu = {"AMD Ryzen 9 5950X 16-Core Processor", 25, 33, 32,
+    s.cpu = {"AMD Ryzen 9 5950X 16-Core Processor", 25, 33, 32, {32768, 32768},
              {{30, 28, 26, 24, 22, 20, 18, 16}, {14, 12, 10, 8, 6, 4, 2, 0}}};
+    s.major = 8;
+    s.minor = 9;
     s.pci_id = 0x268410deu;
     s.vram = 24ull << 30;
     s.single_device = s.single_sequence = s.standard_routing = s.layout = true;
     const Prompt p{32768, 24, true, true, 1ull << 30, 1024, 512, 32768};
-    check(!mismatch(s) && prompt_limit(s, p) == 32768, "matching CPU, GPU, workload and headroom");
+    check(!cpu_mismatch(s, false) && prompt_limit(s, p) == 32768, "matching CPU, GPU, workload and headroom");
     const auto masks = worker_masks(s, 15, false);
     check(masks.size() == 15 && masks[0].size() == 8 && masks[1].size() == 7 && masks[1][0] == 28,
           "physical L3 masks reserve host capacity");
     check(worker_masks(s, 15, true).empty() && worker_masks(s, 14, false).empty(), "manual pool policy");
-    auto reject = [&](Setup x) {
-        check(mismatch(x) && worker_masks(x, 15, false).empty() && prompt_limit(x, p) == 8192, "setup fallback");
+
+    for (int groups : {1, 2, 4}) {
+        for (int width : {6, 8}) {
+            Setup x = s;
+            x.cpu = {groups == 4 ? "AMD Ryzen Threadripper 7970X" : "AMD Ryzen 9 9900X",
+                     26, 68, groups * width * 2, {}, {}};
+            for (int g = 0; g < groups; ++g) {
+                x.cpu.l3_kib.push_back(32768);
+                x.cpu.l3.emplace_back();
+                for (int i = 0; i < width; ++i) x.cpu.l3.back().push_back(g + groups * i);
+            }
+            const int workers = groups * width - 1;
+            const auto plan = worker_masks(x, workers, false);
+            check(!cpu_mismatch(x, false), "full SMT pool can yield");
+            if (groups == 1) {
+                check(plan.empty(), "no placement on a single L3");
+                continue;
+            }
+            check(plan.size() == (size_t) workers, "one worker per physical core except host");
+            std::vector<int> assigned((size_t) groups);
+            for (size_t i = 0; i < plan.size(); ++i) {
+                const auto domain = (i + 1) % (size_t) groups;
+                ++assigned[domain];
+                auto expected = x.cpu.l3[domain];
+                if (!domain) expected.erase(expected.begin());
+                check(plan[i] == expected, "round robin uses only the selected domain's physical cores");
+            }
+            for (size_t i = 0; i < assigned.size(); ++i)
+                check(assigned[i] == width - (i == 0), "balanced per-domain capacity");
+        }
+    }
+
+    auto reject = [&](const Setup& x) {
+        check(mismatch(x) && worker_masks(x, 15, false).empty() && cpu_mismatch(x, false) &&
+              prompt_limit(x, p) == 8192, "shared setup fallback");
     };
     auto x = s;
-    x.cpu.brand.clear(); reject(x);
-    x = s; x.cpu.family++; reject(x);
-    x = s; x.cpu.model++; reject(x);
-    x = s; x.cpu.logical--; reject(x);
-    x = s; x.cpu.l3.pop_back(); reject(x);
-    x = s; x.cpu.l3[0].pop_back(); reject(x);
-    x = s; x.cpu.l3[0][2] = x.cpu.l3[1][0]; reject(x);
-    x = s; x.quota = 8; reject(x);
-    x = s; x.pci_id = 0; reject(x);
+    x.pci_id = 0; reject(x);
     x = s; x.pci_id++; reject(x);
-    x = s; x.vram /= 2; reject(x);
+    x = s; x.minor = 0; reject(x);
     x = s; x.single_device = false; reject(x);
     x = s; x.single_sequence = false; reject(x);
     x = s; x.standard_routing = false; reject(x);
     x = s; x.layout = false; reject(x);
+    auto cpu_only = [&](const Setup& y) {
+        check(cpu_mismatch(y, false) && worker_masks(y, 15, false).empty() &&
+              prompt_limit(y, p) == 32768, "CPU mismatch independent of prompt sizing");
+    };
+    x = s; x.cpu.brand.clear(); cpu_only(x);
+    x = s; x.cpu.family = 23; cpu_only(x);
+    x = s; x.cpu.model = 0; cpu_only(x);
+    x = s; x.cpu.logical--; cpu_only(x);
+    x = s; x.cpu.l3_kib.pop_back(); cpu_only(x);
+    x = s; x.cpu.l3[0].pop_back(); cpu_only(x);
+    x = s; x.cpu.l3[0][2] = x.cpu.l3[1][0]; cpu_only(x);
+    x = s; x.quota = 8; cpu_only(x);
+    x = s; x.cpu.l3_kib[0] *= 3;
+    check(!cpu_mismatch(x, false) && worker_masks(x, 15, false).empty(), "unequal L3 skips affinity");
+    for (unsigned id : {0x2203u, 0x2204u, 0x2230u, 0x2231u, 0x2235u, 0x2236u, 0x2684u, 0x2685u,
+                        0x26b1u, 0x26b2u, 0x26b3u, 0x26b5u, 0x26b9u, 0x26bau, 0x27b1u, 0x27b8u}) {
+        x = s;
+        x.minor = id < 0x2600 ? 6 : 9;
+        x.pci_id = (id << 16) | 0x10deu;
+        x.cpu = {};
+        check(prompt_limit(x, p) == 32768, "supported PCI device independent of CPU");
+    }
+    x = s; x.pci_id = 0x271710deu;
+    check(prompt_limit(x, p) == 8192 && !cpu_mismatch(x, true), "other GPU skips prompt tuning alone");
+    x = s; x.vram /= 2;
+    check(prompt_limit(x, p) == 8192, "low total VRAM");
     auto fallback = [&](Prompt test) { check(prompt_limit(s, test) == 8192, "prompt fallback"); };
     auto t = p;
     t.automatic = false; fallback(t);
     t = p; t.merged = false; fallback(t);
     t = p; t.requested = 0; fallback(t);
-    t = p; t.link_gbps = 0; fallback(t);
+    t = p; t.link_gbps = 19.9; fallback(t);
+    t = p; t.link_gbps = std::numeric_limits<double>::infinity(); fallback(t);
     t = p; t.ram_budget = 0; fallback(t);
     t = p; t.free_vram = t.reserve; fallback(t);
     t = p; t.ceiling = 16384;
     check(prompt_limit(s, t) == 16384, "respect smaller context");
+    t = p; t.ram_budget = 2ull * 2560 * sizeof(float) * 16500;
+    check(prompt_limit(s, t) == 16384, "fit host staging on chunk grid");
     struct Format { int gu_type, up_type, d_type; };
     std::vector<Format> fmt;
     for (int i = 0; i < 48; ++i) {

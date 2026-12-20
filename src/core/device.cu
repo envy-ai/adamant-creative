@@ -4,9 +4,6 @@
 #include "basalt/platform/dynlib.hpp"
 
 #include <cuda_runtime.h>
-#if __has_include(<nvml.h>)
-#include <nvml.h>
-#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -64,28 +61,6 @@ bool device_pci_bus_id(int ordinal, std::string& id) {
     }
     id = buf;
     return true;
-}
-
-unsigned device_pci_id(int ordinal) {
-#if __has_include(<nvml.h>)
-    std::string bus;
-    if (!device_pci_bus_id(ordinal, bus)) return 0;
-    const auto lib = platform::DynLib::open_nvml();
-    if (!lib) return 0;
-    const auto init = lib.sym<nvmlReturn_t (*)()>("nvmlInit_v2");
-    const auto shut = lib.sym<nvmlReturn_t (*)()>("nvmlShutdown");
-    const auto by_bus = lib.sym<nvmlReturn_t (*)(const char*, nvmlDevice_t*)>("nvmlDeviceGetHandleByPciBusId_v2");
-    const auto pci = lib.sym<nvmlReturn_t (*)(nvmlDevice_t, nvmlPciInfo_t*)>("nvmlDeviceGetPciInfo_v3");
-    if (!init || !shut || !by_bus || !pci || init() != NVML_SUCCESS) return 0;
-    nvmlDevice_t dev = nullptr;
-    nvmlPciInfo_t info{};
-    const bool ok = by_bus(bus.c_str(), &dev) == NVML_SUCCESS && pci(dev, &info) == NVML_SUCCESS;
-    shut();
-    return ok ? info.pciDeviceId : 0;
-#else
-    (void) ordinal;
-    return 0;
-#endif
 }
 
 DeviceRates device_rates(int ordinal) {
