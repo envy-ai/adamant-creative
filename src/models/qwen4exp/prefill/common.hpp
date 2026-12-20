@@ -45,7 +45,7 @@ inline int ahead_slots(size_t T) { return (int) std::min<size_t>(kAheadSlots, T 
 // From the chunk size stream_all_min() on, every non-resident expert of every layer streams in a fixed order through a
 // ring_slots()-slot ring (nearly every expert is routed at such a chunk), so the copy engine keeps working through the
 // attention halves instead of waiting for each layer's routing.
-constexpr int RING_MAX = 384;           // the arrays; the ring itself is ring_slots()
+constexpr int RING_MAX = 640;   // a full layer plus space for the next batch of copies
 // The chunk size from which every expert streams: below it only the routed experts are staged.  Staging every
 // non-resident expert costs the same whatever the chunk, so it pays only once most of them are routed anyway.
 extern int64_t g_stream_all_min;

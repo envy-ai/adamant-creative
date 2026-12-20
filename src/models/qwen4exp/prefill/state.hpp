@@ -97,6 +97,12 @@ struct Prefill::Impl {
     uint16_t* dq_gu[DQ] = {};
     uint16_t* dq_d[DQ] = {};
     uint8_t* stage_dev[RING_MAX] = {};
+    float* pair_R = nullptr;
+    int32_t* pair_steps = nullptr;
+    std::vector<int32_t> pair_steps_host, pair_tok_host;
+    int head_ring_slots = 0;
+    core::NativeHead* loan_head = nullptr;
+    bool paired = false;
     int ring = STAGE;                        // the slots of this layout's ring (ring_slots)
     std::unique_ptr<Stager> stager;          // the unpinned experts' host copies
     cudaEvent_t copied[RING_MAX] = {}, used[RING_MAX] = {};

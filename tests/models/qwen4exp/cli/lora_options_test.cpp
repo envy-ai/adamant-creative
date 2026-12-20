@@ -5,6 +5,13 @@ using basalt::models::qwen4exp::Options;
 namespace cli = basalt::models::qwen4exp::cli;
 
 int main() {
+    Options options;
+    if (options.pipeline_cpu || options.pair_prefill || options.lend_head) return 7;
+    options.pair_prefill = options.lend_head = true;
+    if (!cli::resolve_lora_options(options, true, false)) return 8;
+    options.serve = true;
+    if (cli::resolve_lora_options(options, true, false) || !cli::resolve_lora_options(options, false, false) ||
+        !cli::resolve_lora_options(options, true, true)) return 9;
     Options disabled;
     disabled.lora = "disabled.qla";
     disabled.lora_scale = 0;

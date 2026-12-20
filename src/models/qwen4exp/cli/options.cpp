@@ -72,6 +72,11 @@ std::optional<int> resolve_model_options(Options& o, bool multi_gpu) {
 }
 
 std::optional<int> resolve_lora_options(Options& o, bool no_spec, bool multiple_cards) {
+    if ((o.pair_prefill || o.lend_head) &&
+        (!o.serve || o.batch > 0 || !no_spec || multiple_cards || o.peer_device >= 1 || o.vision)) {
+        basalt::log::error("basalt", "--pair-prefill and --lend-head require one GPU, --serve --spec 0, no batch or vision");
+        return 2;
+    }
     if (o.lora.empty() && (o.lora_scale_given || o.lora_merge)) {
         basalt::log::error("basalt", "--lora-scale and --lora-merge require --lora");
         return 2;

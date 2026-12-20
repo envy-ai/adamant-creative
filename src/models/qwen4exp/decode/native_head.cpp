@@ -1,6 +1,8 @@
 #include "basalt/models/qwen4exp/lora.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/core/host_plan.hpp"
+#include <cstdlib>
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/direct_upload.hpp"
 #include "basalt/core/load_progress.hpp"
@@ -19,7 +21,32 @@
 
 namespace basalt::core {
 
+bool NativeHead::prepare_loan(std::string& err) {
+    if (loan_backup_) return true;
+    void* backup = nullptr;
+    if (!loaded() || host_alloc(&backup, bytes_, cudaHostAllocDefault) != cudaSuccess ||
+        cudaMemcpy(backup, weights_, bytes_, cudaMemcpyDeviceToHost) != cudaSuccess) {
+        if (backup) cudaFreeHost(backup);
+        err = "prefill: cannot save the native head";
+        return false;
+    }
+    loan_backup_ = backup;
+    basalt::log::info("basalt serve", "native head loan: %llu bytes backed in RAM", (unsigned long long) bytes_);
+    return true;
+}
+
+void NativeHead::restore_loan() {
+    // The copy issuer and compute stream must both be finished before the captured address is restored.
+    if (cudaDeviceSynchronize() != cudaSuccess ||
+        cudaMemcpy(weights_, loan_backup_, bytes_, cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaDeviceSynchronize() != cudaSuccess) {
+        basalt::log::error("basalt serve", "native head restore failed");
+        std::exit(1);
+    }
+}
+
 NativeHead::~NativeHead() {
+    if (loan_backup_) cudaFreeHost(loan_backup_);
     if (vproxy_) cudaFree(vproxy_);
     if (scratch_) cudaFree(scratch_);
     if (weights_) cudaFree(weights_);

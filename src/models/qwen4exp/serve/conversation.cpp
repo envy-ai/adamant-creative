@@ -585,6 +585,9 @@ int QfnRuntime::init_conversations() {
         basalt::protocol::emit("PL %lld %lld %.0f %.1f\n", (long long) at, (long long) pp_total, ms,
                                ms > 0.0 ? 1000.0 * (double) (at - pp_from) / ms : 0.0);
     };
+    if (o.pair_prefill) sp.pair_boundary = [this](int64_t boundary) {
+        return o.prompt_cache_every <= 0 || boundary < pp_next_check;
+    };
     sp.on_chunk = [&](const float* R_rows, int64_t T, int64_t p0, std::string& e) -> bool {
         std::vector<int32_t> nxt((size_t) T);
         for (int64_t t = 0; t < T; ++t) nxt[(size_t) t] = (int32_t) cur[(size_t) (p0 + t + 1)];

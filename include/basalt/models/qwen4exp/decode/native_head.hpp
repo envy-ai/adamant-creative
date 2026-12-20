@@ -25,6 +25,9 @@ public:
     bool run(const float* mixed, float* logits, void* stream, std::string& err) const;
     uint64_t weight_bytes() const { return bytes_; }
     bool loaded() const { return weights_ != nullptr; }
+    bool prepare_loan(std::string& err);
+    void restore_loan();
+    uint8_t* loan_data() { return static_cast<uint8_t*>(weights_); }
     /// Plan v0.3 P6: the GGUF blocks, for the verify window's multi-column head.
     const void* weights() const { return weights_; }
     int type() const { return type_; }
@@ -37,6 +40,7 @@ public:
     bool planes() const { return planes_; }
 
 private:
+    void* loan_backup_ = nullptr;
     void* weights_ = nullptr;
     void* vproxy_ = nullptr;
     void* scratch_ = nullptr;

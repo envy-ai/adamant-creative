@@ -13,6 +13,19 @@
 
 namespace basalt::models::qwen4exp::serve {
 
+// Use the fewest whole passes that fit. The tail must also use the streamed expert path.
+template<class Fits>
+int64_t paired_chunk(int64_t tokens, int64_t cap, int64_t normal_passes, Fits fits) {
+    if (cap <= 0 || tokens <= cap || normal_passes < 2) return 0;
+    for (int64_t parts = (tokens - 1) / cap + 1; parts <= 2 * (normal_passes - 1); ++parts) {
+        int64_t chunk = ((tokens - 1) / parts / 256 + 1) * 256;
+        if (chunk > cap) chunk = cap;
+        const int64_t tail = tokens - (parts - 1) * chunk;
+        if (tail > 0 && fits(chunk, tail)) return chunk;
+    }
+    return 0;
+}
+
 /// A residency-table entry the prompt path borrowed: (layer * n_expert + expert, cache slot).
 using LentEntry = std::pair<int32_t, int32_t>;
 

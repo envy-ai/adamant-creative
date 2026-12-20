@@ -188,6 +188,8 @@ bool Prefill::carve(size_t T, void* alloc) {
     core::SessionState& ss = *m.ss;
     bool ok = true;
     m.R = o.take<float>(T * D, ok);
+    m.pair_R = m.paired ? o.take<float>(T * D, ok) : nullptr;
+    m.pair_steps = m.paired ? o.take<int32_t>(T * basalt::kernels::kStepCount, ok) : nullptr;
     m.inj = o.take<float>(T * HC, ok);
     m.mixed = o.take<float>(T * N, ok); m.mixed_bf = o.take<uint16_t>(T * N, ok);
     m.mixed_h = o.take<uint16_t>(T * N, ok); m.bo = o.take<float>(T * N, ok);
@@ -260,9 +262,10 @@ bool Prefill::carve(size_t T, void* alloc) {
         // lends them - a write now would corrupt a resident expert)
         if (!m.mmq_ctx) m.mmq_ctx = std::make_unique<mmq::Context>();
     }
-    m.ring = ring_slots(T);
+    m.ring = m.paired ? RING_MAX : ring_slots(T);
     for (int i = 0; i < m.ring; ++i) {
-        m.stage_dev[i] = o.take<uint8_t>((size_t) MAXBLOB(), ok);
+        if (i >= m.head_ring_slots) m.stage_dev[i] = o.take<uint8_t>((size_t) MAXBLOB(), ok);
+        else if (m.loan_head) m.stage_dev[i] = m.loan_head->loan_data() + i * al256(MAXBLOB() + 256);
         m.stage_live[i] = false;                        // a new buffer: nothing of an earlier layout to wait for
         m.used_of[i] = i;
     }
@@ -273,7 +276,21 @@ bool Prefill::carve(size_t T, void* alloc) {
     return ok;
 }
 
-bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::string& err) {
+bool Prefill::special_layout() const { return impl_->paired || impl_->loan_head; }
+
+bool Prefill::can_pair(int64_t chunk) {
+    const auto& lay = basalt::kernels::cpu::expert_layout();
+    return chunk >= stream_all_min() && lay.native && lay.n_expert == 512 && lay.n_layers == 48 &&
+           fused_layout(chunk, true) && !mmq_plan().fallback;
+}
+
+int Prefill::head_slots(int64_t chunk, bool paired, uint64_t bytes) {
+    if (chunk < stream_all_min() || MAXBLOB() <= 0) return 0;
+    return (int) std::min<uint64_t>(paired ? RING_MAX : ring_slots(chunk), bytes / al256(MAXBLOB() + 256));
+}
+
+bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::string& err,
+                       bool paired, core::NativeHead* head) {
     Impl& m = *impl_;
     if (!m.borrowed || borrow == nullptr || chunk <= 0 || chunk > m.T_max) {
         err = "prefill: relayout needs borrowed buffers and a chunk of at most " + std::to_string(m.T_max);
@@ -287,6 +304,18 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
     Alloc o;
     o.base = (uint8_t*) borrow;
     o.cap = borrow_bytes;
+    if (paired) {
+        for (int i = kPrefillRingDeep; i < RING_MAX; ++i) {
+            if ((!m.copied[i] && cudaEventCreateWithFlags(&m.copied[i], cudaEventDisableTiming) != cudaSuccess) ||
+                (!m.used[i] && cudaEventCreateWithFlags(&m.used[i], cudaEventDisableTiming) != cudaSuccess)) {
+                err = "prefill: paired ring event allocation failed";
+                return false;
+            }
+        }
+    }
+    m.paired = paired;
+    m.loan_head = head;
+    m.head_ring_slots = head ? head_slots(chunk, paired, head->weight_bytes()) : 0;
     o.owned = &m.owned;
     uint16_t* gs = o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);
     void* ws = o.take<uint8_t>(GEMM_WS, ok);
@@ -310,7 +339,8 @@ double Prefill::pinned_share() { return g_pinned_share; }
 
 namespace { constexpr uint64_t kSizingSlack = 8u << 20; }   // alignment slack of a borrowed region
 
-uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk) {
+uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
+                               bool paired, int lent) {
     // the same allocation sequence as `init`, counted
     sync_dims(g);
     const size_t T = (size_t) chunk;
@@ -322,6 +352,7 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     auto f = [&](size_t n) { o.take<float>(n, ok); };
     // `carve`'s order, buffer for buffer: R, inj, mixed, mixed_bf, mixed_h, bo (the hyper-connection rows live in the region).
     f(T * D);
+    if (paired) { f(T * D); o.take<int32_t>(T * basalt::kernels::kStepCount, ok); }
     f(T * HC); f(T * N); o.take<uint16_t>(T * N, ok); o.take<uint16_t>(T * N, ok); f(T * N);
     if (qfn_lora::active()) { f(T * K * 8); o.take<int32_t>(T * K, ok); }
     o.take<int32_t>(T * basalt::kernels::kStepCount, ok);
@@ -342,7 +373,7 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
         o.take<uint8_t>(MMQ_GROUP * mp.gu_max + MMQ_TAIL, ok);
         o.take<uint8_t>(MMQ_GROUP * mp.d_max + MMQ_TAIL + MMQ_SCALES, ok);
     }
-    for (int i = 0; i < ring_slots(T); ++i) o.take<uint8_t>((size_t) MAXBLOB(), ok);
+    for (int i = lent; i < (paired ? RING_MAX : ring_slots(T)); ++i) o.take<uint8_t>((size_t) MAXBLOB(), ok);
     f(T * N);
     f((size_t) basalt::kernels::ple_hc_dim());
     basalt::kernels::KvHostPools stage;
@@ -351,14 +382,16 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
 }
 
 bool Prefill::layout_fits(const core::ModelGeometry& g, core::SessionState& ss, int64_t chunk, bool with_source,
-                          uint64_t* used, uint64_t* capacity) {
+                          uint64_t* used, uint64_t* capacity, bool paired, uint64_t head_bytes) {
     sync_dims(g);
     Prefill p;
     Impl& m = *p.impl_;
     m.g = &g;
     m.ss = &ss;
     m.src = with_source ? reinterpret_cast<core::ExpertSource*>(alignof(std::max_align_t)) : nullptr;   // only tested for null
-    const uint64_t cap = bytes_needed(g, ss, chunk) - kSizingSlack;   // the layout must fit the count itself
+    m.paired = paired;
+    m.head_ring_slots = head_slots(chunk, paired, head_bytes);
+    const uint64_t cap = bytes_needed(g, ss, chunk, paired, m.head_ring_slots) - kSizingSlack;   // the layout must fit the count itself
     bool ok = true;
     Alloc o;
     o.base = reinterpret_cast<uint8_t*>(uint64_t{1} << 20);   // never dereferenced

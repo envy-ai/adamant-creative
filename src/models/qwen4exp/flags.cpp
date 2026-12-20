@@ -129,6 +129,8 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
     }
     else if (a == "--lora-merge") o.lora_merge = true;
     else if (a == "--fuckit") o.pipeline_cpu = true;
+    else if (a == "--pair-prefill") o.pair_prefill = true;
+    else if (a == "--lend-head") o.lend_head = true;
     else if (a == "--lora-scale") {
         const char* value = args.next("--lora-scale");
         char* end = nullptr;

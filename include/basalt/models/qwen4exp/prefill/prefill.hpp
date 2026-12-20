@@ -25,7 +25,7 @@
 #include <utility>
 #include <vector>
 
-namespace basalt::core { class PeerExperts; }
+namespace basalt::core { class PeerExperts; class NativeHead; }
 namespace basalt::kernels::cpu { class ExpertPool; }
 
 namespace basalt::prefill {
@@ -75,7 +75,12 @@ public:
 
     /// With borrowed buffers: lay them out again for chunks of `chunk` tokens (at most `init`'s) in `borrow` - a
     /// request lends only the slots its prompt needs.  The stream must be idle (between prompts).
-    bool relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::string& err);
+    bool relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::string& err,
+                  bool paired = false, core::NativeHead* head = nullptr);
+    static bool can_pair(int64_t chunk);
+    static int head_slots(int64_t chunk, bool paired, uint64_t bytes);
+    bool special_layout() const;
+    std::function<bool(int64_t)> pair_boundary;
     int64_t chunk() const;
     /// Keep temporarily borrowed experts on the GPU for the duration of a prompt loan.
     void set_lent(std::span<const std::pair<int32_t, int32_t>> lent);
@@ -102,14 +107,15 @@ public:
     static double pinned_share();
 
     /// Device bytes `init` needs for a chunk of `chunk` tokens (what a borrowed region must hold).
-    static uint64_t bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk);
+    static uint64_t bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
+                                 bool paired = false, int head_slots = 0);
 
     /// Lays every buffer of a chunk of `chunk` tokens out over a region of exactly `bytes_needed` bytes without
     /// touching device memory (the pointers are never dereferenced) and reports the bytes the layout took; false when
     /// a buffer, or one of the sets that share the scratch region, does not fit.  `with_source`: the layout streams
     /// experts.  For tests of the sizing.
     static bool layout_fits(const core::ModelGeometry& g, core::SessionState& ss, int64_t chunk, bool with_source,
-                            uint64_t* used, uint64_t* capacity);
+                            uint64_t* used, uint64_t* capacity, bool paired = false, uint64_t head_bytes = 0);
 
     /// The streamed ring's slot count for a chunk of `chunk` tokens.
     static int64_t ring_slots_for(int64_t chunk);

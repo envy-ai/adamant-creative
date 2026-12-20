@@ -75,6 +75,9 @@ struct Prefill::Run::Chunk {
     Chunk(Run& run, int64_t c0) : run(run), c0(c0), T(run.chunk_len(c0)), p0(run.pos0 + c0) {}
     bool execute();
     bool inputs();
+    bool execute_pair(Chunk& next);
+    Chunk* issuer_owner = this;
+    bool hold_layer = false;
     bool ple_land();
     bool ple_layer(int64_t l);
     bool start_stream();

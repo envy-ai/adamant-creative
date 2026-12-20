@@ -8,6 +8,10 @@ namespace basalt::prefill {
 using namespace detail;
 
 bool Prefill::Run::Chunk::Experts::execute() {
+    if (!fused_l && (chunk.hold_layer || chunk.issuer_owner != &chunk)) {
+        err = "paired prompt requires fused experts";
+        return false;
+    }
     if (fused_l) {
         if (!fused()) return false;
     } else {

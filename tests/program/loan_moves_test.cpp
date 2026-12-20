@@ -140,6 +140,13 @@ Cache random_cache(int32_t layers, int32_t n, int32_t slots) {
 }  // namespace
 
 int main() {
+    auto fits = [](int64_t chunk, int64_t tail) { return chunk <= 22000 && tail >= 6144; };
+    CHECK(paired_chunk(81529, 32768, 3, fits) == 20480);
+    CHECK(paired_chunk(81529, 32768, 2, fits) == 0);
+    CHECK(paired_chunk(40000, 32768, 2, fits) == 20224);
+    CHECK(paired_chunk(30000, 32768, 1, fits) == 0);
+    CHECK(paired_chunk(11000, 8192, 2, fits) == 0);
+    CHECK(paired_chunk(81529, 32768, 3, [](int64_t, int64_t) { return false; }) == 0);
     // the split: the entries the next loan takes again, and the rest, in their order
     {
         const std::vector<LentEntry> lent = {{3, 90}, {7, 40}, {1, 75}, {9, 60}};

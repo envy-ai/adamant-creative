@@ -23,14 +23,15 @@ bool Prefill::Run::Chunk::Experts::fused() {
     // third of the ring streamed: the next batch's blobs arrive while one computes.  An expert
     // the routing did not pick has no tiles; its ring slot is given back with its batch.
     const size_t per = (size_t) std::max(1, m.ring / 3);
-    size_t k = seq_start[(size_t) l];
-    const size_t kend = seq_start[(size_t) l + 1];
+    auto& stream = *chunk.issuer_owner;
+    size_t k = stream.seq_start[(size_t) l];
+    const size_t kend = stream.seq_start[(size_t) l + 1];
     for (int32_t e = 0; e < m.g->n_expert;) {
         fused::Batch b;
         b.e0 = e;
         const size_t k0 = k;
         for (; e < m.g->n_expert && e - b.e0 < fused::kMaxBatch; ++e) {
-            if (k < kend && seq[k].e == e) {
+            if (k < kend && stream.seq[k].e == e) {
                 if (k - k0 == per) break;
                 b.blob[e - b.e0] = m.stage_dev[k % (size_t) m.ring];
                 ++k;
@@ -44,7 +45,7 @@ bool Prefill::Run::Chunk::Experts::fused() {
         b.e1 = e;
         if (k > k0) {
             // one copy stream, in order: the batch's last blob covers the others
-            wait_issued(k - 1);
+            stream.wait_issued(k - 1);
             cudaStreamWaitEvent(m.cs, m.copied[(k - 1) % (size_t) m.ring], 0);
         }
         if (fused_nat) {
@@ -55,13 +56,15 @@ bool Prefill::Run::Chunk::Experts::fused() {
         } else {
             fused::experts(b, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
         }
+        // The second chunk owns the release event for both uses of these slots.
+        if (chunk.hold_layer) continue;
         for (size_t kk = k0; kk < k; ++kk) {
             cudaEventRecord(m.used[kk % (size_t) m.ring], m.cs);
             m.used_of[kk % (size_t) m.ring] = (int) (kk % (size_t) m.ring);
         }
         if (k > k0) {
             consumed = k;
-            give_back(consumed);
+            stream.give_back(consumed);
         }
     }
     return true;

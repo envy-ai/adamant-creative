@@ -34,6 +34,7 @@ bool load_layout(const std::string& mode, int64_t layers, std::string& err) {
     uint64_t off = 0;
     for (int64_t l = 0; l < layers; ++l) {
         int gt = kNvfp4, dt = kNvfp4;
+        if (mode == "iq3") { gt = l % 2 == 0 ? 18 : 22; dt = 20; }
         if (mode == "kquant") { gt = kQ4K; dt = kQ51; }
         if (mode == "mixed" && l % 2 == 1) { gt = kQ4K; dt = kQ51; }
         cpu::NativeFmt f;
@@ -73,6 +74,16 @@ int main(int argc, char** argv) {
             for (int ring : {9, 40, 256, 384}) {
                 Prefill::set_ring_depth(ring);
                 for (int64_t T : {1, 63, 256, 1023, 1024, 1025, 2048, 4096, 6143, 6144, 8192, 16384, 16385, 32768}) {
+                    if (mode == "iq3" && T >= 8192) {
+                        for (bool pair : {false, true}) {
+                            for (uint64_t head : {0ull, 521472000ull}) {
+                                uint64_t used = 0, cap = 0;
+                                ++cases;
+                                if (!Prefill::layout_fits(g, ss, T, true, &used, &cap, pair, head) || used > cap) ++fails;
+                                if (head && Prefill::head_slots(T, pair, head) <= 0) ++fails;
+                            }
+                        }
+                    }
                     for (bool src : {true, false}) {
                         uint64_t used = 0, cap = 0;
                         const bool ok = Prefill::layout_fits(g, ss, T, src, &used, &cap);

@@ -155,3 +155,12 @@ their power limit and configuration, are in the [README](../../README.md#measure
 `--fuckit` lets workers pack each completed block of 32 gate/up outputs with the existing Q8_0 activation converter. An eligible AVX2 IQ4_NL down projection can begin with 16 blocks while the final four are still being produced. The eight accumulator lanes and block order are preserved. The path requires 2,560 × 640 geometry, single-token jobs and no live expert adapter operations. Other jobs keep the ordinary schedule.
 
 Compare `pool_native_test --bench` and pinned-placement greedy decode with the flag off and on. Record worker wait and p95 latency at the same power limit. End-to-end measurements are pending.
+
+## Experimental prompt staging
+
+On one GPU with `--serve --spec 0`, without batching or vision, two independent options change the expert staging buffers.
+
+- `--pair-prefill` shares one streamed expert pass across adjacent large chunks on the fully fused native Flash-Next path. It reserves separate residuals and attention steps. Pairing requires space, fewer planned passes and no checkpoint at the intermediate boundary. Chunk sizes and normalization fusion can change rounding.
+- `--lend-head` uses part of the output projection allocation for staging on eligible prompt segments of at least 8,192 tokens. It keeps a pinned host copy of the actual loaded head, including any merged updates, and restores the original bytes before decode. This reduces the number of borrowed expert slots at the cost of host RAM and a restore transfer.
+
+GPU checks are pending. Compare long prompts with each option separately and together, including checkpoint resume and cancellation. Measure streamed bytes, prefill time, peak RAM and VRAM at a fixed power limit. Check greedy identity for head lending at fixed chunk sizes and BF16-reference PPL/KLD plus long-context output for pairing.

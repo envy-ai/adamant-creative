@@ -176,6 +176,34 @@ bool QfnRequest::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
         want_full = fixed_chunk;
         head_tok = chunk > 0 ? head : 0;
     }
+    using Prompt = basalt::prefill::Prefill;
+    bool paired = false;
+    basalt::core::NativeHead* head_loan = nullptr;
+    auto& primary = runtime_.pf_parts.front();
+    const bool single = !beside && !runtime_.multi_gpu && !runtime_.mtp_on && runtime_.o.batch <= 0 &&
+                        runtime_.pf_parts.size() == 1 && primary.first >= 0 && fixed_chunk <= 0;
+    if (single && runtime_.o.lend_head && runtime_.native_head.loaded() && tokens >= 8192)
+        head_loan = &runtime_.native_head;
+    auto lent_slots = [&](int64_t c, bool pair) {
+        return head_loan ? Prompt::head_slots(c, pair, head_loan->weight_bytes()) : 0;
+    };
+    auto need = [&](int64_t c, bool pair) {
+        return Prompt::bytes_needed(runtime_.g, *primary.ses, c, pair, lent_slots(c, pair));
+    };
+    if (single && runtime_.o.pair_prefill && tokens > cap && Prompt::can_pair(cap)) {
+        const auto budget = runtime_.part_bytes(primary, primary.first);
+        const auto normal = serve_loans::chunk_list(tokens, want_full, head_tok).size();
+        const auto c = serve_loans::paired_chunk(tokens, cap, (int64_t) normal, [&](int64_t size, int64_t tail) {
+            return Prompt::can_pair(size) && Prompt::can_pair(tail) && need(size, true) <= budget &&
+                   (runtime_.o.prompt_cache_every <= 0 || size < runtime_.o.prompt_cache_every);
+        });
+        if (c > 0) {
+            want_full = c;
+            head_tok = 0;
+            paired = true;
+        }
+    }
+    if (head_loan && !lent_slots(want_full, paired)) head_loan = nullptr;
     runtime_.sp.set_head_chunk(head_tok);
     const int64_t want = want_full;
     if (want <= 0) {
@@ -186,10 +214,13 @@ bool QfnRequest::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
     const int ring_now = (int) basalt::prefill::Prefill::ring_slots_for(want);
     for (PfPart& p : runtime_.pf_parts) {
         if (p.first < 0) continue;
-        const int32_t first = std::max<int32_t>(p.first, (int32_t) (p.cache->slots() - runtime_.part_slots(p, want)));
+        const bool special = paired || head_loan;
+        const auto slots = special ? serve_loans::cache_slots_for(*p.cache, need(want, paired)) : runtime_.part_slots(p, want);
+        const int32_t first = std::max<int32_t>(p.first, (int32_t) (p.cache->slots() - slots));
         std::vector<serve_loans::LentEntry> again;   // taken again: their slots hold no expert
         if (!p.lent.empty()) {
-            if (want <= p.lent_chunk && p.sp->ring_depth() == ring_now && !ov_copied &&
+            if (!special && !p.sp->special_layout() && want <= p.lent_chunk &&
+                p.sp->ring_depth() == ring_now && !ov_copied &&
                 (fixed_chunk <= 0 || want == p.sp->chunk()))
                 continue;   // its loan covers this (a fixed chunk must be the layout's)
             // the slots the new loan takes again are not refilled first (their experts would be
@@ -213,8 +244,9 @@ bool QfnRequest::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
             if (!runtime_.move_routed_below(first, "prompt loan", e, &again)) return false;
             any = true;
         }
-        if (want != p.sp->chunk() || first != p.first_now || p.sp->ring_depth() != ring_now) {
-            if (!p.sp->relayout(want, p.cache->device_slot(first), runtime_.part_bytes(p, first), e)) return false;
+        if (special || p.sp->special_layout() || want != p.sp->chunk() || first != p.first_now || p.sp->ring_depth() != ring_now) {
+            if (!p.sp->relayout(want, p.cache->device_slot(first), runtime_.part_bytes(p, first), e, paired, head_loan))
+                return false;
             p.first_now = first;
         }
         for (int64_t l = p.lb; l < p.le; ++l)              // this participant's layers only
