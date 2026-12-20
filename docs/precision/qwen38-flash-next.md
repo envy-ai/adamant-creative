@@ -160,23 +160,28 @@ sequence, and its output does not depend on the window width either.
 [Background priority](../running.md#background-inference) transfers the current KV representation, indexer, GDN,
 PLE and draft state without conversion. The same request keeps its next input, penalty history, grammar, guard
 and draft decisions. Sampling uses the original seed and absolute position. Background prefill uses smaller
-parts and disables paired speculative windows. Chunk geometry can change rounding relative to foreground mode.
+parts and disables paired speculative windows. Background caching saves the prompt before its final token,
+including recurrent state at selected chunk boundaries. Restores keep the stored precision. Processing the last
+token separately or resuming at a different boundary can change rounding.
 Adaptive expert placement and relaxed drafting can also affect output. GPU parity, PPL/KLD and timing remain unmeasured.
 
 Run only on an idle test GPU. Use the enforced power limit in watts and a private profile. The example assumes
 a 360 W limit. Repeat with production speculation settings and multiple seeds.
 
 ```sh
-python3 tests/program/priority_test.py --engine tmp/build-priority/bin/basalt --power-w 360 --tokens 81920 -- \
-  --model "$PACK" --gpu 0 --max-context 131072 --prompt-cache 6 --spec 0 --expert-cache 5750
+python3 tests/program/priority_test.py --engine tmp/build-priority/bin/basalt --power-w 360 --tokens 60589 -- \
+  --model "$PACK" --gpu 0 --max-context 131072 --prompt-cache 8 --spec 0 --kv int8 --expert-cache 5750 \
+  --conversation-cache-mib 12288 --conversation-cache-slots 3 --expert-profile "$PROFILE"
 ```
 
 The test compares uninterrupted and interrupted **background** token IDs, checks foreground prefix reuse, and
 reports time to first token measured from the interrupt, its difference from a warm control, and wall time.
+It also reports reused and fresh tokens and prefill time for a repeat and edits after 90% and 96% of the prompt,
+with a pinned foreground turn between requests. It abandons a warm decode and checks the next request starts cold.
 Divide token counts by the matching active seconds for throughput. Inspect `basalt priority` for `park_ms`,
 `scene_restore_ms`, `switch_ms`, `resume_ms`, snapshot bytes, process RSS and device-wide used MiB at handoff.
 These memory samples can miss transient peaks. `replayed` counts committed rows beyond the final consumed
-history, including deliberate guard rewrites. Expect zero for this test. Require one prefill and two decode
+history, including deliberate guard rewrites. Expect zero for this test. The parity comparison requires one prefill and two decode
 switches. Check the ordinary decode path against the [BF16 reference](quality.md#the-bf16-reference) before rollout.
 
 ## Request grammar

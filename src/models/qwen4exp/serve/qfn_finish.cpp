@@ -7,7 +7,7 @@ namespace basalt::models::qwen4exp::serve {
 Flow QfnRequest::complete_begin() {
     if (parking && !cancelled) {
         basalt::log::info("basalt priority", "committed=%lld replayed=%lld",
-                          (long long) priority_rows, (long long) (priority_rows - (int64_t) consumed.size()));
+                          (long long) priority_rows, (long long) (priority_rows + resume - (int64_t) consumed.size()));
     }
     // the last commit (set_commit_async): the session is complete before anything reads or copies it
     if (!runtime_.ver.wait_commit(runtime_.err) || (runtime_.pipe_on && !runtime_.ver_b.wait_commit(runtime_.err))) {
@@ -119,6 +119,7 @@ bool QfnRequest::slot_leave() {
 }
 
 void QfnRequest::report_request(const DoneCounts& dc) {
+    if (parking) prefix_complete = !cancelled && !ram_out && std::string_view(finish) != "cancel" && !runtime_.halted();
     if (runtime_.drive.routing != nullptr) std::fflush(runtime_.drive.routing);   // the routing trace survives a crash and is watchable mid-session
     if (relax_on)
         basalt::log::info("basalt serve", "relaxed drafting %.2f: %lld of the %lld accepted drafts were kept by it",

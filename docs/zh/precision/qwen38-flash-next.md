@@ -155,23 +155,27 @@ NVFP4 pack 的默认 `DQ6_K` 把 attention 的 q/k/v/o、GDN 的 qkv/z/out 与�
 
 [后台优先级](../running.md#后台推理)直接传输当前格式的 KV、索引器、GDN、PLE 和草稿状态，不做转换。
 同一请求保留下一个输入、惩罚历史、语法、生成保护和草稿决策。采样使用原始种子和绝对位置。
-后台预填充分段较小，并关闭成对的推测窗口。与前台模式相比，分块形状可能改变舍入结果。
+后台预填充分段较小，并关闭成对的推测窗口。后台缓存在最后一个词元之前保存提示词，
+并在选定的分块边界保留循环状态。恢复时保持原存储精度。单独处理最后一个词元或从不同边界续接可能改变舍入结果。
 自适应专家布局和宽松起草也可能影响输出。GPU 一致性、PPL/KLD 和计时仍待实测。
 
 请仅在空闲的测试 GPU 上运行。填写实际执行的功率上限（瓦），并使用独立的专家配置文件。示例假设功率上限为
 360 W。请使用生产环境的推测解码设置和多个种子重复测试。
 
 ```sh
-python3 tests/program/priority_test.py --engine tmp/build-priority/bin/basalt --power-w 360 --tokens 81920 -- \
-  --model "$PACK" --gpu 0 --max-context 131072 --prompt-cache 6 --spec 0 --expert-cache 5750
+python3 tests/program/priority_test.py --engine tmp/build-priority/bin/basalt --power-w 360 --tokens 60589 -- \
+  --model "$PACK" --gpu 0 --max-context 131072 --prompt-cache 8 --spec 0 --kv int8 --expert-cache 5750 \
+  --conversation-cache-mib 12288 --conversation-cache-slots 3 --expert-profile "$PROFILE"
 ```
 
 测试比较未中断和中断的**后台**词元 ID，检查前台前缀复用，并报告从发出中断到首个词元的时间、
-相对热缓存对照的差值以及总耗时。用词元数除以相应阶段的实际运行秒数即可得到吞吐量。
+相对热缓存对照的差值以及总耗时。测试还会重复相同提示词，并在提示词的 90% 和 96% 处修改后缀，
+报告复用和新增的词元数及预填充时间。请求之间穿插带固定前缀的前台轮次。测试还会中止一次命中缓存的解码，检查下次请求是否从头开始。
+用词元数除以相应阶段的实际运行秒数即可得到吞吐量。
 在 `basalt priority` 中查看 `park_ms`、`scene_restore_ms`、`switch_ms`、`resume_ms`、
 快照字节数、进程 RSS 和交接时整张卡已用的显存 MiB 数。内存采样可能漏掉瞬时峰值。
 `replayed` 统计超出最终已消费历史长度的提交行数，包括生成保护主动改写的行。本测试预期为零。
-确认发生一次预填充切换和两次解码切换。部署前请将常规解码路径与 [BF16 参考](quality.md#bf16-参考基准) 对比。
+一致性比较要求一次预填充切换和两次解码切换。部署前请将常规解码路径与 [BF16 参考](quality.md#bf16-参考基准) 对比。
 
 ## 请求语法
 

@@ -4,6 +4,9 @@
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 
+#include "basalt/core/conversation_memory.hpp"
+#include "basalt/program/background_prefix.hpp"
+
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
@@ -69,6 +72,56 @@ struct Pools {
         return k;
     }
 };
+
+// Size full sessions using the same layout and admission calls as a switch, without allocating the payload.
+void priority_capacity() {
+    namespace prefix = basalt::program::background_prefix;
+    constexpr size_t gib = size_t{1} << 30;
+    constexpr int64_t context = 131072;
+    ModelGeometry g;
+    Pools pool(g, 1);
+    pool.st.max_cells = context;
+    pool.st.n_pages = pool.st.n_slots = context / 4;
+    pool.st.idx_pooled_rows = context / g.idx_block + 2;
+    std::vector<QsaState> layers(g.n_qsa_layers(), pool.st);
+    SessionState ss;
+    float stub = 0;
+    ss.gdn_state = ss.ple_hist = &stub;
+    ss.max_cells = context;
+    ss.gdn_alloc = g.n_gdn_layers();
+    ss.layer_hi = g.n_layers;
+    ss.qsa_alloc = g.n_qsa_layers();
+    ss.qsa_states = layers.data();
+    const std::vector<int32_t> ids(context, 123);
+    size_t image = 0;
+    std::string error;
+    check(conversation_snapshot_capture_bytes({}, {ids, {}, {}, true}, ss, g, nullptr, image, error),
+          "size full INT8 priority image");
+    ConversationStateSizes z;
+    check(conversation_state_sizes(g, z, error), "size full priority checkpoints");
+    const size_t point = z.gdn + z.ple + (z.tail + z.dead + z.block_pos) * layers.size() +
+                         context * sizeof(int32_t) + sizeof(ConversationCheckpoint);
+    const size_t donor = image + 8 * point;
+    check(8 * point <= prefix::checkpoint_limit && donor <= prefix::cache_limit, "eight points fit with full prefix");
+    check(prefix::parking_limit == 12 * gib, "priority budget independent of ordinary conversation slots");
+    const size_t floor = 3 * gib;
+    size_t available = floor + image;
+    bool evicted = false;
+    auto admit = [&](size_t n) { return conversation_memory_admit(available, n, floor); };
+    auto evict = [&] { evicted = true; available += donor; };
+    check(prefix::admit_transfer(image, image, 0, donor, admit, evict) && !evicted,
+          "foreground, suspended work and prefix coexist at the physical reserve");
+    std::printf("priority INT8 image=%zu donor_bound=%zu three_bound=%zu\n", image, donor, 2 * image + donor);
+    check(prefix::admit_transfer(image, image, 1, donor, admit, evict) && evicted,
+          "guard crosses reserve, prefix reclaimed before suspension");
+    evicted = false;
+    available = 20 * gib;
+    check(prefix::admit_transfer(4 * gib, 4 * gib, 1, 4 * gib, admit, evict) && evicted,
+          "priority budget evicts optional image first");
+    available = 0;
+    check(!prefix::admit_transfer(image, image, 0, donor, admit, []{}), "still below reserve after eviction");
+    check(!prefix::admit_transfer(image, image, SIZE_MAX, donor, admit, evict), "guard cannot overflow admission");
+}
 
 void fixture(int format, int experts, bool zero_qsa, bool ple) {
     ModelGeometry g;
@@ -237,6 +290,26 @@ void fixture(int format, int experts, bool zero_qsa, bool ple) {
                   "switching preserves the scene pin independently of background state");
         }
     }
+    {
+        ConversationCache idle(full.bytes()*2, 1);
+        auto candidate = full;
+        auto& ck = candidate.checkpoints.front();
+        ck.state_a.front() ^= 1;
+        if (ple) ck.state_b.front() ^= 1;
+        const auto turn = ck.ids;
+        auto edited = turn;
+        edited.push_back(777);
+        check(idle.put(std::move(candidate)), "stage background prefix");
+        auto match = idle.best(edited, image.live.imgs, true);
+        check(!match.live && match.tokens == (int64_t) turn.size(), "exact checkpoint before differing suffix");
+        auto donor = idle.take(match.index);
+        check(conversation_snapshot_restore(donor, ss, g, draft.st, error) == ConversationRestore::restored,
+              "restore prefix positional cells after foreground work");
+        const auto& point = donor.checkpoints.front();
+        check(conversation_checkpoint_restore(point, ss, g, error) && same(gdn, point.state_a) &&
+              same(history, point.state_b) && ss.ple_prev[0] == 4 && ss.ple_prev[1] == 5,
+              "rewind GDN and token history to the matched prefix, not the end of the donor");
+    }
     check(conversation_snapshot_restore(full, ss, g, draft.st, error) == ConversationRestore::restored,
           "restore before incremental capture");
     ConversationKvReuse reuse{full.kv,9,9,{}};
@@ -267,6 +340,7 @@ void fixture(int format, int experts, bool zero_qsa, bool ple) {
 }
 
 int main() {
+    priority_capacity();
     for (int format : {0,1,2}) for (int experts : {256,512})
         for (bool zero_qsa : {false,true}) for (bool ple : {false,true}) fixture(format,experts,zero_qsa,ple);
     std::printf("conversation_validation_test: %d host-only checks passed\n", checks);

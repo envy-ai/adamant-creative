@@ -96,7 +96,7 @@ Flow QfnRequest::read_to(int64_t to) {
     runtime_.err.clear();
     const bool win = windows_ok(at, to);
     int64_t rto = to;
-    if (win && to == n - 1 && !checkpoint && ppl == nullptr && gguard == nullptr) {
+    if (!prefix_enabled && win && to == n - 1 && !checkpoint && ppl == nullptr && gguard == nullptr) {
         const int64_t p0 = at + (int64_t) runtime_.S * ((to - at) / runtime_.S);
         if (!runtime_.mtp_on || n - p0 <= runtime_.S_mtp) { rto = p0; fold_p0 = p0; }
     }
@@ -158,6 +158,7 @@ Flow QfnRequest::read_to(int64_t to) {
         cancelled = true;   // stopped while reading the prompt: refill the lent slots below, then DONE cancel
         return Flow::quit;
     }
+    if (prefix_enabled && !prefix_checkpoint(at, rto)) return Flow::error;
     if (parking) priority_rows += rto - at;
     at = to;
     resumed_chunk = 0;   // the later parts are planned as the read they continue planned them
@@ -180,6 +181,7 @@ Flow QfnRequest::prompt_end() {
         std::printf("ERR saving a conversation checkpoint failed\n");
         return Flow::error;
     }
+    if (prefix_enabled && !cancelled && !stage_prefix()) return Flow::error;
     if (il_parts > 0)
         basalt::log::info("basalt batch", "the prompt was read in %lld parts, the slots decoding %.0f ms between "
                              "them", (long long) il_parts + 1, il_ms);

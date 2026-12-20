@@ -108,6 +108,13 @@ Flow QfnRequest::make_room() {
     defer_peer.emplace(runtime_.peer_defer);
     runtime_.peer_defer = !in_slot;
     kv_ok = runtime_.kv_fit(*runtime_.rsp, kv_need + runtime_.kKvGrowCells, runtime_.err, true, kv_need + runtime_.kKvWindowCells);
+    if (!kv_ok && runtime_.kv_short && parking && incoming && kv_need > n) {
+        incoming.reset();
+        runtime_.err.clear();
+        kv_need = n;
+        kv_ok = runtime_.kv_fit(*runtime_.rsp, kv_need + runtime_.kKvGrowCells, runtime_.err, true,
+                                 kv_need + runtime_.kKvWindowCells);
+    }
     if (!kv_ok && runtime_.kv_short) {   // the other sessions' spare cells first
         int64_t given = 0;
         std::string ge;
@@ -201,6 +208,11 @@ Flow QfnRequest::restore_image() {
                 break;
             }
             if (cudaDeviceSynchronize() != cudaSuccess) { std::printf("ERR stage sync\n"); return Flow::error; }
+        }
+        if (!restored && parking) {
+            std::printf("ERR background prefix transfer failed\n");
+            std::fflush(stdout);
+            return Flow::error;
         }
         if (!restored) {
             basalt::log::warn("basalt serve", "conversation cache: restoring a parked conversation failed%s "

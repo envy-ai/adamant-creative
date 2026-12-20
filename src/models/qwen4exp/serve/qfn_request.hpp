@@ -20,6 +20,9 @@ public:
     Flow priority_boundary(int64_t position, bool reading) override;
     struct Parking;
     Parking* parking{};
+    bool prefix_enabled{}, prefix_complete{};
+    bool prefix_checkpoint(int64_t from, int64_t to);
+    bool stage_prefix();
     std::unique_ptr<basalt::core::DecodeRollback> rollback;
     int64_t guard_left = 0;
     bool guard_step(bool forced, bool eos, bool& ended);

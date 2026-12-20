@@ -5,7 +5,8 @@
 namespace basalt::models::qwen4exp::serve {
 namespace {
 using Image = basalt::core::SavedConversation;
-constexpr size_t budget = size_t{8} << 30;
+namespace prefix = basalt::program::background_prefix;
+constexpr size_t budget = prefix::parking_limit;
 
 double elapsed(Clock::time_point start) {
     return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
@@ -46,16 +47,26 @@ struct QfnRequest::Parking {
     }
 
     static bool capture(QfnRuntime& r, Image& image, const std::vector<int32_t>& tokens,
-                        const std::vector<ImgKey>& images, size_t held) {
+                        const std::vector<ImgKey>& images, size_t held,
+                        std::vector<ConvCheckpoint>& optional, size_t guard = 0) {
         if (tokens.empty()) return true;
         const std::vector<ConvCheckpoint> empty;
         const basalt::core::ConversationView view{tokens, images, empty, r.cvec_cached};
         size_t bytes = 0;
         try {
-            if (!basalt::core::conversation_snapshot_capture_bytes({}, view, r.ss, r.g, r.mtp_kv, bytes, r.err) ||
-                held > budget || bytes > budget - held ||
-                !r.capture_admit(bytes, std::max<uint64_t>(r.disk_floor, (uint64_t) r.o.conversation_cache_min_free_mib << 20)))
+            if (!basalt::core::conversation_snapshot_capture_bytes({}, view, r.ss, r.g, r.mtp_kv, bytes, r.err))
                 return false;
+            const auto floor = std::max<uint64_t>(r.disk_floor, (uint64_t) r.o.conversation_cache_min_free_mib << 20);
+            const auto extra = r.background_prefix.bytes() + prefix::bytes(optional);
+            if (!prefix::admit_transfer(held, bytes, guard, extra,
+                    [&](size_t need) { return r.capture_admit(need, floor); },
+                    [&] {
+                        r.background_prefix.clear();
+                        std::vector<ConvCheckpoint>().swap(optional);
+                        basalt::core::CheckpointBytes::allocator_type::release_pooled();
+                        basalt::platform::release_free_heap();
+                        basalt::log::info("basalt priority", "prefix evicted bytes=%zu", extra);
+                    })) return false;
             return basalt::core::conversation_snapshot_save(image, view, r.ss, r.g, r.mtp_kv, r.err);
         } catch (const std::bad_alloc&) {
             return false;
@@ -108,7 +119,7 @@ struct QfnRequest::Parking {
         if (!r.live_ok) for (const auto& ck : r.checks)
             if (!longest || longest->ids.size() < ck.ids.size()) longest = &ck;
         if (r.live_ok || longest) {
-            if (!Parking::capture(r, scene, longest ? longest->ids : r.live, longest ? longest->imgs : r.live_imgs, held))
+            if (!Parking::capture(r, scene, longest ? longest->ids : r.live, longest ? longest->imgs : r.live_imgs, held, book.checks))
                 return false;
         }
         r.conversations->limit_reuse(0);
@@ -136,13 +147,79 @@ Flow QfnRequest::background() {
     } catch (const std::bad_alloc&) {
         return refused();
     }
+    prefix_enabled = runtime_.o.prompt_cache > 0;
     if (!state->enter(0)) return refused();
     parking = &*state;
     const Flow flow = execute();
     parking = nullptr;
+    if (!prefix_complete) runtime_.background_prefix.clear();
     if (flow == Flow::error || flow == Flow::quit) return flow;
     runtime_.err.clear();
     return state->leave() ? flow : failure();
+}
+
+bool QfnRequest::prefix_checkpoint(int64_t from, int64_t to) {
+    if (!prefix::boundary(from, to, n - 1)) return true;
+    auto& r = runtime_;
+    const auto z = conv_state_sizes(r.g, r.ss);
+    const size_t need = z.gdn + z.ple + (z.tail + z.dead + z.block_pos) * r.ss.qsa_alloc +
+                        (size_t) to * sizeof(int32_t) + sizeof(ConvCheckpoint);
+    const size_t slots = std::min(8, parking->checkpoints);
+    if (!prefix::make_room(r.checks, slots, need) ||
+        !prefix::fits(parking->scene.bytes() + prefix::bytes(r.checks), need, budget) ||
+        !r.capture_admit(need, std::max<uint64_t>(r.disk_floor, uint64_t(r.o.conversation_cache_min_free_mib) << 20)))
+        return true;
+    try {
+        ConvCheckpoint point;
+        point.ids.assign(ids32.begin(), ids32.begin() + to);
+        point.source = ConvCheckpoint::kPeriodic;
+        if (!r.gpu_sync_ok() || !checkpoint_save(point, r.ss, r.g)) {
+            failure();
+            return false;
+        }
+        r.checks.push_back(std::move(point));
+    } catch (const std::bad_alloc&) {
+        r.checks.clear();
+    }
+    return true;
+}
+
+// Save before the first sampled row. The next background turn cannot see this image until completion.
+bool QfnRequest::stage_prefix() {
+    auto& r = runtime_;
+    if (n <= 1 || fold_p0 != n - 1 || r.halted()) return true;
+    const auto start = Clock::now();
+    try {
+        const std::vector<int32_t> tokens(ids32.begin(), ids32.end() - 1);
+        const std::vector<ConvCheckpoint> empty;
+        const basalt::core::ConversationView view{tokens, r.req_imgs, empty, r.cvec_cached};
+        size_t need = 0;
+        std::string error;
+        if (!basalt::core::conversation_snapshot_capture_bytes({}, view, r.ss, r.g, r.mtp_kv, need, error))
+            return true;
+        const auto floor = std::max<uint64_t>(r.disk_floor, uint64_t(r.o.conversation_cache_min_free_mib) << 20);
+        const auto limit = std::min(prefix::cache_limit, budget - std::min(budget, parking->scene.bytes()));
+        while (!r.checks.empty() && !prefix::fits(prefix::bytes(r.checks), need, limit))
+            r.checks.erase(r.checks.begin());
+        if (!prefix::fits(prefix::bytes(r.checks), need, limit) || !r.capture_admit(need, floor)) {
+            r.checks.clear();
+            return true;
+        }
+        Image image;
+        if (!Parking::settle(r) || !basalt::core::conversation_snapshot_save(image, view, r.ss, r.g, r.mtp_kv, error)) {
+            failure();
+            return false;
+        }
+        image.checkpoints = std::move(r.checks);
+        const auto count = image.checkpoints.size();
+        if (image.bytes() <= limit && r.background_prefix.put(std::move(image)))
+            basalt::log::info("basalt priority", "prefix_tokens=%lld checkpoints=%zu bytes=%zu save_ms=%.2f",
+                              (long long) (n - 1), count, r.background_prefix.bytes(), elapsed(start));
+    } catch (const std::bad_alloc&) {
+        r.checks.clear();
+        r.background_prefix.clear();
+    }
+    return true;
 }
 
 Flow QfnRequest::priority_boundary(int64_t position, bool reading) {
@@ -172,11 +249,13 @@ Flow QfnRequest::priority_boundary(int64_t position, bool reading) {
     try {
         rows = r.mtp.context_rows();
         const std::vector<int32_t> tokens(history.begin(), history.begin() + position);
-        if (!Parking::capture(r, suspended, tokens, {}, parking->scene.bytes())) return refused();
+        if (!Parking::capture(r, suspended, tokens, {}, parking->scene.bytes(), r.checks,
+                              rollback ? rollback->bytes() : 0)) return refused();
     } catch (const std::bad_alloc&) {
         return refused();
     }
-    const size_t peak = parking->scene.bytes() + suspended.bytes() + (rollback ? rollback->bytes() : 0);
+    const size_t peak = parking->scene.bytes() + suspended.bytes() + (rollback ? rollback->bytes() : 0) +
+                        r.background_prefix.bytes() + prefix::bytes(r.checks);
     if (rollback) {
         if (peak > budget || !r.capture_admit(rollback->bytes(), r.disk_floor)) return refused();
         try {
@@ -195,6 +274,7 @@ Flow QfnRequest::priority_boundary(int64_t position, bool reading) {
                       (long long) rss, (long long) ((total_bytes - free_bytes) >> 20));
     r.solo_busy = false;
     r.background_id.store(0);
+    saved.checkpoints = &parking->book.checks;
     r.priority_parked = &saved;
     r.priority_continue = r.priority_abandon = false;
     basalt::core::progress().busy.store(false);
@@ -217,9 +297,9 @@ Flow QfnRequest::priority_boundary(int64_t position, bool reading) {
     basalt::core::progress().busy.store(true);
     basalt::core::progress_at("restoring background");
     if (r.priority_abandon || r.cancel_id.load() == ticket) {
-        std::printf("DONE %lld %lld 0 0 cancel %lld %lld 0 0 0 0 0 0 %lld 0\n",
+        std::printf("DONE %lld %lld 0 0 cancel %lld %lld %lld 0 0 0 0 0 %lld 0\n",
                     (long long) produced_n, (long long) n, (long long) draft_accepted,
-                    (long long) draft_offered, (long long) (reading ? position : n));
+                    (long long) draft_offered, (long long) resume, (long long) ((reading ? position : n) - resume));
         std::fflush(stdout);
         return Flow::next;
     }

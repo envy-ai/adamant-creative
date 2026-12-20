@@ -151,7 +151,9 @@ Flow Request::restore() {
                 slot_tokens = (int64_t) c.ids.size();
                 slot_ck = &c;
             }
-    if (!runtime_.tandem_active) parked = runtime_.conversations->best(ids32, runtime_.req_imgs, want_cvec);
+    const bool background = runtime_.background_id.load() != 0;
+    auto lookup = [&]() -> auto& { return background ? runtime_.background_prefix : *runtime_.conversations; };
+    if (!runtime_.tandem_active) parked = lookup().best(ids32, runtime_.req_imgs, want_cvec);
 
     in_tokens = parked.tokens;   // where the incoming image continues: the RAM tier's match or the disk's
     in_live = parked.live;
@@ -160,7 +162,8 @@ Flow Request::restore() {
     on_disk = !runtime_.tandem_active && !runtime_.background_id.load() && runtime_.disk.enabled() ? runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, want_cvec)
                        : basalt::core::ConversationStore::Match{};
     from_disk = on_disk.tokens > std::max({resume, slot_tokens, parked.tokens});
-    if (!from_disk && parked.tokens > std::max(resume, slot_tokens)) incoming.emplace(runtime_.conversations->take(parked.index));
+    if (!from_disk && parked.tokens > std::max(resume, slot_tokens)) incoming.emplace(lookup().take(parked.index));
+    if (background) lookup().clear();
     // RAM below the guard's floor (another program's peak): shed (after the conversation this request
     // continues is taken out of the cache), then let it come back before the request starts; a STOP ends the
     // wait, and the request then ends as cancelled.  A request that only continues the live conversation by a

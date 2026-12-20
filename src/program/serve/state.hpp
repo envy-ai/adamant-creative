@@ -18,6 +18,7 @@
 #include "basalt/platform/process.hpp"
 #include "basalt/platform/system.hpp"
 #include "basalt/program/conv_cache.hpp"
+#include "basalt/program/background_prefix.hpp"
 #include "basalt/program/grammar/guard.hpp"
 #include "basalt/program/options.hpp"
 #include "basalt/program/ppl_gate.hpp"
@@ -187,7 +188,9 @@ public:
     uint64_t gent_seq{};
     std::atomic<bool> stop_req{};
     std::atomic<uint64_t> interrupt_id{}, cancel_id{}, background_id{};
+    basalt::core::ConversationCache background_prefix{basalt::program::background_prefix::cache_limit, 1};
     struct ParkedRequest {
+        std::vector<ConvCheckpoint>* checkpoints{};
         basalt::core::SavedConversation image;
         std::vector<unsigned char> guard;
         bool discarded{};

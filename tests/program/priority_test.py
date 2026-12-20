@@ -56,18 +56,21 @@ def main():
                     raise AssertionError(f"lost pin on turn {turn}, reused {row[8]}")
                 return first
 
-    prompt = ",".join(str(500 + i % 127) for i in range(args.tokens))
+    prompt = [500 + i % 127 for i in range(args.tokens)]
     sample = f"seed={args.seed} temperature=0.7 top_k=32 penalty_last_n=64 penalty_repeat=1.05 relax=0"
     delays = []
 
-    def background(ticket, interrupt):
-        send(f"BACKGROUND {ticket}\nGEN 128 {sample} {prompt}")
+    def background(ticket, ids, *, interrupt=False, shared=0, count=128):
+        send(f"BACKGROUND {ticket}\nGEN {count} {sample} " + ",".join(map(str, ids)))
+        reused = None
         out = []
         started = time.monotonic()
         last = pauses = replay = 0
         waiting = False
         while True:
             row = read()
+            if row[0] == "RESUME":
+                reused = last = int(row[1])
             if row[0] == "PP":
                 pos = int(row[1])
                 replay += max(last - pos, 0)
@@ -82,9 +85,17 @@ def main():
                 waiting = False
                 send("CONTINUE")
             if row[0] == "DONE":
-                if int(row[1]) != len(out) or int(row[14]) != args.tokens or replay or (interrupt and pauses != 3):
+                if (int(row[1]) != len(out) or int(row[8]) != reused or int(row[14]) != len(ids) - reused
+                        or replay or (interrupt and pauses != 3)):
                     raise AssertionError((row, len(out), replay, pauses))
+                if not 0 <= reused <= shared or (shared and not reused):
+                    raise AssertionError(f"shared {shared}, reused {reused}")
+                if len(ids) == 60589 and ticket in (6, 7) and reused != {6: 53248, 7: 57856}[ticket]:
+                    raise AssertionError(f"unexpected suffix checkpoint {reused}")
+                if shared == len(ids) - 1 and reused != shared:
+                    raise AssertionError("identical prompt did not hit the last prompt row")
                 print(json.dumps(dict(power_w=args.power_w, pauses=pauses, tokens=len(out),
+                                      ticket=ticket, shared=shared, reused=reused, fresh=int(row[14]),
                                       wall_s=time.monotonic()-started, prompt_ms=float(row[3]),
                                       decode_ms=float(row[4]), prompt_progress_regression=replay)))
                 return out
@@ -105,11 +116,41 @@ def main():
         if not {"priority=1", "prefix_pin=1"} <= caps:
             raise RuntimeError("single-session priority and prefix pinning required")
         foreground(0)
-        reference = background(1, False)
+        reference = background(1, prompt)
+        # An unrelated turn evicts the single donor for the cold preemption comparison.
+        background(2, [700]*256, count=1)
         start = time.monotonic()
         control = 1000 * (foreground(1) - start)
-        actual = background(2, True)
+        actual = background(3, prompt, interrupt=True)
         foreground(5)
+        background(4, prompt, shared=len(prompt)-1, count=72)
+        for turn, percent in enumerate((90, 96), 6):
+            foreground(turn)
+            shared = len(prompt)*percent//100
+            prompt[shared:] = [700 + turn]*(len(prompt)-shared)
+            background(turn, prompt, shared=shared, count=72)
+        foreground(8)
+        # Abandon a warm decode while the scene is active. Its staged prompt must be gone.
+        send(f"BACKGROUND 9\nGEN 128 {sample} " + ",".join(map(str, prompt)))
+        seen = 0
+        parked = False
+        while True:
+            row = read()
+            if row[0] == "T":
+                seen += 1
+                if seen == 1:
+                    send("INTERRUPT 9")
+            if row[0] == "PARKED":
+                parked = True
+                foreground(9)
+                send("ABANDON")
+            if row[0] == "DONE":
+                if (not parked or row[5] != "cancel" or int(row[1]) != seen or
+                        int(row[8]) != len(prompt)-1 or int(row[14]) != 1):
+                    raise AssertionError(f"warm cancellation failed {row}")
+                break
+        foreground(10)
+        background(10, prompt, count=1)
         print(json.dumps(dict(power_w=args.power_w, control_ttft_ms=control, priority_ttft_ms=delays,
                               added_ms=[d-control for d in delays], identical=reference == actual)))
         if reference != actual:

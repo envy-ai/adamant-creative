@@ -1,4 +1,5 @@
 #include "basalt/core/conversation_cache.hpp"
+#include "basalt/program/background_prefix.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -22,6 +23,56 @@ SavedConversation image(std::initializer_list<int32_t> ids, bool cvec = true) {
 }
 
 int main() {
+    {
+        namespace prefix = basalt::program::background_prefix;
+        ConversationCache idle(prefix::cache_limit, 1), foreground(size_t{12288} << 20, 3);
+        auto scene = image({1, 2, 3, 4});
+        scene.checkpoints.push_back(image({1, 2}).live);
+        scene.checkpoints.back().pinned = true;
+        check(foreground.put(std::move(scene)), "admit foreground pin");
+        check(foreground.put(image({2, 3})) && foreground.put(image({3, 4})) && foreground.size() == 3,
+              "third ordinary slot coexists with pinned scene");
+        check(foreground.put(image({4, 5})) && foreground.size() == 3 &&
+              !foreground.best(std::vector<int32_t>{2, 3, 4}, {}, true).tokens, "fourth ordinary image evicts oldest unpinned");
+        std::vector<int32_t> prompt(60589, 123);
+        SavedConversation bg;
+        bg.live.ids.assign(prompt.begin(), prompt.end() - 1);
+        constexpr int64_t end = 60588;
+        for (int64_t at = 0; at < end; at += 512) {
+            const auto to = std::min(at + 512, end);
+            if (!prefix::boundary(at, to, end)) continue;
+            check(prefix::make_room(bg.checkpoints, 8, size_t(to)*4), "admit prefix checkpoint");
+            auto& ck = bg.checkpoints.emplace_back();
+            ck.ids.assign(prompt.begin(), prompt.begin() + to);
+        }
+        check(bg.checkpoints.size() == 8 && idle.put(std::move(bg)), "one prefix image with bounded points");
+        check(idle.best(prompt, {}, true).tokens == end, "identical background prompt leaves the final row");
+        check(!idle.best(prompt, {}, false).tokens, "different control vector cannot reuse background");
+        for (const auto& [percent, expected] : {std::pair{90, 53248}, std::pair{96, 57856}}) {
+            auto edited = prompt;
+            std::fill(edited.begin() + prompt.size()*percent/100, edited.end(), 456);
+            const auto match = idle.best(edited, {}, true);
+            check(match.tokens == expected && !match.live, "divergent suffix stops at deepest valid point");
+            edited[expected - 1] = 999;
+            check(idle.best(edited, {}, true).tokens < expected, "one earlier token invalidates a checkpoint");
+            edited[0] = 321;
+            check(!idle.best(edited, {}, true).tokens, "unrelated prefix misses");
+        }
+        check(idle.put(image({9, 8})), "replace the single background branch");
+        check(idle.size() == 1 && !idle.best(prompt, {}, true).tokens, "evicted background no longer hits");
+        idle.clear();
+        const std::vector<int32_t> next{1, 2, 99, 98};
+        check(foreground.size() == 3 && foreground.best(next, {}, true).tokens == 2 && foreground.take(0).pinned(),
+              "foreground pin survives background eviction");
+        check(!prefix::fits(prefix::parking_limit, 1, prefix::parking_limit) &&
+              !prefix::fits(SIZE_MAX, 0, prefix::parking_limit), "parking limit cannot underflow");
+        std::vector<ConversationCheckpoint> cks(2);
+        cks.back().ids = {1, 2};
+        check(prefix::make_room(cks, 2, 1) && cks.size() == 1 && cks.front().ids.size() == 2,
+              "checkpoint pressure retains the later boundary");
+        check(!prefix::make_room(cks, 0, 1) && !prefix::make_room(cks, 2, prefix::checkpoint_limit + 1),
+              "disabled or oversized checkpoints refused");
+    }
     {
         ConversationBuffer bytes;
         const size_t first = ConversationBuffer::segment_bytes + 17;

@@ -22,15 +22,25 @@ Omit `priority` or use `"foreground"` for player actions. Use independent HTTP c
 The same request resumes automatically after queued foreground requests finish. Allow for long pauses and SSE keep-alives.
 Closing the stream cancels the task. A second background task waits. Nonstreaming requests use the same scheduling.
 
-Use one GPU and one Flash-Next session, without batch slots or a peer. Background tasks accept text and start fresh.
+Use one GPU and one Flash-Next session, without batch slots or a peer. Background tasks accept text.
 Keep `strata_prefix` on foreground requests. Their pinned checkpoints and prompt cache remain separate.
 Background work can still change the shared expert placement. Unsupported priorities, engines, image prompts and pin
 requests for background work return HTTP 400 before streaming.
 
+With `--prompt-cache` enabled, the next background request can reuse the last completed background prompt from RAM.
+An identical prompt skips all but its final token. A changed suffix can reuse the deepest checkpoint with matching
+token IDs and steering mode. Up to eight checkpoints sample prefill boundaries, more densely near the end.
+Cancellation or a miss can discard the old entry. Partial work never becomes reusable. Set `--prompt-cache 0` to
+disable prompt caching for both priorities.
+
 The engine checks for foreground work between background prefill parts of at most 512 tokens and at committed decode
-windows. Switching costs include finishing pending transfers and copying live state to and from RAM. The scene and
-background snapshots together, including guard rollback storage, have an 8 GiB limit. The RAM reserve and available
-VRAM can limit them further. When the RAM guard needs space during foreground work, it drops the parked task first.
+windows. Switching finishes pending transfers and copies live state between the single GPU context and RAM.
+The scene, suspended request including guard rollback, and reusable prefix share a 12 GiB ceiling during a switch.
+The prefix may use up to 4 GiB of that, including up to 1 GiB of checkpoints. The ordinary conversation cache has
+its own slot and byte limits. With `--conversation-cache-mib 12288 --conversation-cache-slots 3` the two budgets
+can total 24 GiB, in addition to live checkpoints and other process memory. They allocate on demand.
+Available VRAM and the RAM reserve can reduce capacity. The engine sheds the optional background cache before
+dropping suspended work under continuing RAM pressure.
 A dropped task or failed admission ends the background request with an error. Discard any partial reply.
 A failed device transfer stops the engine. There is no resume after a process restart.
 
