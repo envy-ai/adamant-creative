@@ -1,6 +1,7 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "models/qwen4exp/meta.hpp"
 #include "context.hpp"
+#include "basalt/core/diag.hpp"
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -150,12 +151,16 @@ int model(Context& context) {
     }
     std::vector<std::pair<int32_t, int32_t>> profile;
     bool peer_hot_share = false;   // the profile was reordered for the peer's share of the hot pairs
+    const bool scoped = basalt::core::exp_flag("iq3_profiles") == 1 && !o.expert_profile_save.empty();
+    if (scoped && (!o.serve || chosen_cards.size() != 1 || o.peer_device >= 0 ||
+                   !o.layer_split.empty() || o.expert_profile.empty()))
+        return fatal_start_error("iq3_profiles requires single-device serve with an expert profile");
     if (!o.expert_profile.empty()) {
         int64_t pslots = 0;
         // --expert-profile-save's file from an earlier run of this model: the start places what that run's adaptive
         // tier learned instead of the model's profile (the same format; another model's file is refused by its shape)
         bool learned = false;
-        if (o.serve && !o.expert_profile_save.empty()) {
+        if (!scoped && o.serve && !o.expert_profile_save.empty()) {
             uint64_t bytes = 0;
             std::string perr;
             if (basalt::platform::file_size(o.expert_profile_save, bytes) && bytes > 0) {

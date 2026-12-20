@@ -13,7 +13,7 @@
 namespace basalt::core {
 
 bool read_expert_profile(const FileRange& range, int64_t n_layers, int64_t n_expert,
-                         std::vector<std::pair<int32_t, int32_t>>& ranked, int64_t& slots, std::string& err) {
+                         std::vector<std::pair<int32_t, int32_t>>& ranked, int64_t& slots, std::string& err, bool complete) {
     const std::string& path = range.path;
     std::vector<uint8_t> raw_file;
     std::string rerr;
@@ -42,6 +42,12 @@ bool read_expert_profile(const FileRange& range, int64_t n_layers, int64_t n_exp
         err = "read_expert_profile: the header claims more ranked pairs than slots";
         return false;
     }
+    if (n_ranked > (raw_file.size() - at) / 4 ||
+        (complete && (version != 1 || n_ranked != want || n_ranked != (uint64_t) n_layers * n_expert ||
+                      raw_file.size() - at != (size_t) n_ranked * 8))) {
+        err = "read_expert_profile: invalid ranking size or version";
+        return false;
+    }
     ranked.assign(n_ranked, {0, 0});
     std::vector<uint16_t> raw((size_t) n_ranked * 2);
     if (n_ranked > 0) {
@@ -59,6 +65,14 @@ bool read_expert_profile(const FileRange& range, int64_t n_layers, int64_t n_exp
                           i, l, e);
             err = buf;
             return false;
+        }
+        if (complete) {
+            uint32_t rank;
+            std::memcpy(&rank, raw_file.data() + at + 4 * ((size_t) n_ranked + (size_t) (l * n_expert + e)), 4);
+            if (rank != i) {
+                err = "read_expert_profile: ranking and slot table disagree";
+                return false;
+            }
         }
         ranked[(size_t) i] = {l, e};
     }
