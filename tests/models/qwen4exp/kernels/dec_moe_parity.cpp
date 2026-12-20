@@ -1194,7 +1194,8 @@ int main(int argc, char** argv) {
             // ring's, the glue's and the stage kernel's kinds against a CPU reference, the staged lists and bytes, and
             // the tail against the same window with those experts resident in VRAM (the same bits)
             if (L.bytes % 16 == 0) {
-                const int64_t stride = K::dec_moe_stage_stride((int64_t) L.bytes);
+                // A single-token window shares staging with larger expert formats.
+                const int64_t stride = K::dec_moe_stage_stride((int64_t) L.bytes + (T == 1 ? 4096 : 0));
                 // host copies of the blobs, each 16-byte aligned at a varying offset within its 128-byte line
                 const size_t hstride = ((size_t) L.bytes + 255) / 128 * 128;
                 uint8_t* h_sb = hmap<uint8_t>((size_t) NX * hstride);

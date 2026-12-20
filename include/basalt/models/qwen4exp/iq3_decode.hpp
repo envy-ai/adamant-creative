@@ -26,6 +26,20 @@ struct MissCost {
     }
 };
 
+// Split distinct misses only if overlap can cover the extra copy and grouped launch.
+inline int stage_count(int misses, int slots, uint64_t bytes, double link_gbps, double cpu_us) {
+    if (misses < 2 || slots <= 0 || !bytes || !(link_gbps > 0) || !(cpu_us > 0) ||
+        !std::isfinite(link_gbps) || !std::isfinite(cpu_us)) return 0;
+    const double copy_us = (double) bytes / (1000 * link_gbps);
+    double best = 0.9 * misses * cpu_us;
+    int take = 0;
+    for (int k = 1; k <= std::min(slots, misses - 1); ++k) {
+        const double cost = std::max((misses - k) * cpu_us, 35.0 + k * copy_us);
+        if (cost < best) { take = k; best = cost; }
+    }
+    return take;
+}
+
 using Pools = std::vector<std::vector<int32_t>>;
 inline Pools compatible_layers(const std::vector<uint64_t>& bytes) {
     std::map<uint64_t, std::vector<int32_t>> groups;

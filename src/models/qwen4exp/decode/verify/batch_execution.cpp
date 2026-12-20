@@ -2,6 +2,7 @@
 #include "expert_plan.hpp"
 #include "diagnostics.hpp"
 #include "basalt/core/load_progress.hpp"
+#include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/platform/compiler.hpp"
@@ -129,6 +130,24 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
 bool Verifier::dm_stage_places(std::string& err) {
     DecMoe* d = dm_;
     if (d == nullptr || d->stage_src == nullptr) return true;
+    if (!d->stage_table.empty() && ++d->stage_windows % 64 == 0) {
+        const auto& lay = basalt::kernels::cpu::expert_layout();
+        bool dirty = false;
+        for (size_t l = 0; l < miss_costs.size(); ++l) {
+            for (int m = 2; m <= ss_->k; ++m) {
+                const int k = basalt::models::qwen4exp::iq3::stage_count(
+                    m, d->stage_slots, lay.blob_bytes((int64_t) l), stage_link_gbps, miss_costs[l].us);
+                auto& entry = d->stage_table[l * (kernels::kDmCap + 1) + m];
+                dirty |= k != entry;
+                entry = k;
+            }
+        }
+        if (dirty && cudaMemcpyAsync(d->stage_k, d->stage_table.data(), d->stage_table.size() * sizeof(int32_t),
+                                     cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+            err = "verify: cannot update the staged share";
+            return false;
+        }
+    }
     const uint64_t gen = warm_src_->places_generation();
     if (gen == d->stage_gen) return true;
     const ModelGeometry& g = *g_;

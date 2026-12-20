@@ -88,6 +88,12 @@ struct DecMoe {
     unsigned long long* stage_host = nullptr;
     uint64_t stage_gen = 0;
     int32_t* stage_k = nullptr;
+    std::vector<int32_t> stage_table;
+    int stage_slots = 0;
+    unsigned stage_windows = 0;
+    bool stage_for(bool batch, int tokens) const {
+        return stage_src && (stage_table.empty() ? batch : !batch && tokens == 1);
+    }
     cudaStream_t st_s = nullptr;
     cudaEvent_t st_fork = nullptr, st_join = nullptr;
     int64_t stage_stride = 0;

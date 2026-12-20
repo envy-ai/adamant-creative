@@ -140,6 +140,10 @@ void check_setup() {
 
 void check_pools() {
     using namespace basalt::models::qwen4exp::iq3;
+    check(stage_count(1, 4, 2000000, 25, 200) == 0 && stage_count(4, 4, 2000000, 0, 200) == 0 &&
+          stage_count(4, 4, 2000000, 25, 0) == 0, "no split without overlap or measurements");
+    check(stage_count(4, 4, 2000000, 25, 80) == 2 && stage_count(4, 1, 2000000, 25, 80) == 1 &&
+          stage_count(4, 4, 2000000, 5, 80) == 0, "staging respects available slots and link speed");
     const auto pools = compatible_layers({1024, 2048, 1024});
     std::vector<MissCost> costs(3);
     std::vector<Move> swaps;

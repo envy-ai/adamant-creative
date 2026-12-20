@@ -399,6 +399,7 @@ public:
 
     double ms_wait = 0, ms_pool = 0, ms_host = 0, ms_commit = 0;
     /// Per layer: the pool's time and the CPU entries it computed in the windows since the last reset.
+    double stage_link_gbps = 0;
     std::vector<basalt::models::qwen4exp::iq3::MissCost> miss_costs;
     std::vector<double> ms_pool_layer;
     std::vector<int64_t> cpu_layer;

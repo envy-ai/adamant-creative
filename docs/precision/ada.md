@@ -28,6 +28,10 @@ The following independent experiments require the mixed IQ3 layout, single-seque
 default routing, an enabled CPU pool, speculation off and one identified Ada or Ampere GPU. All default off.
 Build with `-DCMAKE_CUDA_ARCHITECTURES="86;89"` for a binary covering both targets.
 
+- `--exp iq3_stage=1` lets the device planner stage some single-token misses from mapped RAM while
+  the CPU handles the rest. The split uses layer bytes, measured CPU time and the startup link probe.
+  It skips unmerged adapters. Check `dec_moe_parity` with mixed formats, then compare per-window time,
+  staged entries, CPU time and decode PPL/KLD. The extra launches may cost more than the overlap saves.
 - `--exp iq3_pools=1` shares adaptive slots between layers with exactly equal expert byte counts.
   A smoothed CPU time per missed expert weights recent usage. Check slot ownership through prompt loans,
   KV growth and repeated swaps. Compare misses, transfers and decode quality with the per-layer policy.

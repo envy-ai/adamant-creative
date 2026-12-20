@@ -202,24 +202,30 @@ bool Verifier::dm_init(std::string& err) {
         w->logits.assign((size_t) kVerifyMaxT * g.n_expert, 0.0f);
         d->warm = w;
     }
-    // The staged share: on one card, a batch window's layer with enough CPU misses sends some of them to CUDA0, copied
+    // A layer with enough CPU misses sends some of them to the device, copied
     // over PCIe from their RAM copies into staging while the pool reads the rest.  An expert without a mapped RAM copy
-    // is never staged; the addresses are read again before a batch window when the source's places moved (a swap).
+    // is never staged; the addresses are read again before a window when the source's places moved.
     // The count staged for m misses balances the pool's time for the rest against the copy's, both reading host
     // memory at once.
     bool stage = d->pdev < 0 && d->xp.empty() && lb_ == 0 && le_ == g.n_layers && hand_in_ == nullptr &&
                  warm_src_ != nullptr && staging_ != nullptr && warm_src_->pcie_layer(0) && lay.fmt[0].bytes % 16 == 0;
-    for (int64_t l = 1; stage && l < g.n_layers; ++l) stage = lay.fmt[(size_t) l].bytes == lay.fmt[0].bytes;
-    const int64_t blob = (int64_t) lay.fmt[0].bytes, stride = dec_moe_stage_stride(blob);
+    const bool single = stage_link_gbps > 0 && !miss_costs.empty() && !qfn_lora::active();
+    for (int64_t l = 1; stage && l < g.n_layers; ++l)
+        stage = single ? lay.fmt[(size_t) l].bytes % 16 == 0 : lay.fmt[(size_t) l].bytes == lay.fmt[0].bytes;
+    const int64_t blob = single ? (int64_t) lay.max_blob : (int64_t) lay.fmt[0].bytes;
+    const int64_t stride = dec_moe_stage_stride(blob);
     const int stage_slots =
         (int) std::min<int64_t>(kDmStageMax, (int64_t) (kStagingBlobs * (int64_t) lay.max_blob) / stride);
+    if (single)
+        basalt::log::info("basalt verify", "IQ3 single-token staging: %d slots, %.1f GB/s",
+                          stage ? stage_slots : 0, stage_link_gbps);
     if (stage && stage_slots >= 1) {
         // per layer: the pool's experts after its doorbell, the staged ones after the copy, their own launches and
         // the combine's wait for them
         constexpr double kPoolBytesPerUs = 45e3, kLinkBytesPerUs = 18e3, kPoolFixUs = 15.0, kStageFixUs = 35.0;
         const double cpu_us = (double) blob / kPoolBytesPerUs, link_us = (double) blob / kLinkBytesPerUs;
         std::vector<int32_t> kt((size_t) kDmCap + 1, 0);
-        for (int m = 1; m <= kDmCap; ++m) {
+        for (int m = 1; !single && m <= kDmCap; ++m) {
             double best = kPoolFixUs + m * cpu_us;
             for (int k = 1; k <= std::min(m, stage_slots); ++k) {
                 const double t = std::max(kPoolFixUs + (m - k) * cpu_us, kStageFixUs + k * link_us);
@@ -227,6 +233,11 @@ bool Verifier::dm_init(std::string& err) {
             }
         }
         int st_least = 0, st_greatest = 0;   // the copy's blocks go first as the FFN read's leave the SMs
+        if (single) {
+            kt.assign((size_t) g.n_layers * (kDmCap + 1), 0);
+            d->stage_table = kt;
+            d->stage_slots = stage_slots;
+        }
         bool sok = cudaMalloc((void**) &d->stage_src, (size_t) LE * 8) == cudaSuccess &&
                    cudaMemset(d->stage_src, 0, (size_t) LE * 8) == cudaSuccess &&
                    cudaMallocHost((void**) &d->stage_host, (size_t) LE * 8) == cudaSuccess &&

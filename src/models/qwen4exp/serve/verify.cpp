@@ -133,7 +133,8 @@ int QfnRuntime::init_verify() {
     for (const auto& xpe : xpeers)
         if (xpe->valid()) ver.add_peer(xpe.get());
     ver.set_cpu_warm(drive.d.pool, drive.d.src);
-    if (o.iq3_pools) ver.miss_costs.resize((size_t) g.n_layers);
+    if (o.iq3_pools || o.iq3_stage) ver.miss_costs.resize((size_t) g.n_layers);
+    if (o.iq3_stage) ver.stage_link_gbps = o.pcie_probe_gbps;
     if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, std::max({o.spec, o.batch, o.tandem_vector ? 8 : 2}), err) ||
         (mtp_on && !mtp.bind(wt, multi_gpu ? &mtp_head : &native_head, ver.final_R_all(), err))) {
         basalt::log::error("basalt serve", "%s", err.c_str());

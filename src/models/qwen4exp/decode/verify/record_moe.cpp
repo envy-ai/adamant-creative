@@ -141,7 +141,7 @@ bool Verifier::WindowRecorder::post(int64_t l) {
             v_.landed_glue_ = false;
             grouped(P->ptr, P->start, P->counts, P->dst, P->tok, 0, parts_out);
         }
-        if (v_.dm_->stage_src != nullptr && v_.batch_rec_) {   // the staged share, once its copy is in staging
+        if (v_.dm_->stage_for(v_.batch_rec_, n)) {   // the staged share, once its copy is in staging
             cudaStreamWaitEvent(cs, v_.dm_->st_join, 0);
             PdlScope pst(false);
             grouped(P->sptr, P->sstart, P->scounts, P->sdst, P->stok, kPcieGroupRows, parts_out);
