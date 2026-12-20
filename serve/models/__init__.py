@@ -52,6 +52,9 @@ def dialect_for(arch: str | None, tokenizer_pre: str | None = None) -> Dialect:
     if arch == "qwen4exp" and tokenizer_pre == "qwen4":
         from serve.models.qwen4exp import Qwen4
         return Qwen4()
+    if arch == "deepseek41":
+        from serve.models.deepseek41 import DeepSeek41
+        return DeepSeek41()
     if arch == "mistral5":
         from serve.models.mistral5 import Mistral5
         return Mistral5()
