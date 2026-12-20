@@ -17,6 +17,7 @@
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/prefill/peer_share.hpp"
 #include "basalt/platform/mapped_file.hpp"
+#include "models/deepseek41/placement.hpp"
 #include "models/deepseek41/prompt_host.hpp"
 #include "models/deepseek41/tier_policy.hpp"
 
@@ -60,6 +61,8 @@ public:
 
     explicit ExpertTier(const DsModel& model);
     ~ExpertTier();
+    bool read_expert(int layer, int expert, uint8_t* dst) const;
+    void count_routes(int layer, const int32_t* ids, int n) { history_.count(layer, ids, n); }
     ExpertTier(const ExpertTier&) = delete;
     ExpertTier& operator=(const ExpertTier&) = delete;
 
@@ -211,6 +214,8 @@ private:
     bool move_to_peer(int layer, int e, const uint8_t* src);
 
     const DsModel& m_;
+    RoutingHistory history_;
+    SpillCache spill_cache_;
     core::ExpertCache cache_;
     int n_layers_ = 0, n_expert_ = 0;
     int64_t per_layer_ = 0;                 ///< VRAM slots each layer owns in the base arena

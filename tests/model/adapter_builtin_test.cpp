@@ -1,6 +1,7 @@
 // tests/model/adapter_builtin_test.cpp - the program's own registration: the real adapter, once, and its load contract.
 // Linking the models needs the CUDA runtime, so this runs where that is installed; no GPU work.
 #include "basalt/model/adapter.hpp"
+#include "basalt/model/flags.hpp"
 #include "basalt/models/builtin.hpp"
 #include "basalt/program/options.hpp"
 
@@ -20,6 +21,16 @@ int main() {
     check(model::find_adapter("mistral5") != nullptr, "the mistral5 adapter is registered");
     const auto* ds = model::find_adapter("deepseek41");
     check(ds && std::string(ds->pretokenizer().name) == "joyai-llm", "deepseek41 registers its pretokenizer");
+    if (ds) {
+        program::CommonOptions o;
+        int i = 0, code = 0;
+        char flag[] = "--expert-spill-cache", dir[] = "spill";
+        char* argv[] = {flag, dir};
+        model::FlagArgs args(2, argv, i);
+        check(!o.no_expert_learning && o.expert_spill_cache.empty(), "expert learning defaults on and spill copies off");
+        check(ds->parse_flag(flag, args, o, code) && o.expert_spill_cache == dir, "deepseek41 accepts a spill cache");
+        check(ds->parse_flag("--no-expert-learning", args, o, code) && o.no_expert_learning, "deepseek41 learning opt-out");
+    }
     if (const auto* nano = model::find_adapter("mistral5")) {
         for (int slots : {0, 1, 6}) {
             program::CommonOptions o;

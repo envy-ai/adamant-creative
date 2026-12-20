@@ -14,7 +14,6 @@
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
-#include "basalt/platform/file.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/layer_ops.hpp"
@@ -156,6 +155,7 @@ public:
             }
             by[(size_t) hid[(size_t) e]].push_back(e);
         }
+        tier_->count_routes(il, hid.data(), T * K);
         std::vector<int> used;
         for (int e = 0; e < g_.n_expert; ++e)
             if (!by[(size_t) e].empty()) used.push_back(e);
@@ -180,8 +180,7 @@ public:
             const size_t n = std::min<size_t>(kReadThreads, batch.end - batch.first);
             for (size_t j = 0; j < n; ++j) readers.emplace_back([&] {
                 for (size_t i; (i = next.fetch_add(1, std::memory_order_relaxed)) < batch.end;) {
-                    const uint64_t off = m_.pack().experts_range.offset + el.offset + (uint64_t) used[i] * el.blob_bytes;
-                    if (!platform::pread_all(m_.experts_fd(), host_slot(i), L.bytes, off)) read_ok = false;
+                    if (!tier_->read_expert(il, used[i], host_slot(i))) read_ok = false;
                 }
             });
         };
@@ -707,6 +706,7 @@ private:
             }
             by[(size_t) hid[(size_t) e]].push_back(e);
         }
+        tier_->count_routes(il, hid.data(), T * K);
         // the main card's rows first, expert by expert (the second card's experts take none here); the second card's block
         // after them
         const std::vector<uint8_t>& away = on_peer_[(size_t) il];
@@ -820,7 +820,6 @@ private:
 
     void prefetch_loop(int nl) {
         for (int l = 0; l < nl; ++l) {
-            const ExpertLayer& el = m_.pack().experts[(size_t) l];
             const std::vector<int>& list = pf_list_[(size_t) l];
             for (size_t i0 = 0; i0 < list.size();) {
                 const int64_t s0 = pf_base_[(size_t) l] + (int64_t) i0;
@@ -837,8 +836,7 @@ private:
                 std::atomic<size_t> next{i0};
                 auto worker = [&] {
                     for (size_t i; (i = next.fetch_add(1)) < i1;) {
-                        const uint64_t off = m_.pack().experts_range.offset + el.offset + (uint64_t) list[i] * el.blob_bytes;
-                        if (!platform::pread_all(m_.experts_fd(), at(i), el.blob_bytes, off)) ok = false;
+                        if (!tier_->read_expert(l, list[i], at(i))) ok = false;
                     }
                 };
                 std::vector<std::thread> th;

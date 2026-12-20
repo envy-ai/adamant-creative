@@ -698,6 +698,7 @@ public:
             }
         ExpertTier::Lookup lk;
         if (!tier_->lookup(il, uniq, nu, lk, err)) return false;
+        tier_->count_routes(il, h_ids_, T * K);
         const int n_fetched = tier_->fetch(il, lk);
         // the CPU's share starts first: it takes longest, and the pool's workers run it while the cards' shares launch
         bool cpu = false;
@@ -807,6 +808,7 @@ public:
         else cudaStreamSynchronize(st);
         ExpertTier::Lookup lk;
         if (!tier_->lookup(il, h_ids_, K, lk, err)) return false;
+        tier_->count_routes(il, h_ids_, K);
         const int n_fetched = tier_->fetch(il, lk);
         // the CPU's share starts first: it takes longest, and the pool's workers run it while the cards' shares launch
         bool cpu = false;

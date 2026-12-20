@@ -48,6 +48,7 @@ ExpertTier::~ExpertTier() {
         cv_.notify_all();
         worker_.join();
     }
+    history_.save(true);
     report("final");
     flush_queue();
     if (peer_ && !peer_moves_.empty()) {
@@ -89,6 +90,8 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, std::string& err) {
         return (int) std::min<uint64_t>(room > left_free ? (room - left_free) / one_each : 0, (uint64_t) n_expert_);
     };
     if (!load_rank(err)) return false;
+    if (m_.tiers().learn_experts)
+        history_.open(m_.path() + ".heat", m_.pack().file.find("experts")->sha256, n_layers_, n_expert_, g.n_used, rank_);
     const uint64_t asked_free = (uint64_t) m_.tiers().vram_reserve_mib << 20;
     int copies = slots_in(free_b, reserve.copies + asked_free);
     int main_homes = slots_in(free_b, reserve.homes + asked_free);
@@ -217,6 +220,19 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, std::string& err) {
     const int workers = m_.tiers().pool_workers > 0 ? m_.tiers().pool_workers : (int) kernels::cpu::physical_cores(true).size();
     pool_ = std::make_unique<kernels::cpu::ExpertPool>(workers, m_.tiers().pool_affinity_given ? m_.tiers().pool_affinity : kernels::cpu::PoolAffinity::All);
 
+    if (homes_.file > 0 && !m_.tiers().expert_spill_cache.empty()) {
+        std::vector<SpillCache::Blob> blobs((size_t) n_layers_ * n_expert_);
+        for (int l = 0; l < n_layers_; ++l) {
+            const auto& el = m_.pack().experts[(size_t) l];
+            for (int r = 0; r < n_expert_; ++r) {
+                const int e = ranked(l, r);
+                blobs[(size_t) l * n_expert_ + e] = {el.offset + e * el.blob_bytes, el.blob_bytes,
+                                                     r >= n_expert_ - homes_.file};
+            }
+        }
+        spill_cache_.open(m_.tiers().expert_spill_cache, m_.pack().file.find("experts")->sha256,
+                          m_.experts_fd(), m_.pack().experts_range.offset, blobs);
+    }
     if (!load_ram(err)) return false;
     if (homes_.main == 0) seed_copies(per_layer_);
     promoted_ = 0;
@@ -488,7 +504,7 @@ bool ExpertTier::load_rank(std::string& err) {
     }
     std::vector<std::pair<int32_t, int32_t>> pairs;
     int64_t slots = 0;
-    if (!core::read_expert_profile(core::FileRange{path, 0, bytes}, n_layers_, n_expert_, pairs, slots, err)) return false;
+    if (!core::read_expert_profile(core::FileRange{path, 0, bytes}, n_layers_, n_expert_, pairs, slots, err, true)) return false;
     if (pairs.size() != (size_t) n_layers_ * n_expert_) {
         err = "the expert profile " + path + " does not rank every expert";
         return false;
@@ -523,7 +539,15 @@ const uint8_t* ExpertTier::blob_of(int layer, int e) const {
     const ExpertLayer& el = m_.pack().experts[(size_t) layer];
     const int32_t r = ram_idx_[(size_t) layer * n_expert_ + e];
     if (r >= 0) return ram_[(size_t) layer] + (size_t) r * el.blob_bytes;
+    if (const auto* cached = spill_cache_.get((size_t) layer * n_expert_ + e)) return cached->data();
     return file_.data() + m_.pack().experts_range.offset + el.offset + (uint64_t) e * el.blob_bytes;
+}
+
+bool ExpertTier::read_expert(int layer, int expert, uint8_t* dst) const {
+    const auto& el = m_.pack().experts[(size_t) layer];
+    const uint64_t offset = el.offset + (uint64_t) expert * el.blob_bytes;
+    if (spill_cache_.read((size_t) layer * n_expert_ + expert, offset, dst)) return true;
+    return platform::pread_all(m_.experts_fd(), dst, el.blob_bytes, m_.pack().experts_range.offset + offset);
 }
 
 const uint8_t* ExpertTier::slot_ptr(int32_t slot) const {
@@ -561,6 +585,7 @@ void ExpertTier::drain() {
 }
 
 void ExpertTier::settle() {
+    history_.save(false);
     // Give demand reads the full storage bandwidth once a request arrives.
     preread_quit_.store(true, std::memory_order_relaxed);
     flush_queue();
@@ -587,8 +612,7 @@ void ExpertTier::swap_worker() {
         lk.unlock();
         const ExpertLayer& el = m_.pack().experts[(size_t) sw.layer];
         uint8_t* dst = ram_[(size_t) sw.layer] + (size_t) sw.place * el.blob_bytes;
-        const bool ok = platform::pread_all(m_.experts_fd(), dst, el.blob_bytes,
-                                            m_.pack().experts_range.offset + el.offset + (uint64_t) sw.expert * el.blob_bytes);
+        const bool ok = read_expert(sw.layer, sw.expert, dst);
         lk.lock();
         if (!ok) jobs_[next].expert = -1;
         ++next;
@@ -605,8 +629,11 @@ void ExpertTier::preread() {
             const ExpertLayer& el = m_.pack().experts[(size_t) l];
             if (left < el.blob_bytes) return;
             left -= el.blob_bytes;
-            platform::advise_willneed(m_.experts_fd(), m_.pack().experts_range.offset + el.offset + (uint64_t) ranked(l, r) * el.blob_bytes,
-                                      el.blob_bytes);
+            const int e = ranked(l, r);
+            if (const auto* cached = spill_cache_.get((size_t) l * n_expert_ + e))
+                cached->prefetch(0, el.blob_bytes);
+            else
+                platform::advise_willneed(m_.experts_fd(), m_.pack().experts_range.offset + el.offset + e * el.blob_bytes, el.blob_bytes);
         }
     }
 }

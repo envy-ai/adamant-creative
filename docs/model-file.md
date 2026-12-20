@@ -50,6 +50,22 @@ build-iq3-main/bin/basalt serve MODEL.basalt --gpu 0 --max-context 131072 --kv f
 The context setting is a capacity. The engine reads Engram rows directly from storage and sizes the
 expert tiers at startup. Experts that do not fit stay in the file. See [precision](precision/ada.md#deepseek-v41-flash).
 
+### DeepSeek expert placement
+
+Adamant counts actual expert selections during prefill and decode. It stores aggregate counts in
+`MODEL.basalt.heat` beside the model on clean shutdown and at the next prefill after ten minutes of changes.
+The file contains no tokens or prompt text. On the next start, each layer with at least 1,024 routed tokens
+uses its most frequently selected experts first for GPU placement, then RAM. Ties keep the shipped order.
+`--no-expert-learning`, an explicit `--expert-profile` or frozen placement skips reading and writing counts.
+A read-only model directory can prevent saving.
+
+`--expert-spill-cache DIR` copies the experts left on disk at startup to a persistent directory on a faster
+drive. The first load builds the cache. Subsequent loads reuse files under the expert section's SHA-256,
+remove copies now assigned to memory and fill missing entries while leaving 1 GiB free. Uncached experts
+come from the pack. The pack is still required for normal loading and Engram reads. Use a private directory
+and keep its contents unmodified. A new ranking can add startup time while the cache copies newly spilled
+experts. Delete the model's cache directory while idle to rebuild it.
+
 ## Flash-Next NVFP4 pack
 
 The official file is NVIDIA's checkpoint ([nvidia/Qwen3.8-Flash-Next-NVFP4](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4),

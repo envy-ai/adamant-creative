@@ -188,7 +188,7 @@ target_link_libraries(model_qwen4exp PUBLIC model tokenizer serve_shared model_q
 add_library(models STATIC src/models/builtin.cpp)
 add_library(model_deepseek41 STATIC src/models/deepseek41/adapter.cpp src/models/deepseek41/tokenizer/pretok_joyai.cpp src/models/deepseek41/pack.cpp
   src/models/deepseek41/model.cpp src/models/deepseek41/session.cpp src/models/deepseek41/layer_ops.cpp
-  src/models/deepseek41/elastic.cpp src/models/deepseek41/ops_kernels.cpp src/models/deepseek41/tier.cpp src/models/deepseek41/prompt_host.cpp src/models/deepseek41/ops.cu
+  src/models/deepseek41/elastic.cpp src/models/deepseek41/ops_kernels.cpp src/models/deepseek41/tier.cpp src/models/deepseek41/placement.cpp src/models/deepseek41/prompt_host.cpp src/models/deepseek41/ops.cu
   src/models/deepseek41/prefill.cpp src/models/deepseek41/prefill_ffn.cpp src/models/deepseek41/prefill_ffn.cu src/models/deepseek41/attn_batch.cpp src/models/deepseek41/attn_dense.cu
   src/models/deepseek41/dspark.cpp src/models/deepseek41/dspark_kernels.cu)
 target_include_directories(model_deepseek41 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
@@ -216,6 +216,10 @@ if(BUILD_TESTING)
   target_include_directories(ds41_engram_rows_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
   basalt_embed_manifest(ds41_engram_rows_test)
   basalt_cpu_test(NAME ds41_engram_rows_test COMMAND ds41_engram_rows_test)
+  add_executable(ds41_placement_test src/models/deepseek41/placement_test.cpp)
+  target_link_libraries(ds41_placement_test PRIVATE model_deepseek41)
+  basalt_embed_manifest(ds41_placement_test)
+  basalt_cpu_test(NAME ds41_placement_test COMMAND ds41_placement_test)
   # the DeepSeek expert tiers' admission and placement rules on synthetic id streams (no GPU)
   add_executable(tier_policy_test src/models/deepseek41/tier_policy_test.cpp)
   target_include_directories(tier_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

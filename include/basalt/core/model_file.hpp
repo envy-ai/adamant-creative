@@ -85,6 +85,7 @@ public:
         std::string name;
         uint64_t offset = 0;
         uint64_t bytes = 0;
+        std::string sha256;  ///< hex digest from the section table
     };
 
     /// Opens `path`: checks the magic, the version, the size and every section's bounds, and reads the table.

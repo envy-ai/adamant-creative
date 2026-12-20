@@ -40,6 +40,20 @@ build-iq3-main/bin/basalt serve MODEL.basalt --gpu 0 --max-context 131072 --kv f
 上下文设置指定容量。引擎直接从存储设备读取 Engram 行，并在启动时确定各层级的专家容量。
 放不下的专家留在文件中。参见[精度说明](precision/ada.md#deepseek-v41-flash)。
 
+### DeepSeek 专家放置
+
+Adamant 统计预填充与解码期间专家实际被选中的次数。正常退出时，以及计数发生变化且距上次保存满十分钟后的
+下一次预填充时，累计计数会写入模型旁的 `MODEL.basalt.heat`。文件中没有词元或提示文本。
+下次启动时，每个累计路由至少 1,024 个词元的层按选中次数从高到低先分配 GPU，再分配内存。
+次数相同则保持随附配置的顺序。使用 `--no-expert-learning`、显式指定 `--expert-profile` 或冻结放置时，
+不读取也不写入计数。模型目录只读时可能无法保存。
+
+`--expert-spill-cache DIR` 将启动时留在磁盘上的专家复制到更快驱动器的持久目录中。
+首次加载会构建缓存。后续加载按专家区段的 SHA-256 复用文件，移除已分配到内存或显存的副本，
+并在保留 1 GiB 空间的情况下补齐缺失条目。未缓存的专家从模型包读取。正常加载及读取 Engram 仍需模型包。
+请使用私有目录，不要修改其中的内容。排序变化后，复制新分配到磁盘的专家可能会增加启动时间。
+可在引擎空闲且未加载模型时删除该模型的缓存目录以便重建。
+
 ## Flash-Next NVFP4 pack
 
 官方文件是 NVIDIA 的 checkpoint（[nvidia/Qwen3.8-Flash-Next-NVFP4](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4)，修订 `fc694b54`），稠密投影为 Q6_K。转换器直接读取 safetensors：专家逐位搬移，稠密 tensor 从 BF16 量化一次。

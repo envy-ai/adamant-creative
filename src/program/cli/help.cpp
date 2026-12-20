@@ -21,6 +21,8 @@ void usage() {
                  "                       --expert-profile, else data/profiles\n"
                  "  --expert-profile P   the expert profile to place at start (the format of data/profiles)\n"
                  "                       instead of the engine's own for the model\n"
+                 "  --no-expert-learning DeepSeek 4.1: skip loading and saving per-expert routing counts\n"
+                 "  --expert-spill-cache DIR  DeepSeek 4.1: persist file-backed expert weights in DIR\n"
                  "  --tokens LIST        the prompt as comma-separated token IDS (required)\n"
                  "  --tokens-file PATH   pretokenized prompt, commas or whitespace (alternative to --tokens)\n"
                  "  --ple-gguf FILE     read the n-gram table from this GGUF instead of the model file\n"

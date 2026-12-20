@@ -204,3 +204,14 @@ With automatic placement on the same RTX 4090 at 360 W, the RAM tier grew from 2
 per layer and the file tier fell from 64 to 57. In one development run per build, `basalt-bench -p 512,1536,4096`
 read 507, 1,470 and 3,878 tokens in order. Prefill times fell from 20.29 to 8.66 s on the first request,
 15.70 to 6.02 s on the second and 21.85 to 13.50 s on the third. The benchmark varies four prefix tokens.
+
+The optional spill cache copies expert blobs byte for byte. Learned placement counts routed rows,
+including repeated expert IDs across a verification window, without modifying router decisions.
+Loading the counts can change which device computes a product and therefore the rounding. Use
+`--no-expert-learning` to isolate this effect in comparisons. See [expert placement](../model-file.md#deepseek-expert-placement).
+
+In a development check on an RTX 4090 at 360 W with UD-IQ2_XXS, Q8_0 Engram and 131,072 context,
+direct reads into staging and copies from mapped cache files produced identical greedy outputs across
+eight requests (278 generated tokens). Both used the shipped order with 27 GPU, 246 RAM and 111 file
+experts per layer. The counters recorded all 17,112 selections per layer. This checks collection and
+cache reads. The effect of learned placement on new prompts remains unmeasured.
