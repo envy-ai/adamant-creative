@@ -37,7 +37,7 @@ These observations motivate experiments. They cannot predict the improvement fro
 
 ## Experiment order
 
-1. **Measure and verify cache placement.** Use the LoRA branch for adapters and a same-build base control.
+1. **Measure and verify cache placement.** Use the same build for adapters and a base control.
    Compare fixed placement with the re-enabled adaptive tier. The historical commands explicitly disabled both
    adaptation flags. Omit those overrides in the adaptive arm. Check expert IDs, resident tables and adapter corrections
    through swaps, prompt loans and KV shrink/regrowth. Check Basalt `edbfb9420` for missing slot restoration.
@@ -59,7 +59,21 @@ These observations motivate experiments. They cannot predict the improvement fro
 5. **Optimize one-token CPU kernels.** Profile AVX2 IQ2_S and IQ3_XXS gate/up and IQ4_NL down first.
    Benchmark the Q8_K activation packer from Basalt `555adadbe` separately. Preserve signed-maximum ties, rounding,
    block sums and the existing ISA checks. Compare single-token and multi-token rows separately. Defer wider tiles
-   from `b083f6bda` unless the measured workload uses them. Revisit PCIe balancing only if traces show eligible transfers.
+   from `b083f6bda` unless the measured workload uses them. Record eligible transfers separately from cache hits.
+
+## Follow-up comparisons
+
+Use the [placement experiments](../precision/ada.md#flash-next-placement) independently before combining them.
+
+1. Start with `iq3_pools`. Count moves across layers, verify slot bytes and residency after each loan, and compare
+   equal output lengths with defaults. Replay the same workload with `iq3_profiles` on a separate writable prefix.
+   Restart with the same adapter, then change adapter or scale and verify isolation.
+2. Add `iq3_stage` separately. Compare one-token windows with and without staging. Record actual staged entries,
+   CPU misses and latency after calibration, including windows that transfer nothing. Repeat with both options.
+3. Use `iq3_exact` on repeated prompts with the periodic interval set to the full prefix. Check one cached prefix
+   and one fresh token on replay. Compare the first read, suffix edits and a different explicit pin.
+4. For [Mistral 5](../precision/mistral5.md), cross adaptive placement with both chunk sizes and record live slots,
+   prompt and decode timing, cache hits, greedy replay and quality. Keep vision headroom in the memory budget.
 
 ## Acceptance
 
