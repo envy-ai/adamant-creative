@@ -151,7 +151,10 @@ int model(Context& context) {
     }
     std::vector<std::pair<int32_t, int32_t>> profile;
     bool peer_hot_share = false;   // the profile was reordered for the peer's share of the hot pairs
-    const bool scoped = basalt::core::exp_flag("iq3_profiles") == 1 && !o.expert_profile_save.empty();
+    const bool profiles = basalt::core::exp_flag("iq3_profiles") == 1;
+    if (profiles && o.expert_profile_save.empty() && !o.profile_adapter.empty())
+        o.expert_profile_save = o.profile_adapter + ".learned";
+    const bool scoped = profiles && !o.expert_profile_save.empty();
     if (scoped && (!o.serve || chosen_cards.size() != 1 || o.peer_device >= 0 ||
                    !o.layer_split.empty() || o.expert_profile.empty()))
         return fatal_start_error("iq3_profiles requires single-device serve with an expert profile");

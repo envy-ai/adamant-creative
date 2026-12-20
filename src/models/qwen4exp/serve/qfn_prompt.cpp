@@ -1,6 +1,7 @@
 // src/models/qwen4exp/serve/qfn_prompt.cpp - how Flash-Next reads a prompt's parts: sampling setup, windows, loans, the split.
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_request.hpp"
+#include "basalt/models/qwen4exp/iq3_tuning.hpp"
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -67,6 +68,12 @@ void QfnRequest::limit_parts() {
         } else if (turn_at - std::max(read_from, root_at) < runtime_.o.prompt_cache_root) {
             turn_at = -1;
         }
+    }
+    if (!in_slot && !runtime_.multi_gpu && runtime_.o.prompt_cache > 0 && read_from == 0 &&
+        iq3::exact_prefix(n, runtime_.o.prompt_cache_every, resume, req_pin) &&
+        basalt::core::exp_flag("iq3_exact") == 1) {
+        root_at = -1;
+        turn_at = n - 1;
     }
     // the parts after the first read their n-gram rows from memory: once the first part has its own, the rest
     // are read into the row cache beside it

@@ -26,6 +26,9 @@ void check(bool ok, const char* what) {
 
 void check_setup() {
     using namespace basalt::models::qwen4exp::iq3;
+    check(exact_prefix(81530, 81529, 0, 0) && exact_prefix(81530, 81529, 0, 81529), "exact generation prefix");
+    check(!exact_prefix(1, 0, 0, 0) && !exact_prefix(81530, 81529, 0, 2675) &&
+          !exact_prefix(81530, 81529, 20, 0) && !exact_prefix(81530, 4096, 0, 0), "preserve other prompt cuts");
     Setup s;
     s.cpu = {"AMD Ryzen 9 5950X 16-Core Processor", 25, 33, 32, {32768, 32768},
              {{30, 28, 26, 24, 22, 20, 18, 16}, {14, 12, 10, 8, 6, 4, 2, 0}}};

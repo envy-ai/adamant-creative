@@ -90,6 +90,11 @@ inline std::vector<std::vector<int>> worker_masks(const Setup& s, int workers, b
     return masks;
 }
 
+// A periodic cut requested at the exact generation prefix can replace automatic chat cuts.
+inline bool exact_prefix(int64_t n, int64_t interval, int64_t resume, int64_t pin) {
+    return n > 1 && interval == n - 1 && resume == 0 && (pin == 0 || pin == n - 1);
+}
+
 struct Prompt {
     double requested = 0, link_gbps = 0;
     bool merged = false, automatic = false;

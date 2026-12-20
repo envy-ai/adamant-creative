@@ -16,7 +16,13 @@ run decode PPL/KLD with adaptive placement and prompt loans. These checks are pe
 The single-device server accepts `--exp iq3_profiles=1` with `--expert-profile-save PATH`. It appends a
 suffix derived from the pack header, adapter contents, scale, merge mode and startup cache byte budget.
 The ranking must agree with its inverse table. A missing or invalid ranking leaves the starting profile in place.
-Use a separate writable path. With adaptive swaps disabled a saved ranking can still be read.
+For an active LoRA, omitting the save path uses the adapter filename plus `.learned` as the prefix.
+Use an explicit writable prefix for read-only model directories. With adaptive swaps disabled a saved ranking can still be read.
+
+For repeated identical prompts, `--exp iq3_exact=1` replaces automatic root and turn cuts on a cold,
+single-device, unbatched read when the periodic checkpoint interval equals the prompt length minus one.
+Other explicit pins keep their cuts. This trades reuse across different chats for fewer prompt passes.
+Check first-read timing, one fresh token on repeats and greedy parity. Chunk boundaries can affect rounding.
 
 The following independent experiments require the mixed IQ3 layout, single-sequence text serving, int8 KV,
 default routing, an enabled CPU pool, speculation off and one identified Ada or Ampere GPU. All default off.
