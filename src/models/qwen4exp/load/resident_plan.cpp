@@ -66,10 +66,7 @@ int resident_plan(Context& context) {
     // copies are the limit (lending more only streams more through them).
     auto lend_pct_for_share = [] { return basalt::prefill::Prefill::pinned_share() >= 0.9 ? (int64_t) 90 : (int64_t) 85; };
     int64_t auto_lend_pct = lend_pct_for_share();
-    // The largest chunk --prefill auto may pick: the operator's ceiling (--prefill auto:N) and never past the context,
-    // but never below 8192.  A bare `auto` is cut back once the RAM complement is built (below) to what the lend can
-    // fund, and again to the fewest-equal-chunks cap when a prompt is read; without the resident RAM mode there is no
-    // complement to size it from, so it stays at 8192.
+    // The auto ceiling bounds both host staging and the KV-aware prompt loan.
     const int64_t kMaxAutoChunk = basalt::kernels::cpu::expert_layout().max_blob > (3u << 19) ? 32768 : 16384;
     int64_t auto_ceiling = std::max<int64_t>(8192, std::min<int64_t>(o.prefill_auto_max, o.max_context));
     const bool l3 = basalt::core::exp_flag("iq3_l3") == 1;
@@ -320,9 +317,12 @@ int resident_plan(Context& context) {
                 if (!placed) pool_store.emplace(plan.pool_workers, affinity, yield);
             }
         }
-        if (experiment)
-            basalt::log::info("basalt generate", "IQ3 setup %s, L3 %d, yield %d, auto ceiling %lld",
-                              reason ? reason : "matched", (int) placed, (int) yield, (long long) auto_ceiling);
+        if (experiment) {
+            const char* placement = !l3 || reason ? "off" : placed ? "on" :
+                o.pool_workers_given || o.pool_affinity_given ? "overridden" : "unavailable";
+            basalt::log::info("basalt generate", "IQ3 setup %s, L3 %s, yield %d, auto ceiling %lld",
+                              reason ? reason : "matched", placement, (int) yield, (long long) auto_ceiling);
+        }
         auto& pool = *pool_store;
         if (pool.is_hybrid() && pool.affinity() != cpu::PoolAffinity::All) {
             const char* aff_str = pool.affinity() == cpu::PoolAffinity::PCores ? "p-cores" : "auto";
