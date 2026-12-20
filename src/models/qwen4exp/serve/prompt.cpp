@@ -70,33 +70,33 @@ bool QfnRequest::refill_issue(PfPart& p, std::string& e) {
     for (const auto& [i, slot] : p.lent) {   // queued, one wait
         const uint8_t* b = runtime_.srcp->blob(i / runtime_.g.n_expert, i % runtime_.g.n_expert);
         const int64_t nb = (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(i / runtime_.g.n_expert);
-        if (b == nullptr || !(p.cache->fill_slot_queued(slot, b, e, nb)))
+        if (b == nullptr || !p.cache->fill_slot_queued(slot, b, e, nb)) {
+            if (!b) e = "prompt refill: missing expert backing";
+            std::string drain;
+            (void) p.cache->sync_queued(drain);
             return false;
+        }
     }
     return true;
 }
 
-bool QfnRequest::refill_wait(PfPart& p, std::string& e) {
-    const basalt::core::OnDevice on(p.dev);
-    if (!p.cache->sync_queued(e)) return false;
+void QfnRequest::refill_publish(PfPart& p) {
     for (const auto& [i, slot] : p.lent) runtime_.host_res[(size_t) i] = slot;
     p.sp->set_lent({});
     p.lent.clear();
     p.lent_chunk = 0;
-    return true;
 }
 
 bool QfnRequest::refill_one(PfPart& p, std::string& e) {
     if (p.lent.empty()) return true;
-    if (ov_copied) {
-        for (const auto& [i, slot] : p.lent) runtime_.host_res[(size_t) i] = slot;
-        p.sp->set_lent({});
-        p.lent.clear();
-        p.lent_chunk = 0;
-        ov_copied = false;
-        return true;
+    if (!ov_copied) {
+        if (!refill_issue(p, e)) return false;
+        const basalt::core::OnDevice on(p.dev);
+        if (!p.cache->sync_queued(e)) return false;
     }
-    return refill_issue(p, e) && refill_wait(p, e);
+    refill_publish(p);
+    ov_copied = false;
+    return true;
 }
 
 // with several stages every stage's copies go out first (each card on its own link), then each is waited
@@ -106,10 +106,21 @@ bool QfnRequest::refill(std::string& e) {
     for (PfPart& p : runtime_.pf_parts)
         if (!p.lent.empty()) ++n_parts;
     if (n_parts > 1) {
-        for (PfPart& p : runtime_.pf_parts)
-            if (!p.lent.empty() && !refill_issue(p, e)) return false;
-        for (PfPart& p : runtime_.pf_parts)
-            if (!p.lent.empty() && !refill_wait(p, e)) return false;
+        std::vector<PfPart*> issued;
+        bool ok = true;
+        for (PfPart& p : runtime_.pf_parts) {
+            if (p.lent.empty()) continue;
+            if (!refill_issue(p, e)) { ok = false; break; }
+            issued.push_back(&p);
+        }
+        // Drain every stage before making any restored slot visible.
+        for (PfPart* p : issued) {
+            const basalt::core::OnDevice on(p->dev);
+            std::string drain;
+            if (!p->cache->sync_queued(ok ? e : drain)) ok = false;
+        }
+        if (!ok) return false;
+        for (PfPart* p : issued) refill_publish(*p);
     } else {
         for (PfPart& p : runtime_.pf_parts)
             if (!p.lent.empty() && !refill_one(p, e)) return false;
@@ -311,7 +322,7 @@ int QfnRuntime::init_prompt() {
                 return 0;
             }
             // the largest chunk on the 256-token grid that `only` - or, with null, every stage - can lend, under
-            // the operator's ceiling (auto_ceiling keeps a bare `auto` at 8192)
+            // Honor the resolved ceiling while fitting the live slots.
             return engine_local::biggest_chunk(auto_ceiling, [&](int64_t t) -> bool { return fits(t, true, only); });
         };
         const int64_t chunk = scan(nullptr);
