@@ -1,5 +1,7 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
+#include "basalt/models/qwen4exp/profile_scope.hpp"
+#include "basalt/core/diag.hpp"
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -238,6 +240,34 @@ int cache_size(Context& context) {
         uint64_t used = 0;
         size_t free_room = free_b > ((size_t) o.vram_reserve_mib << 20) ? free_b - ((size_t) o.vram_reserve_mib << 20) : 0;
         const uint64_t cap = std::min<uint64_t>(budget, (uint64_t) free_room);
+        // Resolve the byte budget before the ranking determines variable-sized slots.
+        if (basalt::core::exp_flag("iq3_profiles") == 1 && !o.expert_profile_save.empty()) {
+            uint64_t pack = 0, adapter = 0;
+            if (!profile_digest(o.model, true, pack) ||
+                (!o.profile_adapter.empty() && !profile_digest(o.profile_adapter, false, adapter)))
+                return fatal_start_error("iq3_profiles: cannot identify model or adapter");
+            const std::string file = o.expert_profile_save +
+                profile_suffix(pack, adapter, o.profile_scale, o.profile_merged, cap);
+            if (file == o.expert_profile) return fatal_start_error("iq3_profiles: output matches starting profile");
+            o.expert_profile_save = file;
+            uint64_t bytes = 0;
+            if (basalt::platform::file_size(file, bytes)) {
+                std::vector<std::pair<int32_t, int32_t>> learned;
+                int64_t count = 0;
+                std::string reason;
+                if (basalt::core::read_expert_profile(basalt::core::FileRange(file), g.n_layers, g.n_expert,
+                                                       learned, count, reason, true)) {
+                    profile.swap(learned);
+                    *context.profile_loaded = profile;
+                    o.expert_profile = file;
+                } else {
+                    basalt::log::warn("basalt generate", "invalid learned ranking %s, using %s",
+                                      file.c_str(), o.expert_profile.c_str());
+                }
+            }
+            basalt::log::info("basalt generate", "expert profile start %s, save %s",
+                              o.expert_profile.c_str(), file.c_str());
+        }
         for (const auto& pr : profile) {
             const uint64_t b = (lay.blob_bytes(pr.first) + 255) / 256 * 256;
             if (used + b > cap) break;
@@ -246,6 +276,7 @@ int cache_size(Context& context) {
         }
         o.expert_cache = (int) sized_slots.size();
     }
+    if (basalt::core::exp_flag("iq3_profiles") == 1 && sized_slots.empty()) o.expert_profile_save.clear();
     // --vram-elastic: the cache in physical segments (the VRAM command resizes it between requests).  One GPU, serve
     // mode: anything else keeps the one cudaMalloc, said once.
     if (o.vram_elastic) {

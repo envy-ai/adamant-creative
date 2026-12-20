@@ -3,6 +3,7 @@
 // read back by read_expert_profile.  CPU only: no device is touched.
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/models/qwen4exp/placement.hpp"
+#include "basalt/models/qwen4exp/profile_scope.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -42,6 +43,11 @@ int main() {
     heat[0] = 3.0;
     const std::vector<Pair> prior = {{2, 0}, {1, 3}, {0, 1}};   // a profile that ranks three pairs
     const std::vector<Pair> r = basalt::core::rank_learned_profile(L, E, resident, heat, prior);
+    using namespace basalt::models::qwen4exp;
+    const auto key = profile_suffix(1, 2, 1.f, false, 4);
+    check(key != profile_suffix(2, 2, 1.f, false, 4) && key != profile_suffix(1, 3, 1.f, false, 4) &&
+          key != profile_suffix(1, 2, 0.5f, false, 4) && key != profile_suffix(1, 2, 1.f, true, 4) &&
+          key != profile_suffix(1, 2, 1.f, false, 5), "profile identity");
     check(r.size() == 12, "every pair is ranked");
     const std::vector<Pair> head = {{1, 1}, {0, 2}, {2, 3}, {0, 0}, {2, 0}, {1, 3}, {0, 1}, {0, 3}};
     for (size_t i = 0; i < head.size() && i < r.size(); ++i)
@@ -57,6 +63,17 @@ int main() {
     std::string err;
     check(basalt::core::write_expert_profile(path, L, E, r, err), "written");
     check(!std::filesystem::exists(path + ".tmp"), "no temporary file left");
+    const std::string invalid = (dir / "invalid.bin").string();
+    auto corrupt = r;
+    corrupt.back() = corrupt.front();
+    std::vector<Pair> output;
+    int64_t count = 0;
+    check(basalt::core::write_expert_profile(invalid, L, E, corrupt, err) &&
+          !basalt::core::read_expert_profile(basalt::core::FileRange(invalid), L, E, output, count, err, true),
+          "duplicate expert rejected");
+    check(basalt::core::read_expert_profile(basalt::core::FileRange(path), L, E, output, count, err, true) &&
+          output == r, "complete ranking accepted");
+    std::filesystem::remove(invalid);
     // the profile format's bytes for the same ranking
     std::vector<uint8_t> want;
     auto u32 = [&](uint32_t v) { for (int b = 0; b < 4; ++b) want.push_back((uint8_t) (v >> (8 * b))); };

@@ -75,6 +75,9 @@ struct Options : CommonOptions {
     /// then the routing counted since the start; the format of data/profiles); on QUIT and every
     /// `expert_profile_save_min` minutes between requests.  Empty (the default): nothing is counted or written.
     std::string expert_profile_save;
+    std::string profile_adapter;
+    float profile_scale = 0;
+    bool profile_merged = false;
     double expert_profile_save_min = 10.0;
     /// Capture each layer as THREE graphs and time them from outside the capture, which is the only
     /// valid way to get a per-stage table on the real graph.  Prints and exits; it is a measurement, not a run.
