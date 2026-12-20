@@ -22,6 +22,7 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace basalt::core { class PeerExperts; }
@@ -78,6 +79,7 @@ public:
     int64_t chunk() const;
     /// The next runs read their first chunk with at most `tokens` tokens (0: every chunk is `chunk()` long), so the
     /// rows it waits for before layer 1 are few; the chunks after it are `chunk()` long.
+    void set_lent(std::span<const std::pair<int32_t, int32_t>> lent);
     void set_head_chunk(int64_t tokens) { head_chunk_ = tokens; }
     /// Points the prompt path at another session's state (a view of `ss` with a batch slot's state fields) for the
     /// next runs; the buffers and the layer range stay.

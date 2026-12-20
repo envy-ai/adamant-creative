@@ -16,6 +16,11 @@
 #include <memory>
 
 namespace basalt::prefill {
+
+void Prefill::set_lent(std::span<const std::pair<int32_t, int32_t>> lent) {
+    auto& m = *impl_;
+    m.loans.set((size_t) (m.g->n_layers * m.g->n_expert), lent);
+}
 using namespace detail;
 
 // src/models/qwen4exp/prefill/lifecycle.cpp - see include/basalt/models/qwen4exp/prefill/prefill.hpp.

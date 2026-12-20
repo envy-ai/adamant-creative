@@ -186,7 +186,7 @@ private:
     int64_t req_offload{};
     bool windows_ok(int64_t a, int64_t b);
     bool read_windows(int64_t a, int64_t b, std::string& e);
-    bool refill_issue(PfPart& p, std::string& e, bool assign = true);
+    bool refill_issue(PfPart& p, std::string& e);
     bool refill_wait(PfPart& p, std::string& e);
     bool refill_one(PfPart& p, std::string& e);
     bool refill(std::string& e);

@@ -2,6 +2,7 @@
 // the profile the engine started from) and write_expert_profile's file, byte for byte the profile format,
 // read back by read_expert_profile.  CPU only: no device is touched.
 #include "basalt/core/expert_cache.hpp"
+#include "basalt/models/qwen4exp/placement.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -23,6 +24,14 @@ void check(bool ok, const char* what) {
 int main() {
     using Pair = std::pair<int32_t, int32_t>;
     const int64_t L = 3, E = 4;   // 12 pairs, index = layer * 4 + expert
+    basalt::models::qwen4exp::PromptLoans loans;
+    const std::vector<Pair> lent = {{2, 0}, {5, 1}};
+    loans.set(12, lent);
+    check(loans.on_gpu(2, -1) && loans.on_gpu(5, -1), "loans preserve GPU computation");
+    loans.set(12, std::span<const Pair>(lent).subspan(1));
+    check(!loans.on_gpu(2, -1) && loans.on_gpu(3, 0) && loans.on_gpu(5, -1), "swap and re-lend");
+    loans.set(12, {});
+    check(!loans.on_gpu(5, -1) && loans.on_gpu(5, 1), "shrink and regrow");
     std::vector<uint8_t> resident(12, 0);
     resident[5] = 1;              // (1, 1)
     resident[2] = 1;              // (0, 2)

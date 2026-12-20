@@ -6,6 +6,12 @@ Adamant 的 Ada 实现尚处于开发早期。Linux sm_89 Release 构建已在 C
 和警告视为错误的条件下编译通过。运行时验证尚不完备；能编译并不能确立数值正确性。
 [qwen38-flash-next.md](qwen38-flash-next.md) 及与其并列的页面中的上游测量结果不是 Adamant 的结果。
 
+## Flash-Next 专家放置
+
+提示词阶段根据交换和 KV 调整后的实时专家槽位选择 CPU 任务。临时借出的槽位仍由 GPU 计算对应专家。
+CPU/GPU 分配变化可能改变舍入。应先检查固定放置时的贪心输出，再启用自适应放置和提示词借用运行
+解码 PPL/KLD。这些检查尚未执行。
+
 ## Ampere（sm_86）
 
 `include/basalt/cuda_target.hpp` 在 8.9 之外接受 compute capability 8.6；`CMAKE_CUDA_ARCHITECTURES`

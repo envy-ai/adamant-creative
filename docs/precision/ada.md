@@ -7,6 +7,12 @@ passes with CUDA 13.0.88, GCC 14.3.1, and warnings as errors. Runtime validation
 is incomplete; compilation does not establish numerical correctness. Upstream
 measurements in [qwen38-flash-next.md](qwen38-flash-next.md) and the pages beside it are not Adamant results.
 
+## Flash-Next placement
+
+Prompt CPU selection uses live expert slots after swaps and KV resizing. A temporary prompt loan keeps its
+experts on the GPU. A changed CPU/GPU assignment can change rounding. Check pinned greedy output, then
+run decode PPL/KLD with adaptive placement and prompt loans. These checks are pending.
+
 ## Ampere (sm_86)
 
 `include/basalt/cuda_target.hpp` accepts compute capability 8.6 alongside 8.9;
