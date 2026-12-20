@@ -29,12 +29,14 @@ requests for background work return HTTP 400 before streaming.
 
 With `--prompt-cache` enabled, the next background request can reuse the last completed background prompt from RAM.
 An identical prompt skips all but its final token. A changed suffix can reuse the deepest checkpoint with matching
-token IDs and steering mode. Up to eight checkpoints sample prefill boundaries, more densely near the end.
+token IDs and steering mode. The engine keeps up to eight checkpoints at completed prefill boundaries.
+Larger chunks leave fewer checkpoints. A single chunk has no intermediate checkpoint for a changed suffix.
 Cancellation or a miss can discard the old entry. Partial work never becomes reusable. Set `--prompt-cache 0` to
 disable prompt caching for both priorities.
 
-The engine checks for foreground work between background prefill parts of at most 512 tokens and at committed decode
-windows. Switching finishes pending transfers and copies live state between the single GPU context and RAM.
+Background prefill uses the foreground chunk planner. A player request can wait for the current chunk or paired
+group to finish, which can take several seconds. During decode the engine checks for foreground work at each
+committed window. Switching finishes pending transfers and copies live state between the single GPU context and RAM.
 The scene, suspended request including guard rollback, and reusable prefix share a 12 GiB ceiling during a switch.
 The prefix may use up to 4 GiB of that, including up to 1 GiB of checkpoints. The ordinary conversation cache has
 its own slot and byte limits. With `--conversation-cache-mib 12288 --conversation-cache-slots 3` the two budgets
@@ -59,7 +61,7 @@ Read ordinary SSE `data:` chunks on this connection. Progress chunks share the c
 an empty `choices[0].delta`, a null `finish_reason` and this extra top-level field.
 
 ```json
-{"adamant_progress":{"state":"paused","phase":"prefill","prompt_tokens":56227,"completed_tokens":52224,"cached_tokens":51712,"fresh_tokens":512}}
+{"adamant_progress":{"state":"paused","phase":"prefill","prompt_tokens":56227,"completed_tokens":32768,"cached_tokens":16384,"fresh_tokens":16384}}
 ```
 
 - `prompt_tokens` counts the original rendered input, including template tokens. Later internal continuations keep that total.

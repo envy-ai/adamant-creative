@@ -175,6 +175,7 @@ bool QfnRequest::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
                                                            runtime_.o.prefill_auto_fit);
     // a chunk the read must have: a split read's, or the one the read this continues had (if it fits)
     const int64_t fixed_chunk = chunk > 0 ? chunk : (resumed_chunk > 0 && resumed_chunk <= cap) ? resumed_chunk : 0;
+    const bool priority_resume = parking && resumed_chunk > 0 && fixed_chunk == resumed_chunk;
     if (fixed_chunk > 0) {
         want_full = fixed_chunk;
         head_tok = chunk > 0 ? head : 0;
@@ -184,8 +185,9 @@ bool QfnRequest::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
     basalt::core::NativeHead* head_loan = nullptr;
     auto& primary = runtime_.pf_parts.front();
     const bool single = !beside && !runtime_.multi_gpu && !runtime_.mtp_on && runtime_.o.batch <= 0 &&
-                        runtime_.pf_parts.size() == 1 && primary.first >= 0 && fixed_chunk <= 0;
-    if (single && runtime_.o.lend_head && runtime_.native_head.loaded() && tokens >= 8192)
+                        runtime_.pf_parts.size() == 1 && primary.first >= 0 && (fixed_chunk <= 0 || priority_resume);
+    if (single && runtime_.o.lend_head && runtime_.native_head.loaded() &&
+        (priority_resume ? priority_head_loan : tokens >= 8192))
         head_loan = &runtime_.native_head;
     auto lent_slots = [&](int64_t c, bool pair) {
         return head_loan ? Prompt::head_slots(c, pair, head_loan->weight_bytes()) : 0;
@@ -193,7 +195,9 @@ bool QfnRequest::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
     auto need = [&](int64_t c, bool pair) {
         return Prompt::bytes_needed(runtime_.g, *primary.ses, c, pair, lent_slots(c, pair));
     };
-    if (single && runtime_.o.pair_prefill && tokens > cap && Prompt::can_pair(cap)) {
+    if (single && priority_resume) {
+        paired = priority_paired;
+    } else if (single && runtime_.o.pair_prefill && tokens > cap && Prompt::can_pair(cap)) {
         const auto budget = runtime_.part_bytes(primary, primary.first);
         const auto normal = serve_loans::chunk_list(tokens, want_full, head_tok).size();
         const auto c = serve_loans::paired_chunk(tokens, cap, (int64_t) normal, [&](int64_t size, int64_t tail) {
@@ -267,6 +271,10 @@ bool QfnRequest::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
         p.lent_chunk = want;
     }
     if (any) runtime_.res_upload();
+    if (parking) {
+        priority_paired = paired;
+        priority_head_loan = head_loan != nullptr;
+    }
     return true;
 }
 

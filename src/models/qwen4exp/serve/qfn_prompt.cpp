@@ -94,7 +94,7 @@ Flow QfnRequest::read_to(int64_t to) {
     const bool clean_end = to == n - 1 && steer_decode_only() && runtime_.o.prompt_cache > 0;
     const bool checkpoint = to == turn_at || to == root_at || pin || clean_end;
     runtime_.err.clear();
-    const bool win = windows_ok(at, to);
+    const bool win = !(parking && resumed_chunk > 0) && windows_ok(at, to);
     int64_t rto = to;
     if (!prefix_enabled && win && to == n - 1 && !checkpoint && ppl == nullptr && gguard == nullptr) {
         const int64_t p0 = at + (int64_t) runtime_.S * ((to - at) / runtime_.S);
@@ -132,16 +132,30 @@ Flow QfnRequest::read_to(int64_t to) {
         return true;
     };
     runtime_.pp_part_ckpt = checkpoint ? to : -1;
+    using Prompt = basalt::prefill::Prefill;
+    Prompt::ReadProgress progress;
+    int64_t group_from = at;
+    bool prefix_ok = true;
+    if (parking) progress.after_group = [&](int64_t done, std::string&) {
+        if (prefix_enabled && !prefix_checkpoint(group_from, done)) {
+            prefix_ok = false;
+            return Prompt::GroupAction::error;
+        }
+        group_from = done;
+        return runtime_.interrupt_id.load() == runtime_.background_id.load() && !runtime_.halted()
+            ? Prompt::GroupAction::pause : Prompt::GroupAction::proceed;
+    };
     bool split_ran = true;
     bool sp_ok = win ? (rto <= at || read_windows(at, rto, runtime_.err))
                : split_c > 0 ? read_split(at, to, split, split_ran, runtime_.err)
-                             : read_part(at, to, runtime_.err);
+                             : read_part(at, to, runtime_.err, parking ? &progress : nullptr);
     if (!sp_ok && !split_ran) {   // the split could not start: the main card reads the part
         basalt::log::warn("basalt serve", "%s; read on CUDA0", runtime_.err.c_str());
         runtime_.err.clear();
-        sp_ok = read_part(at, to, runtime_.err);
+        sp_ok = read_part(at, to, runtime_.err, parking ? &progress : nullptr);
     }
     runtime_.pp_part_ckpt = -1;
+    if (!prefix_ok) return Flow::error;
     if (sp_ok && win && !ov_window()) { std::printf("ERR %s\n", runtime_.err.c_str()); return Flow::error; }
     if (!sp_ok) {
         if (yielded_at < 0 && (batch_fatal || !(runtime_.stop_req.load() || runtime_.stdin_lost.load() || runtime_.ram_stop.load()))) {
@@ -158,7 +172,14 @@ Flow QfnRequest::read_to(int64_t to) {
         cancelled = true;   // stopped while reading the prompt: refill the lent slots below, then DONE cancel
         return Flow::quit;
     }
-    if (prefix_enabled && !prefix_checkpoint(at, rto)) return Flow::error;
+    if (progress.paused_at >= 0) {
+        priority_rows += progress.paused_at - at;
+        at = progress.paused_at;
+        resumed_chunk = runtime_.sp.chunk();
+        runtime_.ov_post = nullptr;
+        return Flow::proceed;
+    }
+    if (prefix_enabled && !prefix_checkpoint(group_from, rto)) return Flow::error;
     if (parking) priority_rows += rto - at;
     at = to;
     resumed_chunk = 0;   // the later parts are planned as the read they continue planned them

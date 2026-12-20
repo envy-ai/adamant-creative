@@ -159,10 +159,11 @@ sequence, and its output does not depend on the window width either.
 
 [Background priority](../running.md#background-inference) transfers the current KV representation, indexer, GDN,
 PLE and draft state without conversion. The same request keeps its next input, penalty history, grammar, guard
-and draft decisions. Sampling uses the original seed and absolute position. Background prefill uses smaller
-parts and disables paired speculative windows. Background caching saves the prompt before its final token,
-including recurrent state at selected chunk boundaries. Restores keep the stored precision. Processing the last
-token separately or resuming at a different boundary can change rounding.
+and draft decisions. Sampling uses the original seed and absolute position. Background prefill uses the foreground
+chunk planner. Paired speculative decode windows remain disabled for background work. Background caching saves
+the prompt before its final token and recurrent state at selected completed chunk boundaries. Restores keep the
+stored precision. Larger chunks, processing the last token separately or resuming at a different boundary can
+change rounding.
 Adaptive expert placement and relaxed drafting can also affect output. GPU parity, PPL/KLD and timing remain unmeasured.
 
 Run only on an idle test GPU. Use the enforced power limit in watts and a private profile. The example assumes
@@ -174,7 +175,9 @@ python3 tests/program/priority_test.py --engine tmp/build-priority/bin/basalt --
   --conversation-cache-mib 12288 --conversation-cache-slots 3 --expert-profile "$PROFILE"
 ```
 
-The test compares uninterrupted and interrupted **background** token IDs, checks foreground prefix reuse, and
+The test compares cold foreground and background prefill boundaries for the same unpinned input. Use unpaired
+prefill and eight prompt checkpoints for this comparison. It also compares uninterrupted and interrupted
+**background** token IDs, checks foreground prefix reuse, and
 reports time to first token measured from the interrupt, its difference from a warm control, and wall time.
 It also reports reused and fresh tokens and prefill time for a repeat and edits after 90% and 96% of the prompt,
 with a pinned foreground turn between requests. It abandons a warm decode and checks the next request starts cold.

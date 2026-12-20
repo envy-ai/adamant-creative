@@ -79,20 +79,15 @@ Flow Request::read_prompt() {
     fold_p0 = n - 1;
     prompt_parts_begin();
     for (const int64_t to : prompt_cuts()) {
-        if (to <= at) continue;
-        if (runtime_.background_id.load()) {
-            while (to - at > 512) {
+        while (to > at) {
+            if (runtime_.background_id.load()) {
                 if (const Flow f = priority_boundary(at, true); f != Flow::proceed) return f;
-                const Flow f = read_to(at + 512);
-                if (f == Flow::quit) break;
-                if (f != Flow::proceed) return f;
             }
-            if (cancelled) break;
-            if (const Flow f = priority_boundary(at, true); f != Flow::proceed) return f;
+            const Flow flow = read_to(to);
+            if (flow == Flow::quit) break;   // stopped while reading: the rest of the request runs, and ends as cancelled
+            if (flow != Flow::proceed) return flow;
         }
-        const Flow flow = read_to(to);
-        if (flow == Flow::quit) break;   // stopped while reading: the rest of the request runs, and ends as cancelled
-        if (flow != Flow::proceed) return flow;
+        if (cancelled) break;
     }
     if (const Flow flow = prompt_end(); flow != Flow::proceed) return flow;
     prompt_ms = std::chrono::duration<double, std::milli>(Clock::now() - r0).count();

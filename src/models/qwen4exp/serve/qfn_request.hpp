@@ -128,6 +128,7 @@ private:
     bool kv_ok{};
     // `copied`: the copies already ran (and were waited for) on the overlapped read's thread, so only the table is left
     bool ov_copied{};
+    bool priority_paired{}, priority_head_loan{};
     // --batch: a prompt read while slots are decoding goes one prompt chunk at a time (the same chunks as one
     // run: each run starts where the last ended, at a multiple of the chunk), and between two chunks the slots
     // decode for --read-decode-share of the time the chunk took, so a long prompt does not stop the others.  The
@@ -202,7 +203,7 @@ private:
     bool park_read(int64_t q, int ys, std::string& ye, int64_t chunk = 0);
     SplitPlan split_plan(int64_t a0, int64_t b0, const char* no_split);
     bool read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool& ran, std::string& e);
-    bool read_part(int64_t a0, int64_t b0, std::string& e);
+    bool read_part(int64_t a0, int64_t b0, std::string& e, basalt::prefill::Prefill::ReadProgress* progress = nullptr);
     DecSnap dec_snap();
     bool parse_begin() override;
     float default_relax() const override;

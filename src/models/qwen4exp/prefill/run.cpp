@@ -12,14 +12,15 @@
 namespace basalt::prefill {
 using namespace detail;
 
-bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err, std::span<float> rows) {
+bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err,
+                       std::span<float> rows, ReadProgress* progress) {
     err.clear();
     if (impl_->loan_head && !impl_->loan_head->prepare_loan(err)) return false;
     struct Restore {
         core::NativeHead* head;
         ~Restore() { if (head) head->restore_loan(); }
     } restore{impl_->loan_head};
-    Run run(*this, tokens, n, pos0, err, rows);
+    Run run(*this, tokens, n, pos0, err, rows, progress);
     return run.execute();
 }
 
@@ -74,21 +75,35 @@ bool Prefill::Run::execute() {
     // depend only on the tokens (the two before a position name its n-grams), so this is the same data.
     for (int64_t c0 = 0; c0 < n;) {
         if (owner.should_stop && owner.should_stop()) { err = "cancelled"; return false; }
-        Chunk chunk(*this, c0);
-        const int64_t next = c0 + chunk.T;
-        if (m.paired && chunk.stream_all && next < n && chunk_len(next) >= stream_all_min() &&
-            first_stage && !owner.next_ && !rows_in_place && residual_rows.empty() &&
-            owner.pair_boundary && owner.pair_boundary(pos0 + next)) {
-            Chunk second(*this, next);
-            if (!chunk.execute_pair(second)) return false;
-            c0 = next + second.T;
-            continue;
+        {
+            Chunk chunk(*this, c0);
+            const int64_t next = c0 + chunk.T;
+            if (m.paired && chunk.stream_all && next < n && chunk_len(next) >= stream_all_min() &&
+                first_stage && !owner.next_ && !rows_in_place && residual_rows.empty() &&
+                owner.pair_boundary && owner.pair_boundary(pos0 + next)) {
+                Chunk second(*this, next);
+                if (!chunk.execute_pair(second)) return false;
+                c0 = next + second.T;
+            } else {
+                c0 = next;
+                if (!chunk.execute()) return false;
+                const int flow = chunk.finish();
+                if (flow < 0) return false;
+                if (flow > 0) break;
+            }
         }
-        c0 = next;
-        if (!chunk.execute()) return false;
-        const int flow = chunk.finish();
-        if (flow < 0) return false;
-        if (flow > 0) break;
+        if (progress && c0 < n) {
+            // Publish the PLE window before any checkpoint of this completed group.
+            ss.ple_prev[0] = prev[0];
+            ss.ple_prev[1] = prev[1];
+            const GroupAction action = progress->after_group(pos0 + c0, err);
+            if (action == GroupAction::error) return false;
+            if (action == GroupAction::pause) {
+                progress->paused_at = pos0 + c0;
+                if (m.hist_on && !rows_in_place) m.hist_tokens -= n - c0;
+                break;
+            }
+        }
     }
     return finish();
 }

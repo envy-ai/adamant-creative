@@ -8,9 +8,10 @@ inline constexpr size_t parking_limit = size_t{12} << 30;
 inline constexpr size_t cache_limit = size_t{4} << 30;
 inline constexpr size_t checkpoint_limit = size_t{1} << 30;
 
-// Sample existing chunk boundaries more densely near the tail. Reuse still requires exact IDs.
+// Keep coarse boundaries even before halfway. Sample finer chunks more densely near the tail.
 inline bool boundary(int64_t from, int64_t to, int64_t end) {
     if (to >= end || end < 1024) return false;
+    if (to - from >= (end + 7) / 8) return true;
     for (int fraction : {32, 48, 56, 58, 60, 61, 62, 63}) {
         const auto target = end * fraction / 64;
         if (from < target && target <= to) return true;

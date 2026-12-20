@@ -26,8 +26,9 @@ using namespace detail;
 
 struct Prefill::Run {
     struct Chunk;
-    Run(Prefill& owner, const int64_t* tokens, int64_t n, int64_t pos0, std::string& err, std::span<float> rows)
-        : owner(owner), tokens(tokens), n(n), pos0(pos0), err(err), residual_rows(rows) {}
+    Run(Prefill& owner, const int64_t* tokens, int64_t n, int64_t pos0, std::string& err,
+        std::span<float> rows, ReadProgress* progress)
+        : owner(owner), tokens(tokens), n(n), pos0(pos0), err(err), residual_rows(rows), progress(progress) {}
     bool execute();
     bool finish();
     const uint8_t* remote_blob(int64_t l, int32_t e);
@@ -39,6 +40,7 @@ struct Prefill::Run {
     int64_t n, pos0;
     std::string& err;
     std::span<float> residual_rows;
+    ReadProgress* progress;
     Impl& m = *owner.impl_;
     const core::OnDevice on_device{m.device};
     const core::ModelGeometry& g = *m.g;

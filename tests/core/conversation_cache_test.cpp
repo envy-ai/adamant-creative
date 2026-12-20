@@ -34,6 +34,9 @@ int main() {
               "third ordinary slot coexists with pinned scene");
         check(foreground.put(image({4, 5})) && foreground.size() == 3 &&
               !foreground.best(std::vector<int32_t>{2, 3, 4}, {}, true).tokens, "fourth ordinary image evicts oldest unpinned");
+        check(prefix::boundary(0, 16384, 60588) && prefix::boundary(16384, 38656, 60588) &&
+              !prefix::boundary(38656, 60588, 60588), "variable chunks retain intermediate boundaries only");
+        check(!prefix::boundary(0, 60588, 60588), "single chunk has no intermediate checkpoint");
         std::vector<int32_t> prompt(60589, 123);
         SavedConversation bg;
         bg.live.ids.assign(prompt.begin(), prompt.end() - 1);

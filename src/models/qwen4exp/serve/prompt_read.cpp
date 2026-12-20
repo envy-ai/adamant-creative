@@ -4,7 +4,7 @@
 
 namespace basalt::models::qwen4exp::serve {
 
-bool QfnRequest::read_part(int64_t a0, int64_t b0, std::string& e) {
+bool QfnRequest::read_part(int64_t a0, int64_t b0, std::string& e, basalt::prefill::Prefill::ReadProgress* progress) {
     // (a layer split reads its stages as a pipeline over one run's chunks: in pieces only beside slots)
     // A short read takes the GPU alone (the CPU pool is free for its experts then) unless --read-beside is on and
     // a slot is decoding: then it runs beside that slot's windows instead of holding them back.
@@ -14,7 +14,7 @@ bool QfnRequest::read_part(int64_t a0, int64_t b0, std::string& e) {
         // no window runs meanwhile, so the CPU pool is free: it takes its share of the streamed experts
         const bool lend_pool = runtime_.o.batch > 0 && !runtime_.multi_gpu && !runtime_.o.no_pool;
         if (lend_pool) { runtime_.sp.set_cpu_pool(&runtime_.pool); runtime_.sp.set_cpu_share(runtime_.o.prefill_cpu_share); }
-        const bool ok = runtime_.sp.run(ids.data() + a0, b0 - a0, a0, e);
+        const bool ok = runtime_.sp.run(ids.data() + a0, b0 - a0, a0, e, progress);
         if (lend_pool) runtime_.sp.set_cpu_pool(nullptr);
         return ok;
     }

@@ -120,9 +120,15 @@ public:
     /// The streamed ring's slot count for a chunk of `chunk` tokens.
     static int64_t ring_slots_for(int64_t chunk);
 
+    enum class GroupAction { proceed, pause, error };
+    struct ReadProgress {
+        std::function<GroupAction(int64_t done, std::string& err)> after_group;
+        int64_t paused_at = -1;
+    };
     /// Positions [pos0, pos0 + n) holding `tokens`; `ss.ple_prev` must be the two tokens before pos0 (oldest
-    /// first, -1 for none) and is advanced to the last two of these.
-    bool run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
+    /// first, -1 for none) and is advanced to the last two read. Single-stage reads may checkpoint or pause
+    /// at a completed chunk group before the end. A paused run returns true and reports its position.
+    bool run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err, ReadProgress* progress = nullptr);
 
     /// A fresh text prompt, saving the last token's residual after layers 1 through the last.
     /// The output is layer-major with hc*n_embd floats per layer.
@@ -223,7 +229,8 @@ private:
     struct Run;
     // Stage-1 pipeline: intermediate stages return after handing their chunk to
     // the direct successor. The public run() drains the chain once at prompt end.
-    bool run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err, std::span<float> rows = {});
+    bool run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err,
+                  std::span<float> rows = {}, ReadProgress* progress = nullptr);
     bool drain_pipeline(std::string& err);
 
     kernels::cpu::ExpertPool* cpu_pool_ = nullptr;
