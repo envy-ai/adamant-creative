@@ -13,6 +13,7 @@
 #include "unicode_flags.hpp"
 
 #include "basalt/program/pretok_qwen35.hpp"
+#include "models/deepseek41/adapter.hpp"
 
 using basalt::program::Tokenizer;
 
@@ -107,7 +108,8 @@ int parity(const std::string& dir, const std::string& golden) {
     Tokenizer t;
     std::string err;
     const auto t0 = std::chrono::steady_clock::now();
-    t.set_pretokenize(basalt::program::tokenizer::pretok_qwen35);
+    const bool joyai = read_all(dir + "/tokenizer.json").find("\"joyai-llm\"") != std::string::npos;
+    t.set_pretokenize(joyai ? basalt::models::deepseek41::pretok_joyai : basalt::program::tokenizer::pretok_qwen35);
     if (!t.load(read_all(dir + "/vocab.json"), read_all(dir + "/merges.txt"), read_all(dir + "/token_type.json"), err)) {
         std::fprintf(stderr, "load: %s\n", err.c_str());
         return 1;

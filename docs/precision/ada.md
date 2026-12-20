@@ -170,3 +170,18 @@ GPU checks are pending. Compare long prompts with each option separately and tog
 `--exclusive-merged` requires `--lora`, a nonzero scale, `--lora-merge` and `--expert-profile`. It keeps private merged experts in GPU slots or host RAM. Startup stages device-only experts one layer at a time and disconnects the unmerged pack as an expert source. The existing merge is lossy. Placement changes copy those same bytes without any additional quantization.
 
 Prompt loans and KV growth need temporary RAM to preserve displaced experts. Insufficient space can fail a request. A failed device restore can stop the engine. Compare with ordinary merging at the same placement, checking greedy output across repeated loans, cache hits, adaptive swaps and KV shrink/regrowth. Peak memory, transfer costs and GPU parity are pending.
+
+## DeepSeek-V4.1-Flash
+
+[Conversion and launch](../model-file.md#deepseek-v41-flash-1214) preserve the source expert and Engram blocks.
+The host expands selected Engram rows to FP32 for both prefill and decode. Q8_0 uses an FP16 scale and 32 signed
+bytes per block. Scaled MXFP8 uses one E8M0 scale and 32 E4M3 values. The two layouts require separate decoders.
+`--kv fp8` uses FP8 for window rows and FP4 for compressed latents and index keys. `--kv fp16` stores all three
+in FP16. These choices and the division of expert work between CPU and GPU can change rounding.
+
+The attention index key projection uses a single block with shared memory. Prefill is capped at 2,048 tokens
+per chunk through 24 GiB of device memory and 4,096 through 32 GiB. Larger cards can use up to 16,384.
+The planner reduces the chunk further when memory is tight.
+
+Development checks on an RTX 4090 at 360 W passed 13 GPU parity tests. CPU row tests matched the Q8_0
+and scaled MXFP8 references exactly. Decode PPL and KLD against BF16 remain unmeasured.

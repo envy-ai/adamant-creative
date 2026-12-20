@@ -30,8 +30,25 @@ and is refused as cut short otherwise; the shards of a split model are still che
 ## Packs
 
 - `dense`: F32 and BF16 tensors. `gguf`: quantized non-expert tensors. `experts`: routed experts per layer.
-- `engram`: the Engram table alone (IQ4_NL rows of 144 bytes), 2 MiB aligned.
+- `engram` holds the DeepSeek table alone, aligned to 2 MiB. Each row has 256 values. Q8_0 uses 272 bytes,
+  scaled MXFP8 264, Q6_K 210, Q5_K 176, IQ4_NL 144 and MXFP4 136. The loader checks the type and stride
+  against the tensor and section size.
 - `vision/mmproj`: present only when built with `--mmproj`; the engine and `basalt-vision --model FILE.basalt` read it in place.
+
+## DeepSeek-V4.1-Flash 1214
+
+Use a complete split GGUF with one Engram tensor. For a replacement table, assemble the matching shard
+and split metadata first. The converter preserves the supplied blocks. This text-only example uses
+the local build and disables speculation.
+
+```sh
+python3 tools/convert/convert.py --gguf MODEL-00001-of-00005.gguf --no-vision --out MODEL.basalt
+build-iq3-main/bin/basalt serve MODEL.basalt --gpu 0 --max-context 131072 --kv fp8 --spec 0 \
+    --ram-reserve-mib 6144 --vram-reserve-mib 512
+```
+
+The context setting is a capacity. The engine reads Engram rows directly from storage and sizes the
+expert tiers at startup. Experts that do not fit stay in the file. See [precision](precision/ada.md#deepseek-v41-flash).
 
 ## Flash-Next NVFP4 pack
 

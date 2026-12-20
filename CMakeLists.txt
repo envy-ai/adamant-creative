@@ -186,7 +186,52 @@ target_include_directories(model_qwen4exp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
 target_link_libraries(model_qwen4exp PUBLIC model tokenizer serve_shared model_qwen4exp_engine engine_session grammar tokenizer model_qwen4exp_prefill spec models ${_gpu_runtime_target})
 
 add_library(models STATIC src/models/builtin.cpp)
-target_link_libraries(models PUBLIC model_qwen4exp)
+add_library(model_deepseek41 STATIC src/models/deepseek41/adapter.cpp src/models/deepseek41/tokenizer/pretok_joyai.cpp src/models/deepseek41/pack.cpp
+  src/models/deepseek41/model.cpp src/models/deepseek41/session.cpp src/models/deepseek41/layer_ops.cpp
+  src/models/deepseek41/elastic.cpp src/models/deepseek41/ops_kernels.cpp src/models/deepseek41/tier.cpp src/models/deepseek41/prompt_host.cpp src/models/deepseek41/ops.cu
+  src/models/deepseek41/prefill.cpp src/models/deepseek41/prefill_ffn.cpp src/models/deepseek41/prefill_ffn.cu src/models/deepseek41/attn_batch.cpp src/models/deepseek41/attn_dense.cu
+  src/models/deepseek41/dspark.cpp src/models/deepseek41/dspark_kernels.cu)
+target_include_directories(model_deepseek41 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
+target_link_libraries(model_deepseek41 PUBLIC model tokenizer serve_shared deepseek41_kernels deepseek41_attn deepseek41_vision tiers mmq peer_share kernels core ${_gpu_runtime_target})
+
+target_link_libraries(models PUBLIC model_qwen4exp model_deepseek41)
+
+# DeepSeek-V4.1 kernels and their tests (own file)
+include(src/models/deepseek41/kernels/kernels.cmake)
+if(BUILD_TESTING)
+  # the DSpark drafter's kernels against CPU references (GPU)
+  add_executable(ds41_dspark_parity src/models/deepseek41/dspark_parity.cpp)
+  target_include_directories(ds41_dspark_parity PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(ds41_dspark_parity PRIVATE model_deepseek41 ${_gpu_runtime_target})
+  basalt_gpu_test(NAME ds41_dspark_parity COMMAND ds41_dspark_parity)
+  # the layer loop's copy kernels across the bus against the source bytes (GPU)
+  add_executable(ds41_ops_parity src/models/deepseek41/ops_parity.cpp)
+  target_include_directories(ds41_ops_parity PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(ds41_ops_parity PRIVATE model_deepseek41 ${_gpu_runtime_target})
+  basalt_gpu_test(NAME ds41_ops_parity COMMAND ds41_ops_parity)
+endif()
+include(src/models/deepseek41/vision/vision.cmake)
+if(BUILD_TESTING)
+  add_executable(ds41_engram_rows_test src/models/deepseek41/engram_rows_test.cpp)
+  target_include_directories(ds41_engram_rows_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  basalt_embed_manifest(ds41_engram_rows_test)
+  basalt_cpu_test(NAME ds41_engram_rows_test COMMAND ds41_engram_rows_test)
+  # the DeepSeek expert tiers' admission and placement rules on synthetic id streams (no GPU)
+  add_executable(tier_policy_test src/models/deepseek41/tier_policy_test.cpp)
+  target_include_directories(tier_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  basalt_embed_manifest(tier_policy_test)
+  basalt_cpu_test(NAME tier_policy_test COMMAND tier_policy_test)
+  # the DeepSeek context: the refusals, the warning and the cache sizes (no GPU)
+  add_executable(context_policy_test src/models/deepseek41/context_policy_test.cpp)
+  target_include_directories(context_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  basalt_embed_manifest(context_policy_test)
+  basalt_cpu_test(NAME context_policy_test COMMAND context_policy_test)
+  # the DeepSeek prompt chunk choice and the cache give-back rule (no GPU)
+  add_executable(prefill_plan_test src/models/deepseek41/prefill_plan_test.cpp)
+  target_include_directories(prefill_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  basalt_embed_manifest(prefill_plan_test)
+  basalt_cpu_test(NAME prefill_plan_test COMMAND prefill_plan_test)
+endif()
 
 add_library(model_mistral5 STATIC
   src/models/mistral5/adapter.cpp src/models/mistral5/pack.cpp src/models/mistral5/model.cpp
@@ -542,6 +587,7 @@ target_include_directories(tokenizer PUBLIC include PRIVATE src/program/tokenize
 target_link_libraries(tokenizer PRIVATE warnings)
 # built from the tokenizer sources with the standard library range checks on, so an out-of-range index aborts the test
 add_executable(tokenizer_test tests/program/tokenizer_test.cpp src/program/tokenizer/bpe.cpp
+               src/models/deepseek41/tokenizer/pretok_joyai.cpp
                src/program/tokenizer/pretok_qwen35.cpp src/program/tokenizer/unicode_flags.cpp)
 target_include_directories(tokenizer_test PRIVATE include src src/program/tokenizer)
 target_compile_definitions(tokenizer_test PRIVATE _GLIBCXX_ASSERTIONS)

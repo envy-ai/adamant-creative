@@ -21,8 +21,24 @@ python3 tools/convert/convert.py --gguf MODEL-00001-of-0000N.gguf --mmproj MMPRO
 ## Packs
 
 - `dense`：F32 与 BF16 tensor。`gguf`：量化的非专家 tensor。`experts`：每层的路由专家。
-- `engram`：仅 Engram 表（144 字节的 IQ4_NL 行），按 2 MiB 对齐。
+- `engram` 单独存放 DeepSeek 表，按 2 MiB 对齐。每行含 256 个值。Q8_0 每行占 272 字节，
+  带缩放的 MXFP8 占 264 字节，Q6_K 占 210 字节，Q5_K 占 176 字节，IQ4_NL 占 144 字节，MXFP4 占 136 字节。
+  加载器根据张量及分区大小核对类型和行步长。
 - `vision/mmproj`：只在用 `--mmproj` 构建时才有；引擎与 `basalt-vision --model FILE.basalt` 都就地读取它。
+
+## DeepSeek-V4.1-Flash 1214
+
+使用含一份 Engram 张量的完整分片 GGUF。如需替换表，请先组装相应的分片及分片元数据。
+转换器保留输入数据块。此纯文本示例使用本地构建并关闭推测解码。
+
+```sh
+python3 tools/convert/convert.py --gguf MODEL-00001-of-00005.gguf --no-vision --out MODEL.basalt
+build-iq3-main/bin/basalt serve MODEL.basalt --gpu 0 --max-context 131072 --kv fp8 --spec 0 \
+    --ram-reserve-mib 6144 --vram-reserve-mib 512
+```
+
+上下文设置指定容量。引擎直接从存储设备读取 Engram 行，并在启动时确定各层级的专家容量。
+放不下的专家留在文件中。参见[精度说明](precision/ada.md#deepseek-v41-flash)。
 
 ## Flash-Next NVFP4 pack
 

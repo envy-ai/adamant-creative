@@ -38,7 +38,7 @@ int main() {
                                u32("qwen4exp.block_count", (uint32_t) def.n_layers),
                                u32("qwen4exp.embedding_length", (uint32_t) def.n_embd),
                                u32("qwen4exp.expert_count", (uint32_t) def.n_expert),
-                               u32("qwen4exp.expert_used_count", 12),
+                               u32("qwen4exp.expert_used_count", 10),
                                u32("qwen4exp.attention.head_count", (uint32_t) def.n_head),
                                u32("qwen4exp.attention.head_count_kv", (uint32_t) def.n_head_kv)};
     write(dir / "full.gguf", q, {});
@@ -49,9 +49,26 @@ int main() {
     check(a != nullptr && std::string(a->arch()) == "qwen4exp", "adapter_for picks qwen4exp");
     if (a) {
         const model::ModelDesc d = a->describe(g);
-        check(d.n_layers == def.n_layers && d.n_embd == def.n_embd && d.n_expert == def.n_expert && d.n_expert_used == 12 &&
+        check(d.n_layers == def.n_layers && d.n_embd == def.n_embd && d.n_expert == def.n_expert && d.n_expert_used == 10 &&
                   d.n_ff_exp == def.n_ff,
               "describe() reads the geometry from the metadata");
+    }
+    {
+        const std::vector<Kv> ds = {str("general.architecture", "deepseek41"), u32("deepseek41.block_count", 40),
+                                    u32("deepseek41.embedding_length", 5120), u32("deepseek41.expert_count", 384),
+                                    u32("deepseek41.expert_used_count", 6),
+                                    u32("deepseek41.expert_feed_forward_length", 2304)};
+        write(dir / "ds.gguf", ds, {});
+        const GgufFile g((dir / "ds.gguf").string());
+        check(model::check_architecture(g).empty(), "deepseek41 with its keys validates");
+        std::string err;
+        const model::ModelAdapter* a = model::adapter_for(g, err);
+        check(a != nullptr && std::string(a->arch()) == "deepseek41", "adapter_for picks deepseek41");
+        if (a) {
+            const model::ModelDesc d = a->describe(g);
+            check(d.n_layers == 40 && d.n_embd == 5120 && d.n_expert == 384 && d.n_expert_used == 6 && d.n_ff_exp == 2304,
+                  "describe() reads the geometry from the metadata");
+        }
     }
     std::filesystem::remove_all(dir);
     return failures ? 1 : 0;

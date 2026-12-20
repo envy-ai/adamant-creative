@@ -18,6 +18,8 @@ int main() {
     models::register_builtin_models();
     check(model::find_adapter("qwen4exp") != nullptr, "the qwen4exp adapter is registered");
     check(model::find_adapter("mistral5") != nullptr, "the mistral5 adapter is registered");
+    const auto* ds = model::find_adapter("deepseek41");
+    check(ds && std::string(ds->pretokenizer().name) == "joyai-llm", "deepseek41 registers its pretokenizer");
     if (const auto* nano = model::find_adapter("mistral5")) {
         for (int slots : {0, 1, 6}) {
             program::CommonOptions o;
@@ -26,7 +28,7 @@ int main() {
             check(!nano->finish_flags(o) && o.prompt_cache == slots, "mistral5 honors the prompt checkpoint budget");
         }
     }
-    const size_t expected = model::find_adapter("qwen35moe") ? 3 : 2;
+    const size_t expected = model::find_adapter("qwen35moe") ? 4 : 3;
     check(model::adapter_names().size() == expected, "registering twice keeps one adapter per name");
     if (const model::ModelAdapter* qw = model::find_adapter("qwen4exp")) {
         std::unique_ptr<model::LoadedModel> loaded;
