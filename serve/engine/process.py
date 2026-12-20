@@ -44,6 +44,7 @@ from serve.engine import lifeline, suspend
 from serve.engine.flags import flag_value
 from serve.engine.errors import ClientGone, EngineDied, EngineError, EngineSilent, EngineStartError, EngineStuck
 from serve.engine.slots import AdmissionQueue
+from serve.engine.priority import BACKGROUND
 from serve.engine.tandem import TandemPair
 from serve.prompt import PromptText
 from serve.util.console import tagged
@@ -115,7 +116,7 @@ def relay_auto_flags(line: str) -> bool:
 
 # First words of the stdout lines the server reads (or knowingly ignores); any other line is the engine talking to
 # its log, such as a device-side trap message.
-PROTOCOL_LINES = (AUTO_FLAGS, "INFO ", "READY", "T ", "TL ", "GUARD ", "SCORE ", "PP ", "PL ", "PT ", "RESUME ", "REUSED ", "DONE", "ERR", "BADM ",
+PROTOCOL_LINES = (AUTO_FLAGS, "PARKED", "INFO ", "READY", "T ", "TL ", "GUARD ", "SCORE ", "PP ", "PL ", "PT ", "RESUME ", "REUSED ", "DONE", "ERR", "BADM ",
                   "BT ", "BTL ", "BSCORE ", "BDONE ", "YIELDED ", "VRAM ", "ENC ",
                   "TREADY", "TPICK ", "TPOS ", "TDIG ", "TENDED")
 
@@ -1469,6 +1470,12 @@ class ProcessEngine:
             yield from self._generate_single(ids, max_new, sampling, cancel, embeddings, text, None)
 
     def _generate_single(self, ids, max_new, sampling, cancel, embeddings, text, guard):
+        gate = (sampling or {}).get(BACKGROUND)
+        if gate and self.info.get("priority") != 1:
+            raise ValueError("background priority unavailable")
+        ticket = gate.ticket() if gate else 0
+        interrupted = False
+        stream = self.proc
         raw_expected = (sampling or {}).get(SLOP_RAW_KEY) is True
         pending = None
         last_guard_output = time.monotonic()
@@ -1477,15 +1484,16 @@ class ProcessEngine:
         head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})} {embeddings}" if embeddings else \
             f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}"
         try:
+            prefix = f"BACKGROUND {ticket}\n" if gate else ""
             if text is not None:
                 body = text.text
                 spans = text.byte_spans()
                 plain = " plain=" + ",".join(f"{a}:{b}" for a, b in spans) if spans else ""
                 clip = " clip=1" if text.clip else ""
-                self.proc.stdin.write(f"GENT {int(max_new)}{self.sampling_keys(sampling or {})}{clip} "
+                self.proc.stdin.write(f"{prefix}GENT {int(max_new)}{self.sampling_keys(sampling or {})}{clip} "
                                       f"{len(body.encode('utf-8'))}{plain}\n{body}")
             else:
-                self.proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
+                self.proc.stdin.write(f"{prefix}{head} {','.join(str(int(t)) for t in ids)}\n")
             self.proc.stdin.flush()
         except OSError:                                  # the pipe is gone: the engine died
             raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
@@ -1505,7 +1513,11 @@ class ProcessEngine:
                         raise self._silent(f"the engine said nothing for {time.monotonic() - heard:.0f} s during "
                                            "the request")
                 try:
-                    line = self.lines.get(timeout=min(wait, 0.5))     # polls the cancel event
+                    if gate and not interrupted and gate.interrupt.is_set():
+                        self.proc.stdin.write(f"INTERRUPT {ticket}\n")
+                        self.proc.stdin.flush()
+                        interrupted = True
+                    line = self.lines.get(timeout=min(wait, 0.02 if gate else 0.5))
                 except queue.Empty:
                     if cancel.is_set():
                         return
@@ -1520,6 +1532,23 @@ class ProcessEngine:
                     raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})")
                 heard = time.monotonic()                  # any line counts as output
                 beat = heard
+                if gate and line.rstrip() == "PARKED":
+                    saved = self.last, self.progress, self.prefill_tok_s_mean
+                    resumed = False
+                    try:
+                        if not cancel.is_set():
+                            yield from gate.park()
+                        resumed = not cancel.is_set()
+                    finally:
+                        if self.proc is not stream or not self.alive():
+                            done = True
+                            raise EngineDied("engine stopped while background request was parked")
+                        self.last, self.progress, self.prefill_tok_s_mean = saved
+                        self.proc.stdin.write("CONTINUE\n" if resumed else "ABANDON\n")
+                        self.proc.stdin.flush()
+                    heard = beat = time.monotonic()
+                    interrupted = False
+                    continue
                 if line.startswith(("T ", "TL ")):
                     allow = silence
                     if cancel.is_set():
@@ -1601,7 +1630,7 @@ class ProcessEngine:
             if not done:                                  # consumer left early: STOP and drain to DONE
                 if self.can_stop:
                     try:
-                        self.proc.stdin.write("STOP\n")
+                        self.proc.stdin.write(f"BGCANCEL {ticket}\n" if gate else "STOP\n")
                         self.proc.stdin.flush()
                     except OSError:
                         pass
@@ -1619,6 +1648,9 @@ class ProcessEngine:
                                            f"within {allow:.0f} s") from None
                     if line is None or line.startswith("ERR"):
                         break
+                    if gate and line.rstrip() == "PARKED":
+                        self.proc.stdin.write("ABANDON\n")
+                        self.proc.stdin.flush()
                     if line.startswith("DONE"):
                         self._parse_done(line)
                         break

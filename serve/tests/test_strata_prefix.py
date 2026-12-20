@@ -6,6 +6,7 @@ import urllib.request
 from pathlib import Path
 
 from serve.api.prefix import REQUEST_KEY
+from serve.engine.priority import BACKGROUND
 from serve.engine.mock import MockEngine
 from serve.engine.process import ProcessEngine
 from serve.frontend import ChatTemplate
@@ -44,6 +45,20 @@ class PrefixHttp(unittest.TestCase):
         except urllib.error.HTTPError as error:
             with error:
                 return error.code, error.read().decode()
+
+    def test_priority_requires_capability_and_keeps_pins_foreground(self):
+        self.assertEqual(self.post(None, priority="background")[0], 400)
+        self.assertEqual(self.post(None, priority="urgent")[0], 400)
+        self.engine.info["priority"] = 1
+        self.addCleanup(self.engine.info.pop, "priority")
+        self.assertEqual(self.post({"tokens": 3}, priority="background")[0], 400)
+        for streaming in (False, True):
+            for priority in ("background", "foreground"):
+                status, body = self.post(None, stream=streaming, priority=priority)
+                self.assertEqual(status, 200, body)
+                self.assertEqual(BACKGROUND in self.engine.requests[-1][1], priority == "background")
+            self.assertEqual(self.post({"tokens": 3}, stream=streaming)[0], 200)
+            self.assertEqual(self.engine.requests[-1][1][REQUEST_KEY], 3)
 
     def test_hints_reach_engine_as_token_prefixes(self):
         for spec in ({"tokens": 3}, {"messages": 1}, {"message": 0, "chars": 4}):

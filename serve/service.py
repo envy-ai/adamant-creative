@@ -16,6 +16,7 @@ from jinja2 import TemplateError
 
 from serve.engine.errors import EngineDied, EngineError, EngineSilent, EngineStartError, EngineStarting, EngineStuck, GpuBusy, ModelBusy
 from serve.engine.mock import Engine
+from serve.engine.priority import BACKGROUND, PriorityGate
 from serve.frontend import CALL_START, ChatTemplate, Event, images_of, mark_think_literals, unmark_think_literals
 from serve.util.logbuf import LogBuffer
 from serve.security import LOOPBACK_NAMES
@@ -108,6 +109,7 @@ class Service:
         self.sampling_defaults = dict(sampling_defaults or {})   # the model file's sampling defaults
         self.sessions = None
         self.fifo = threading.Lock()
+        self.priority = PriorityGate()
         self.stopping = threading.Event()               # set at shutdown: nothing starts the engine again
         self.embeddings = threading.local()           # this request's image embeddings file
         self.api_key = ""                              # when set, /v1/* requires it
@@ -928,7 +930,7 @@ class Service:
                 self.images_waiting += held
             try:
                 # encode under the fifo: the encoder and a running engine must not use the GPU together
-                with self.fifo:
+                with self.priority.foreground_turn(self.fifo):
                     if getattr(self.vision, "in_engine", False):   # the encoder lives in the engine: it must be running
                         self.ensure_loaded()
                     try:
@@ -1132,8 +1134,10 @@ class Service:
         path = getattr(self.request_ctx, "path", None)   # the API path serving this request
         # parallel requests keep their own status and rate window; otherwise self.status / self.rate
         par = bool(getattr(self.engine, "batch", 0))
-        st = {} if par else self.status
-        rate = collections.deque(maxlen=RATE_SAMPLES) if par else self.rate
+        background = BACKGROUND in (sampling or {})
+        separate = par or background or self.priority.background
+        st = {} if separate else self.status
+        rate = collections.deque(maxlen=RATE_SAMPLES) if separate else self.rate
         wait_key = object()                             # this request's entry in self.waiting
         with self.status_lock:
             self.status["queued"] += 1
@@ -1147,16 +1151,13 @@ class Service:
             if not getattr(self.engine, "batch", 0):
                 # A request waiting for the single turn sends a keep-alive now and then, so a client with a stream idle
                 # timeout does not abort a healthy queued request; one that left while queued gives its place up.
-                got = False
+                queued_at = time.monotonic()
                 try:
-                    while not got:
-                        got = self.fifo.acquire(timeout=QUEUE_BEAT_S)
-                        if got:
-                            turn.callback(self.fifo.release)
-                        elif cancel.is_set():
-                            break
-                        else:
-                            yield "ping", None
+                    got = yield from self.priority.turn(self.fifo, background, cancel, QUEUE_BEAT_S)
+                    if got:
+                        turn.callback(got)
+                        if not background and self.priority.paused:
+                            print(f"[server] priority foreground_wait_ms={(time.monotonic()-queued_at)*1000:.1f}", flush=True)
                 except BaseException:                    # the consumer closed us at a ping: no longer queued
                     with self.status_lock:
                         self.status["queued"] -= 1
@@ -1184,7 +1185,7 @@ class Service:
                                   max_tokens=max_new, slot=None, reused=None,
                                   api="anthropic" if path == "/v1/messages" else "openai",
                                   model=getattr(self.request_ctx, "model", None) or self.model)
-                        if par:
+                        if separate:
                             self.live_reqs[id(st)] = (st, rate)
                             self.status.update(st)
                         self.last_request_at = time.time()
@@ -1440,7 +1441,7 @@ class Service:
                         st["busy"] = False
                         st.pop("tail", None)                     # drop the tail once done
                         st.pop("tool", None)
-                        if par:
+                        if separate:
                             self.live_reqs.pop(id(st), None)
                             if self.live_reqs:              # the newest request still running
                                 self.status.update(list(self.live_reqs.values())[-1][0])

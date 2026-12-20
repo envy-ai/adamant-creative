@@ -25,6 +25,7 @@ from serve.engine.guards import available as guards_available, creative_availabl
 from serve.api.logprobs import check_engine as check_logprobs_engine, requested as requested_logprobs
 from serve.api.prefix import REQUEST_KEY as PREFIX_KEY, checked as checked_prefix, supported as prefix_supported
 from serve.config import checked_sampling
+from serve.engine.priority import BACKGROUND
 from serve.frontend import anthropic_to_messages, forced_call, images_of, openai_to_messages
 from serve.api.openai import openai_chunks, openai_collect
 from serve.slop import SLOP_KEY, SlopLog
@@ -344,6 +345,7 @@ def make_handler(target: Service | Router):
                 self._json(200, {"status": "ok", "max_context": shown.engine.max_context, "model": shown.model,
                                  "tinybrain_sessions": int(self._sessions_available(shown)),
                                  "tandem": int(getattr(shown.engine, "info", {}).get("tandem") == 1),
+                                 "background_priority": int(getattr(shown.engine, "info", {}).get("priority") == 1),
                                  "generation_guards": int(guards_available(shown)),
                                  "creative_decoding": int(creative_available(shown)),
                                  "token_prefix": int(creative_available(shown)),
@@ -706,9 +708,9 @@ def make_handler(target: Service | Router):
         def _score_systemone(self, state, questions):
             self._take_turn()
             cancel = self._client_cancel()
-            while not self.svc.fifo.acquire(timeout=TURN_POLL_S):
-                if cancel.is_set():
-                    raise ClientGone
+            release = self.svc.priority.acquire_foreground(self.svc.fifo, cancel, TURN_POLL_S)
+            if not release:
+                raise ClientGone
             locked = True
             try:
                 if cancel.is_set():
@@ -718,7 +720,7 @@ def make_handler(target: Service | Router):
                 if getattr(engine, "batch", 0):
                     with self.svc.status_lock:
                         self.svc.scoring += 1
-                    self.svc.fifo.release()
+                    release()
                     locked = False
                 if getattr(engine, "info", {}).get("decision_scores") != 1:
                     raise ValueError("decision scoring is unavailable in this engine configuration")
@@ -747,7 +749,7 @@ def make_handler(target: Service | Router):
                     if not locked:
                         self.svc.scoring -= 1
                 if locked:
-                    self.svc.fifo.release()
+                    release()
 
         def _session_chat(self, req, *, continuing):
             spec = req.pop("adamant_session", None)
@@ -776,9 +778,15 @@ def make_handler(target: Service | Router):
                 tx.abort()
 
         def _openai(self, req, session=None):
+            priority = req.get("priority", "foreground")
+            if priority not in ("foreground", "background"):
+                raise ValueError("priority must be foreground or background")
+            background = priority == "background"
             prefix = checked_prefix(req.get("strata_prefix"))
             source_order = [] if prefix is not None and "tokens" not in prefix else None
             messages, tools, kw = openai_to_messages(req, source_order=source_order)
+            if background and (prefix is not None or images_of(messages)):
+                raise ValueError("background priority requires text without strata_prefix")
             if session is not None and images_of(messages):
                 raise ValueError("adamant_session only supports text conversations")
             tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)   # a bad choice is a 400 before streaming
@@ -800,8 +808,12 @@ def make_handler(target: Service | Router):
             # A queued SSE heartbeat commits the status before worker capability can be checked.
             if session is None:
                 self._take_turn(bool(req.get("stream")) and not want_logprobs and not guarded
-                                and req.get("slop_log", False) is False)
+                                and req.get("slop_log", False) is False and not background)
                 self.svc.load()
+            if background:
+                if getattr(self.svc.engine, "info", {}).get("priority") != 1:
+                    raise ValueError("background priority requires a supported single-session engine")
+                req[BACKGROUND] = self.svc.priority
             if guarded:
                 if not guards_available(self.svc):
                     raise ValueError("generation_guards requires a configured worker and single-slot non-speculative engine")

@@ -9,6 +9,33 @@ Settings: [configuration](configuration/index.md). Diagnostic flags: `bin/basalt
 The page is up at once and the model loads behind it. The header reads `Loading` with the percent over a progress bar while weights load; choosing a model in the picker loads it. `/health` and `/metrics`
 show the load. A failed start-up load ends the server. Requests wait during a load and get a 503 if it fails. The engine finds its install root from the executable's own location, so `data/` must sit beside `bin/` (or pass `--expert-profile`).
 
+## Background inference
+
+On a loaded server with `background_priority: 1` in `/health`, an idle task can send the following body to
+`POST /v1/chat/completions`. Replace the model name with the server's alias.
+
+```json
+{"model":"basalt","priority":"background","stream":true,"max_tokens":256,"seed":428,"messages":[{"role":"user","content":"Summarize the last scene."}]}
+```
+
+Omit `priority` or use `"foreground"` for player actions. Use independent HTTP connections and keep reading the background stream.
+The same request resumes automatically after queued foreground requests finish. Allow for long pauses and SSE keep-alives.
+Closing the stream cancels the task. A second background task waits. Nonstreaming requests use the same scheduling.
+
+Use one GPU and one Flash-Next session, without batch slots or a peer. Background tasks accept text and start fresh.
+Keep `strata_prefix` on foreground requests. Their pinned checkpoints and prompt cache remain separate.
+Background work can still change the shared expert placement. Unsupported priorities, engines, image prompts and pin
+requests for background work return HTTP 400 before streaming.
+
+The engine checks for foreground work between background prefill parts of at most 512 tokens and at committed decode
+windows. Switching costs include finishing pending transfers and copying live state to and from RAM. The scene and
+background snapshots together, including guard rollback storage, have an 8 GiB limit. The RAM reserve and available
+VRAM can limit them further. When the RAM guard needs space during foreground work, it drops the parked task first.
+A dropped task or failed admission ends the background request with an error. Discard any partial reply.
+A failed device transfer stops the engine. There is no resume after a process restart.
+
+See [the validation procedure](precision/qwen38-flash-next.md#background-inference) for the timing and parity checks.
+
 ## Text decisions
 
 Send `POST /v1/systemone` with a model from `GET /v1/models`, a text or JSON `state`, and named questions.
