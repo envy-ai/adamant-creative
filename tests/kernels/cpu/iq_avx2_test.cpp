@@ -270,6 +270,19 @@ int main(int argc, char** argv) {
                 float *pb[MAXT], *pv[MAXT];
                 for (int t = 0; t < nt; ++t) { pb[t] = ob[(size_t) t].data(); pv[t] = ov[(size_t) t].data(); }
                 cpu::iq4nl256_down_rows_base(blob.data(), f.d_row, FF, hp, nt, pb, 0, H);
+                if (nt == 1) {
+                    float lanes[32 * 8];
+                    for (int r = 0; r < H; r += 32) {
+                        const auto* w = blob.data() + r * f.d_row;
+                        cpu::iq4nl256_partial(w, f.d_row, hp[0], pv[0] + r, 32, lanes, false);
+                        cpu::iq4nl256_partial(w, f.d_row, hp[0], pv[0] + r, 32, lanes, true);
+                    }
+                    ++compared;
+                    if (std::memcmp(pb[0], pv[0], H * sizeof(float))) {
+                        std::printf("MISMATCH IQ4_NL partial down mode %d\n", mode);
+                        ++bad;
+                    }
+                }
                 if (vnni) {
                     cpu::iq4nl256_down_rows_vnni(blob.data(), f.d_row, FF, hp, nt, pv, 0, H);
                     for (int t = 0; t < nt; ++t) {

@@ -329,8 +329,10 @@ int main(int argc, char** argv) {
 
     if (bench) {   // a decode layer (15 experts x 2 tokens) and a prompt-sized one (96 x 8), experts far apart in memory
         for (const Format& fm : formats) {
-            for (auto shape : {std::pair<int, int>{1, 1}, {2, 1}, {15, 2}, {96, 8}}) {
-                pool.set_block_pipeline(shape.second == 1);
+            for (auto shape : {std::pair<int, int>{1, 1}, {2, 1}, {15, 2}, {96, 8}})
+            for (bool pipeline : {false, true}) {
+                if (pipeline && (shape.second != 1 || fm.d != GGML_TYPE_IQ4_NL)) continue;
+                pool.set_block_pipeline(pipeline);
                 const int n = shape.first, nt = shape.second, reps = n > 32 ? 40 : 200;
                 std::vector<std::vector<float>> got((size_t) n * (size_t) nt, std::vector<float>(H));
                 std::vector<cpu::ExpertJobMulti> jobs((size_t) n);
@@ -352,8 +354,9 @@ int main(int argc, char** argv) {
                 }
                 std::sort(us.begin(), us.end());
                 const double med = us[us.size() / 2];
-                std::printf("  gu %2d down %2d: %2d experts x %d tokens, %d workers + host: median %.1f us (%.1f GB/s)\n", fm.gu, fm.d, n, nt,
-                            pool.workers(), med, (double) n * (double) fm.f.bytes / (med * 1e3));
+                std::printf("  gu %2d down %2d: %2d experts x %d tokens, %d workers + host: median %.1f us (%.1f GB/s), p95 %.1f us, pipeline %s\n",
+                            fm.gu, fm.d, n, nt, pool.workers(), med, (double) n * (double) fm.f.bytes / (med * 1e3),
+                            us[us.size() * 95 / 100], pipeline ? "on" : "off");
             }
         }
     }
