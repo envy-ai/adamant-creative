@@ -70,6 +70,8 @@ struct ggml_type_traits {
 
 // nullptr for an id this build does not carry
 const struct ggml_type_traits* ggml_get_type_traits(enum ggml_type type);
+// A backend may export ggml_get_type_traits with a different struct layout.
+const struct ggml_type_traits* basalt_ggml_get_type_traits(enum ggml_type type);
 
 // Quantizes `nrows` rows of `n_per_row` floats (no importance matrix); returns the bytes written.
 // Only the legacy and K formats are supported; the i-quant formats are read, never written.

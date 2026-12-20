@@ -1,5 +1,6 @@
 #include "state.hpp"
 #include "layout.hpp"
+#include "lora.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
@@ -35,7 +36,7 @@ int g_ring_depth = kPrefillRingDeep;
 double g_pinned_share = 1.0;
 // Whether the fused experts' buffers apply: a streamed chunk of a pack the fused kernels cover.
 bool fused_ring() {
-    if (!fused::enabled()) return false;
+    if (qfn_lora::active() || !fused::enabled()) return false;
     const basalt::kernels::cpu::ExpertLayout& lay = basalt::kernels::cpu::expert_layout();
     if (!lay.native) return true;
     // EVERY layer: fused_layout() shrinks the MoE buffers to the fused path's needs, so a layer the native kernels do
@@ -190,6 +191,8 @@ bool Prefill::carve(size_t T, void* alloc) {
     m.inj = o.take<float>(T * HC, ok);
     m.mixed = o.take<float>(T * N, ok); m.mixed_bf = o.take<uint16_t>(T * N, ok);
     m.mixed_h = o.take<uint16_t>(T * N, ok); m.bo = o.take<float>(T * N, ok);
+    m.lora_tmp = qfn_lora::active() ? o.take<float>(T * K * 8, ok) : nullptr;
+    m.lora_ids = qfn_lora::active() ? o.take<int32_t>(T * K, ok) : nullptr;
     m.steps_dev = o.take<int32_t>(T * basalt::kernels::kStepCount, ok);
     basalt::kernels::QsaShapes s = basalt::kernels::qsa_real_shapes();
     s.n_head = g.n_head; s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim; s.idx_n_head = g.idx_q_heads;
@@ -320,6 +323,7 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     // `carve`'s order, buffer for buffer: R, inj, mixed, mixed_bf, mixed_h, bo (the hyper-connection rows live in the region).
     f(T * D);
     f(T * HC); f(T * N); o.take<uint16_t>(T * N, ok); o.take<uint16_t>(T * N, ok); f(T * N);
+    if (qfn_lora::active()) { f(T * K * 8); o.take<int32_t>(T * K, ok); }
     o.take<int32_t>(T * basalt::kernels::kStepCount, ok);
     basalt::kernels::QsaShapes s = basalt::kernels::qsa_real_shapes();
     s.n_head = g.n_head; s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim; s.idx_n_head = g.idx_q_heads;

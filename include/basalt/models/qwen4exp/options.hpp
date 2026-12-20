@@ -15,6 +15,10 @@ struct ControlVectorFiles {
 };
 
 struct Options : CommonOptions {
+    std::string lora;
+    float lora_scale = 1;
+    bool lora_scale_given = false;
+    bool lora_merge = false;
     /// THE CONTEXT EXTENSION (rope scaling, rope_scaling.hpp).  These knobs resolve to ONE process config,
     /// set once before `session_init` builds the rope table and the graphs capture the kernels.  There is
     /// deliberately no per-request form: K sits in the cache POST-RoPE, so one cache must never mix two
@@ -178,6 +182,7 @@ struct Options : CommonOptions {
     std::vector<std::pair<std::string, float>> cvec_files;
     std::optional<ControlVectorFiles> cvec_extract;
     int cvec_first = -1, cvec_last = -1;   ///< llama.cpp's defaults: 1 .. the last layer
+    bool tandem_vector = false;
     bool cvec_decode_only = false;
     int cvec_mode = 1;                     ///< 0 = project, 1 = add (llama.cpp's default)
     int cvec_single = -1;                  ///< --cvec-dir single:L (project mode): layer L's direction everywhere

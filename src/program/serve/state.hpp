@@ -104,6 +104,8 @@ public:
     basalt::model::ModelAdapter::PreTokenizer pre_{};
     static constexpr int kPenaltyWindowCap = 4096;
     // ---- what a model answers: one call per batch window at most, the rest per command or per request
+    bool tandem_active = false;
+    virtual void tandem_command(const std::string&) { std::printf("ERR tandem: unsupported model\n"); }
     virtual bool windows_in_flight() = 0;
     virtual bool next_batch_window() = 0;
     virtual bool drain_windows() = 0;

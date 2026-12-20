@@ -2,6 +2,7 @@
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/mrope.hpp"
 #include "basalt/models/qwen4exp/kernels/router_top10.hpp"
+#include "lora.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -17,6 +18,61 @@
 
 namespace basalt::prefill {
 namespace {
+
+// One warp per rank component, one block per token or routed row. Both
+// matmuls use the packed FP32 adapter data, and their scratch is independent
+// of the decode graphs' fixed-size Pair::tmp.
+__global__ void lora_project_kernel(qfn_lora::Pair p, const float* x, float* scratch,
+                                    const int32_t* experts, const int32_t* tokens) {
+    const int64_t t = blockIdx.x;
+    const int r = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int expert = experts ? experts[t] : 0;
+    const float* row = x + (tokens ? (int64_t) tokens[t] : t) * p.in;
+    const float* a = p.a + ((int64_t) expert * 8 + r) * p.in;
+    float sum = 0;
+    for (int i = lane; i < p.in; i += 32) sum = fmaf(row[i], a[i], sum);
+    for (int d = 16; d; d >>= 1) sum += __shfl_down_sync(0xffffffff, sum, d);
+    if (lane == 0) scratch[t * 8 + r] = sum;
+}
+
+__global__ void lora_accumulate_kernel(qfn_lora::Pair p, const float* scratch, float* y,
+                                       const int32_t* experts, int tiles) {
+    const int64_t t = blockIdx.x / tiles;
+    const int i = (blockIdx.x % tiles) * blockDim.x + threadIdx.x;
+    if (i >= p.out) return;
+    const int expert = experts ? experts[t] : 0;
+    const float* b = p.b + ((int64_t) expert * p.out + i) * 8;
+    float sum = 0;
+#pragma unroll
+    for (int r = 0; r < 8; ++r) sum = fmaf(scratch[t * 8 + r], b[r], sum);
+    y[t * p.out + i] += p.scale * sum;
+}
+
+__global__ void lora_group_ids_kernel(const int32_t* ids, const int32_t* slot,
+                                      int32_t* grouped, int64_t rows) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < rows) grouped[slot[i]] = ids[i];
+}
+
+__global__ void lora_gate_attn_kernel(float* attn, const float* q_full, uint16_t* out16,
+                                      int64_t values, int64_t width) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= values) return;
+    const int64_t t = i / width, h = (i / 256) % (width / 256), d = i % 256;
+    const float v = attn[i] * (1.0f / (1.0f + expf(-q_full[t * 2 * width + h * 512 + 256 + d])));
+    attn[i] = v;
+    out16[i] = __half_as_ushort(__float2half_rn(v));
+}
+
+__global__ void lora_swiglu_pair_kernel(float* gate, const float* up, uint16_t* out16,
+                                        int64_t values) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= values) return;
+    const float a = gate[i];
+    const float v = a / (1.0f + __expf(-a)) * up[i];
+    gate[i] = v;
+    out16[i] = __half_as_ushort(__float2half_rn(isnan(v) ? v : fminf(fmaxf(v, -65504.0f), 65504.0f)));
+}
 
 __device__ float gdn_sigmoid(float x) { return 1.0f / (1.0f + __expf(-x)); }
 
@@ -108,6 +164,37 @@ static_assert(kShapeCount == 3, "each shape has its own copy of this file's code
 #include "kernels_body.inc"
 #undef Q4_NS
 #undef Q4_SHAPE
+
+namespace detail {
+
+void lora_add(const qfn_lora::Pair& p, const float* x, float* y, int64_t rows,
+              float* scratch, void* stream, const int32_t* experts, const int32_t* tokens) {
+    if (rows <= 0) return;
+    const int tiles = (p.out + 127) / 128;
+    lora_project_kernel<<<(unsigned) rows, 256, 0, (cudaStream_t) stream>>>(p, x, scratch, experts, tokens);
+    lora_accumulate_kernel<<<(unsigned) (rows * tiles), 128, 0, (cudaStream_t) stream>>>(p, scratch, y, experts, tiles);
+    prefill_flash::check("prefill LoRA");
+}
+
+void lora_group_ids(const int32_t* ids, const int32_t* slot, int32_t* grouped,
+                    int64_t rows, void* stream) {
+    lora_group_ids_kernel<<<gdn_blocks_for(rows), 256, 0, (cudaStream_t) stream>>>(ids, slot, grouped, rows);
+    prefill_flash::check("prefill LoRA grouping");
+}
+
+void lora_gate_attn(float* attn, const float* q_full, uint16_t* out16, int64_t T,
+                    int64_t width, void* stream) {
+    lora_gate_attn_kernel<<<gdn_blocks_for(T * width), 256, 0, (cudaStream_t) stream>>>(attn, q_full, out16, T * width, width);
+    prefill_flash::check("prefill LoRA attention gate");
+}
+
+void lora_swiglu_pair(float* gate, const float* up, uint16_t* out16, int64_t values,
+                      void* stream) {
+    lora_swiglu_pair_kernel<<<gdn_blocks_for(values), 256, 0, (cudaStream_t) stream>>>(gate, up, out16, values);
+    prefill_flash::check("prefill LoRA shared swiglu");
+}
+
+}  // namespace detail
 
 void gdn_gates(const float* ab, const float* dt, const float* ssm_a, float* gate, float* beta, int64_t T, void* stream, int HV) {
     gdn_gates_kernel<<<gdn_blocks_for(T * HV), 256, 0, (cudaStream_t) stream>>>(ab, dt, ssm_a, gate, beta, T, HV);

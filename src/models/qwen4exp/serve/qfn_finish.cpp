@@ -84,7 +84,14 @@ bool QfnRequest::slot_draft_keep(int slot) {
     return !runtime_.batch_spec || runtime_.mtp.copy_store(runtime_.mtp.main_store(), slot, (int64_t) runtime_.live.size(), runtime_.err);
 }
 
-void QfnRequest::slot_set_sampling(int slot) { runtime_.ver.set_slot_sampling(slot, req_sp); }
+void QfnRequest::slot_set_sampling(int slot) {
+    if (runtime_.tandem_active && slot == 1) {
+        req_sp.greedy = true;
+        req_sp.temperature = 0.0f;
+        req_sp.penalty_last_n = 0;
+    }
+    runtime_.ver.set_slot_sampling(slot, req_sp);
+}
 
 void QfnRequest::slot_init(BSlot& sl) {
     if (steer_decode_only()) sl.cvec_from = n;

@@ -40,7 +40,12 @@ std::optional<int> resolve_model_options(Options& o, bool multi_gpu) {
         o.prefill_auto_max = 32768;
         o.prefill_chunk = o.prefill_auto_max;
     }
-    if (!o.mmap_experts && !o.resident_cpu_experts && o.shared_expert_arena.empty() && !o.expert_profile.empty()) {
+    if (o.lora_merge && o.lora_scale != 0) {
+        if (o.mmap_experts || o.resident_cpu_experts || !o.shared_expert_arena.empty() || o.vram_elastic) {
+            basalt::log::error("basalt", "--lora-merge requires a private expert arena without mmap, shared or elastic storage");
+            return 2;
+        }
+    } else if (!o.mmap_experts && !o.resident_cpu_experts && o.shared_expert_arena.empty() && !o.expert_profile.empty()) {
         o.mmap_experts = o.resident_cpu_experts = o.resident_pin = o.resident_soft = true;
         o.resident_headroom = 0;
     }
@@ -62,6 +67,27 @@ std::optional<int> resolve_model_options(Options& o, bool multi_gpu) {
     if (o.resident_cpu_experts && !o.mmap_experts) {
         basalt::log::error("basalt generate", "--resident-cpu-experts requires --mmap-experts");
         return 2;
+    }
+    return std::nullopt;
+}
+
+std::optional<int> resolve_lora_options(Options& o, bool no_spec, bool multiple_cards) {
+    if (o.lora.empty() && (o.lora_scale_given || o.lora_merge)) {
+        basalt::log::error("basalt", "--lora-scale and --lora-merge require --lora");
+        return 2;
+    }
+    if (!o.lora.empty() && o.lora_scale != 0) {
+        if (!o.serve || o.batch > 0 || !no_spec || multiple_cards ||
+            o.peer_device >= 1 || !o.cvec_files.empty() || o.vision || (!o.lora_merge && !o.resident_pin) ||
+            o.route_tail_skip || o.route_prior != 0) {
+            basalt::log::error("basalt", "--lora needs one GPU, --serve --spec 0, pinned experts, default routing, no batch, vision or CV");
+            return 2;
+        }
+        o.profile_adapter = o.lora;
+        o.profile_scale = o.lora_scale;
+        o.profile_merged = o.lora_merge;
+        o.conversation_cache_disk_mib = 0;
+        o.conversation_cache_dir.clear();
     }
     return std::nullopt;
 }

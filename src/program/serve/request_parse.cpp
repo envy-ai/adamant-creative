@@ -124,6 +124,11 @@ Flow Request::parse() {
         return Flow::next;
     }
 
+    if (runtime_.tandem_active && (req_guard || req_logprobs >= 0 || req_ppl >= 0 || req_raw_logit ||
+                                   !req_score_ids.empty() || !req_grammar_text.empty() || req_pin != 0 || req_bias_present)) {
+        std::printf("ERR tandem: unsupported request intervention\n");
+        return Flow::next;
+    }
     if (req_guard && (!runtime_.supports_generation_guards() || req_logprobs != 20 ||
                       geni)) {
         std::printf("ERR bad request: unsupported generation guards configuration\n");

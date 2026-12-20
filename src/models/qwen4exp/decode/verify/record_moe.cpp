@@ -46,12 +46,28 @@ bool Verifier::WindowRecorder::post(int64_t l) {
     const auto& lay = basalt::kernels::cpu::expert_layout();
     // the VRAM groups now; the PCIe groups once the copy engine has landed them in staging.
     // `gy`: the native launch's groups side by side (0: cap, one block row per possible group).
-    auto grouped = [&](const unsigned long long* gp, const int32_t* gs, const int32_t* gn, int64_t gy, float* dst_buf) {
+    auto grouped = [&](const unsigned long long* gp, const int32_t* gs, const int32_t* gn,
+                       const int32_t* gd, const int32_t* gt, int64_t gy, float* dst_buf) {
         // the layer's GGUF formats (i-quant gate/up, Q2_0 / IQ4_NL down)
         const auto& f = lay.fmt[(size_t) l];
         const NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type);
-        native_expert_grouped(L, gp, gs, gn, p_dst, p_tok, cap, cap,
-                              v_.nat_xq_, v_.hit_scratch_, dst_buf, cs, gy);
+        struct Route {
+            qfn_lora::Layer* weights;
+            const int32_t *ids, *dst, *tok, *start, *groups;
+            const float* x;
+            int n;
+            void* stream;
+        } r{qfn_lora::active() ? &qfn_lora::current->layers[l] : nullptr,
+            v_.ids_, gd, gt, gs, gn, v_.mixed_, (int) cap, cs};
+        GroupedResidual residual{&r, [](void* ctx, float* gate, float* up) {
+            auto& p = *static_cast<Route*>(ctx);
+            p.weights->gu_experts.add(p.x, gate, p.n, p.stream, p.ids, p.dst, p.tok, up, p.start, p.groups);
+        }, [](void* ctx, const float* h, float* out) {
+            auto& p = *static_cast<Route*>(ctx);
+            p.weights->down_experts.add(h, out, p.n, p.stream, p.ids, p.dst, nullptr, nullptr, p.start, p.groups);
+        }};
+        native_expert_grouped(L, gp, gs, gn, gd, gt, cap, cap,
+                              v_.nat_xq_, v_.hit_scratch_, dst_buf, cs, gy, r.weights ? &residual : nullptr);
     };
     if (dm) {   // CUDA0's entries straight into their parts rows; the other tiers are read by the combine
         stamp(l, 19);
@@ -117,27 +133,25 @@ bool Verifier::WindowRecorder::post(int64_t l) {
                 ga.landed_stop = v_.dm_->m_w + 60;
             }
             dec_moe_glue(L, ga, v_.hit_scratch_, parts_out, (int) cap, cs);
-        } else if (v_.dm_->vram >= 0) {
+        } else if (v_.dm_->vram >= 0 && !qfn_lora::active()) {
             v_.landed_glue_ = false;
             dec_moe_vram(L, P, v_.nat_xq_, v_.dm_->vscr, parts_out, v_.dm_->vsync, cs, v_.dm_->vram,
                          (int) cap);
         } else {
             v_.landed_glue_ = false;
-            native_expert_grouped(L, P->ptr, P->start, P->counts, P->dst, P->tok, cap, cap,
-                                  v_.nat_xq_, v_.hit_scratch_, parts_out, cs);
+            grouped(P->ptr, P->start, P->counts, P->dst, P->tok, 0, parts_out);
         }
         if (v_.dm_->stage_src != nullptr && v_.batch_rec_) {   // the staged share, once its copy is in staging
             cudaStreamWaitEvent(cs, v_.dm_->st_join, 0);
             PdlScope pst(false);
-            native_expert_grouped(L, P->sptr, P->sstart, P->scounts, P->sdst, P->stok, cap, cap, v_.nat_xq_,
-                                  v_.hit_scratch_, parts_out, cs, kPcieGroupRows);
+            grouped(P->sptr, P->sstart, P->scounts, P->sdst, P->stok, kPcieGroupRows, parts_out);
         }
         stamp(l, 20);
         stamp(l, 21);
         stamp(l, 22);
     } else if (v_.ar_on()) {
         stamp(l, 19);
-        grouped(p_ptr, p_start, p_counts, 0, parts_out);
+        grouped(p_ptr, p_start, p_counts, p_dst, p_tok, 0, parts_out);
         stamp(l, 20);
     } else {
         if (v_.device_plan_) {   // skipped when the device planned this group (all its experts resident)
@@ -148,7 +162,7 @@ bool Verifier::WindowRecorder::post(int64_t l) {
             copy_i32_from_mapped(pl, v_.m_plan_, v_.plan_i32_, cs);
         }
         stamp(l, 19);
-        grouped(p_ptr, p_start, p_counts, 0, hit_out);
+        grouped(p_ptr, p_start, p_counts, p_dst, p_tok, 0, hit_out);
         stamp(l, 20);
         if (v_.device_plan_) wait_flag_ge_or(v_.m_flagB_, ring, v_.skip_, cs);
         else wait_flag_ge(v_.m_flagB_, ring, cs);                 // the PCIe groups are planned
@@ -161,7 +175,7 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         stamp(l, 21);
         // the PCIe share is pcie_frac of the misses: a few groups when the cache is cold, usually none (none when the
         // share is 0), so its launch is kPcieGroupRows block rows striding over the groups, not cap of them
-        grouped(p_ptr2, p_start2, p_counts + 2, kPcieGroupRows, hit_out);
+        grouped(p_ptr2, p_start2, p_counts + 2, p_dst, p_tok, kPcieGroupRows, hit_out);
         stamp(l, 22);
         if (v_.device_plan_) {   // no CPU share when the device planned the group: its rows are zeros
             wait_flag_ge_or(v_.m_flag_, ring, v_.skip_, cs);

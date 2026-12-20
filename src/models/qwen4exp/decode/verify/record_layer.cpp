@@ -74,6 +74,11 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                 if (ple_fork) cudaStreamWaitEvent(cs, v_.ev_join_, 0);
                 else bf16_gemv_fp32_mmvf_multi(v_.ple_, N, ss.ple.w.value_bf16,
                                                v_.z_, N, N, N, n, cs);
+                if (qfn_lora::active()) {
+                    auto& a = qfn_lora::current->layers[l];
+                    a.ple_key.add(v_.ple_, v_.xn_, n, cs);
+                    a.ple_value.add(v_.ple_, v_.z_, n, cs);
+                }
             } catch (const std::exception& e) {
                 err = std::string("verify PLE multi: ") + e.what();
                 return false;
@@ -117,7 +122,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         h.mixed = v_.mixed_; h.xn = v_.xn_;
         return h;
     };
-    const bool read_q8 = dec_hc && hc_fused_q8_rows_ok();
+    const bool read_q8 = !qfn_lora::active() && dec_hc && hc_fused_q8_rows_ok();
     const WeightRef* w_router = v.get("ffn_gate_inp.weight");
     const bool router_multi = w_router != nullptr && native_router_supported(NE, K);
     const bool router_hc = router_multi && NE == 512 && K == 10;   // the fused hc read's router is built for 512 experts, 10 picks
@@ -186,7 +191,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     ring_fork = pk_ring;
     // the read writes the q8_1 rows, post's gate/up launch plans CUDA0's share
     glue_on = false;
-    if (pk_ring && v_.dm_->ptab0 != nullptr && dec_hc && router_multi && hc_fused_q8_rows_ok()) {
+    if (!qfn_lora::active() && pk_ring && v_.dm_->ptab0 != nullptr && dec_hc && router_multi && hc_fused_q8_rows_ok()) {
         const auto& f = basalt::kernels::cpu::expert_layout().fmt[(size_t) l];
         glue_on = v_.dm_->vram < 0 && dec_moe_glue_ok(native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type));
         if (!glue_on) note_fallback("glue off for the layer's experts", f.gu_type, f.d_type);
@@ -337,6 +342,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             !native_of(wsd, v.name("ffn_down_shexp.weight"), err))
             return false;
         NativeSharedWeights nsw;
+        if (qfn_lora::active()) nsw.lora_layer = (int) l;
         nsw.gate_type = wsg->native_type; nsw.gate_data = wsg->native_data;
         nsw.up_type = wsu->native_type; nsw.up_data = wsu->native_data;
         nsw.down_type = wsd->native_type; nsw.down_data = wsd->native_data;

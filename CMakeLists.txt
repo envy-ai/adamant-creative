@@ -139,6 +139,7 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
   src/models/qwen4exp/load/model.cpp
   src/models/qwen4exp/load/layer_plan.cpp
   src/models/qwen4exp/load/weights.cpp
+  src/models/qwen4exp/load/lora.cpp
   src/models/qwen4exp/load/vision.cpp
   src/models/qwen4exp/load/sessions.cpp
   src/models/qwen4exp/load/sources.cpp
@@ -152,6 +153,7 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
   src/models/qwen4exp/load/prefill.cpp
   src/models/qwen4exp/load/decode.cpp
   src/models/qwen4exp/serve/batch.cpp
+  src/models/qwen4exp/serve/tandem.cpp
   src/models/qwen4exp/serve/batch_pipeline.cpp
   src/models/qwen4exp/serve/qfn_commands.cpp
   src/models/qwen4exp/serve/qfn_restore.cpp
@@ -783,6 +785,18 @@ target_include_directories(gdn_chunk_a3b_parity PRIVATE ${CMAKE_SOURCE_DIR}/incl
 basalt_gpu_test(NAME gdn_chunk_a3b_parity COMMAND gdn_chunk_a3b_parity)
 # the hyper-connection reads and prompt-path products on matrices held only as 8-bit copies
 # against the bf16 ones (GPU, synthetic, no model; --bench adds timings)
+add_executable(lora_options_test tests/models/qwen4exp/cli/lora_options_test.cpp)
+target_link_libraries(lora_options_test PRIVATE model_qwen4exp)
+add_test(NAME lora_options_test COMMAND lora_options_test)
+
+add_executable(lora_quant_parity tests/models/qwen4exp/kernels/lora_quant_parity.cpp src/models/qwen4exp/load/lora_quant.cpp)
+target_link_libraries(lora_quant_parity PRIVATE ggml_quants)
+add_test(NAME lora_quant_parity COMMAND lora_quant_parity)
+
+add_executable(lora_parity tests/models/qwen4exp/kernels/lora_parity.cpp)
+target_include_directories(lora_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(lora_parity PRIVATE model_qwen4exp_prefill model_qwen4exp_kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME lora_parity COMMAND lora_parity)
 add_executable(hc8_parity tests/models/qwen4exp/kernels/hc8_parity.cpp)
 target_include_directories(hc8_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(hc8_parity PRIVATE model_qwen4exp_prefill model_qwen4exp_kernels ${_gpu_runtime_target})
@@ -1269,7 +1283,8 @@ target_link_libraries(kernels_cpu PUBLIC Threads::Threads platform)
 # products, and the prompt path's MMQ kernels.  Nothing is fetched at build time.
 add_library(ggml_quants STATIC src/kernels/cpu/ggml/ggml_quants.c)
 target_include_directories(ggml_quants PUBLIC include PRIVATE src/kernels/cpu/ggml)
-set_target_properties(ggml_quants PROPERTIES C_STANDARD 11 C_EXTENSIONS ON POSITION_INDEPENDENT_CODE ON)
+# Keep the internal quantizers local when the optional llama backend links its own GGML.
+set_target_properties(ggml_quants PROPERTIES C_VISIBILITY_PRESET hidden C_STANDARD 11 C_EXTENSIONS ON POSITION_INDEPENDENT_CODE ON)
 # Quantization rounds the product before the integer-rounding offset is added.
 if(NOT MSVC)
   target_compile_options(ggml_quants PRIVATE -ffp-contract=off)

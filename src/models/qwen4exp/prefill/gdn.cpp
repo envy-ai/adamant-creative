@@ -19,6 +19,11 @@ bool Prefill::Run::Chunk::gdn(const core::LayerView& v) {
     float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
     if (!native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), err)) return false;
     if (!native_proj(m.gemm, wg, m.mixed_h, m.z, T, v.name("attn_gate.weight"), err)) return false;
+    if (qfn_lora::active()) {
+        const auto& a = qfn_lora::current->layers[v.layer()];
+        lora_add(a.q, m.mixed, m.qkv, T, m.lora_tmp, m.cs);
+        lora_add(a.v, m.mixed, m.z, T, m.lora_tmp, m.cs);
+    }
     if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, T, v.name("ssm_alpha.weight"), err, 2 * HV)) return false;
     if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV)) return false;
     gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, m.cs, (int) HV);
@@ -27,6 +32,8 @@ bool Prefill::Run::Chunk::gdn(const core::LayerView& v) {
     gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.qkv, m.y, m.y_h, T, m.cs,
                    (int) HV);
     if (!native_proj(m.gemm, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err)) return false;
+    if (qfn_lora::active())
+        lora_add(qfn_lora::current->layers[v.layer()].o, m.y, m.bo, T, m.lora_tmp, m.cs);
     ++gdn_index;
     return true;
 }

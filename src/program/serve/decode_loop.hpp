@@ -39,7 +39,7 @@ Flow Request::decode_loop(B& b) {
     std::vector<float> raw_logits;
     std::vector<double> decision_scores;
     const std::vector<int64_t>& eos_ids = runtime_.o.eos_ids;
-    while (!cancelled && produced_n < max_new && (!in_slot || solo_req)) {   // (a batch slot's first token comes from the batch window)
+    while (!runtime_.tandem_active && !cancelled && produced_n < max_new && (!in_slot || solo_req)) {   // (a batch slot's first token comes from the batch window)
         int T = 1;
         if constexpr (kSpec) T = b.draft_window();
         if (first_window) T = (int) (n - fold_p0);

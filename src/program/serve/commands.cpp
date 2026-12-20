@@ -33,10 +33,12 @@ std::vector<ImgKey> Runtime::imgs_below(const std::vector<ImgKey>& all, int64_t 
     return v;
 }
 
-bool Runtime::batch_on() { for (const BSlot& b : bs) if (b.active) return true; return false; }
+bool Runtime::batch_on() { if (tandem_active) return false; for (const BSlot& b : bs) if (b.active) return true; return false; }
 
 Flow Runtime::dispatch() {
-    if (batch_on() || windows_in_flight()) {
+    if (tandem_active) {
+        if (!next_line(line)) return Flow::quit;
+    } else if (batch_on() || windows_in_flight()) {
         if (!try_next_line(line)) {
             const BusyClock busy(busy_s, busy_on, busy_from);
             if (!next_batch_window()) return Flow::error;
@@ -61,6 +63,19 @@ Flow Runtime::dispatch() {
         }
         if (!got && !next_line(line)) return Flow::quit;
     }
+    if (line == "TBEGIN" || line == "TEND" || line.rfind("TSTEP ", 0) == 0 ||
+        line.rfind("TSAVE ", 0) == 0 || line.rfind("TRESTORE ", 0) == 0 || line.rfind("TDIGEST ", 0) == 0) {
+        const BusyClock busy(busy_s, busy_on, busy_from);
+        tandem_command(line);
+        std::fflush(stdout);
+        return Flow::next;
+    }
+    if (tandem_active && line.rfind("BGEN ", 0) != 0 && line != "QUIT") {
+        std::printf("ERR tandem: command unavailable\n");
+        std::fflush(stdout);
+        return Flow::next;
+    }
+    if (tandem_active && line == "QUIT") tandem_command("TEND");
     // --batch: BSTOP <slot> ends that slot at its next batch window; BGEN <slot> <max_new> ... reads the
     // request's prompt and first token as a GEN 1, then continues it in that slot
     if (line.rfind("BSTOP ", 0) == 0) {

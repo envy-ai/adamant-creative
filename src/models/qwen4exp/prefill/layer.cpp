@@ -36,9 +36,10 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             err = "prefill: " + su + " is not a resident BF16 tensor of the hc shape";
             return false;
         }
-        // the attention half reads only the BF16 and FP16 images of the mixed rows
+        // The attention half's base weights read the BF16 and FP16 images;
+        // an active adapter also consumes the full-precision mixed rows.
         up_mix(m.gemm, (const uint16_t*) wu->data, m.lo16, m.gated, m.R, m.grs, (const float*) wn->data,
-               half == 0 ? nullptr : m.mixed, m.mixed_bf, m.mixed_h, T, m.cs);
+               half == 0 && !qfn_lora::active() ? nullptr : m.mixed, m.mixed_bf, m.mixed_h, T, m.cs);
         if (!bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err)) return false;
 
         if (half == 0 && !core::is_qsa_layer(g, l)) {

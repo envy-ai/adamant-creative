@@ -13,6 +13,7 @@ constexpr int MAXK = 16;   // n_embd up to 4096, held in registers between the d
 
 Cvec g_cvec;                 // the description; its device pointers are the uploading device's
 bool g_on_host = false;
+float g_multiplier = 1.0f;
 // the tables on every device that holds them (a layer split applies the vector on several)
 constexpr int kDevices = 64;
 struct DevTables { float* dir = nullptr; float* s = nullptr; int* on = nullptr; };
@@ -117,6 +118,7 @@ bool cvec_upload(const std::vector<float>& dir, const std::vector<float>& s, int
     g_dir_host = dir;
     g_s_host = s;
     g_on_host = true;
+    g_multiplier = 1.0f;
     if (!upload_here(err)) return false;
     const DevTables& t = g_dev[cur_device()];
     g_cvec.dir = t.dir;
@@ -135,19 +137,58 @@ bool cvec_upload(const std::vector<float>& dir, const std::vector<float>& s, int
 
 bool cvec_replicate(std::string& err) { return !g_cvec.loaded() || upload_here(err); }
 
-void cvec_set_enabled(bool on) {
-    if (!g_cvec.loaded() || on == g_on_host) return;
+static bool set_enabled(bool on, std::string& err) {
+    if (!g_cvec.loaded() || on == g_on_host) return true;
     int prev = 0;
     cudaGetDevice(&prev);
     const int v = on ? 1 : 0;
     for (int d = 0; d < kDevices; ++d) {
         if (g_dev[d].on == nullptr) continue;
         cudaSetDevice(d);
-        cudaDeviceSynchronize();   // nothing in flight may still read the flag
-        cudaMemcpy(g_dev[d].on, &v, sizeof(int), cudaMemcpyHostToDevice);
+        auto status = cudaDeviceSynchronize();
+        if (status == cudaSuccess) status = cudaMemcpy(g_dev[d].on, &v, sizeof(int), cudaMemcpyHostToDevice);
+        if (status != cudaSuccess) {
+            cudaSetDevice(prev);
+            err = std::string("control vector: ") + cudaGetErrorString(status);
+            return false;
+        }
     }
     cudaSetDevice(prev);
     g_on_host = on;
+    return true;
+}
+
+void cvec_set_enabled(bool on) {
+    std::string unused;
+    set_enabled(on, unused);
+}
+
+bool cvec_set_multiplier(float multiplier, std::string& err) {
+    if (!g_cvec.loaded() || g_cvec.mode != 1 || !(multiplier >= 0.0f && multiplier <= 1.0f)) {
+        err = "control vector: invalid additive multiplier";
+        return false;
+    }
+    if (multiplier != 0.0f && multiplier != g_multiplier) {
+        std::vector<float> scaled = g_dir_host;
+        for (float& x : scaled) x *= multiplier;
+        int prev = 0;
+        cudaGetDevice(&prev);
+        for (int d = 0; d < kDevices; ++d) {
+            if (g_dev[d].dir == nullptr) continue;
+            cudaSetDevice(d);
+            auto status = cudaDeviceSynchronize();
+            if (status == cudaSuccess)
+                status = cudaMemcpy(g_dev[d].dir, scaled.data(), scaled.size() * sizeof(float), cudaMemcpyHostToDevice);
+            if (status != cudaSuccess) {
+                cudaSetDevice(prev);
+                err = std::string("control vector: ") + cudaGetErrorString(status);
+                return false;
+            }
+        }
+        cudaSetDevice(prev);
+        g_multiplier = multiplier;
+    }
+    return set_enabled(multiplier != 0.0f, err);
 }
 
 bool cvec_enabled() { return g_cvec.loaded() && g_on_host; }

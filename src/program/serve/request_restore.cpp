@@ -151,13 +151,13 @@ Flow Request::restore() {
                 slot_tokens = (int64_t) c.ids.size();
                 slot_ck = &c;
             }
-    parked = runtime_.conversations->best(ids32, runtime_.req_imgs, want_cvec);
+    if (!runtime_.tandem_active) parked = runtime_.conversations->best(ids32, runtime_.req_imgs, want_cvec);
 
     in_tokens = parked.tokens;   // where the incoming image continues: the RAM tier's match or the disk's
     in_live = parked.live;
     // the disk tier, when it holds a longer start than every other source: read back cut at its match, after the
     // RAM guard's wait below (the read takes RAM)
-    on_disk = runtime_.disk.enabled() ? runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, want_cvec)
+    on_disk = !runtime_.tandem_active && runtime_.disk.enabled() ? runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, want_cvec)
                        : basalt::core::ConversationStore::Match{};
     from_disk = on_disk.tokens > std::max({resume, slot_tokens, parked.tokens});
     if (!from_disk && parked.tokens > std::max(resume, slot_tokens)) incoming.emplace(runtime_.conversations->take(parked.index));
@@ -231,7 +231,7 @@ Flow Request::restore() {
             in_tokens = on_disk.tokens;
             in_live = true;
         }
-        if (!incoming) {   // not read: the RAM tier's match, when the shed left one
+        if (!runtime_.tandem_active && !incoming) {   // not read: the RAM tier's match, when the shed left one
             const auto again = runtime_.conversations->best(ids32, runtime_.req_imgs, want_cvec);
             if (again.tokens > std::max(resume, slot_tokens)) {
                 incoming.emplace(runtime_.conversations->take(again.index));
@@ -324,7 +324,12 @@ Flow Request::restore() {
         runtime_.checks.clear();
         runtime_.cvec_cached = want_cvec;
     }
+    if (runtime_.tandem_active) runtime_.err.clear();
     set_cvec();
+    if (runtime_.tandem_active && !runtime_.err.empty()) {
+        std::printf("ERR %s\n", runtime_.err.c_str());
+        return Flow::next;
+    }
     // this request rewrites every cell from `resume` on, so a checkpoint past it (or not on this prompt's
     // path) no longer has its cells; the ones kept are prefixes of both the old tokens and the new
     runtime_.checks.erase(std::remove_if(runtime_.checks.begin(), runtime_.checks.end(), [&](const ConvCheckpoint& c) {

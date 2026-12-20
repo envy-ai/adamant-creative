@@ -13,7 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 from serve.api import responses as responses_api
-from serve.api import systemone
+from serve.api import systemone, tandem
 from serve.api.sessions import SessionMiss
 from serve.api.responses import error_body as responses_error_body
 from serve import ROOT
@@ -343,6 +343,7 @@ def make_handler(target: Service | Router):
                 load = shown.load_progress()
                 self._json(200, {"status": "ok", "max_context": shown.engine.max_context, "model": shown.model,
                                  "tinybrain_sessions": int(self._sessions_available(shown)),
+                                 "tandem": int(getattr(shown.engine, "info", {}).get("tandem") == 1),
                                  "generation_guards": int(guards_available(shown)),
                                  "creative_decoding": int(creative_available(shown)),
                                  "token_prefix": int(creative_available(shown)),
@@ -418,6 +419,8 @@ def make_handler(target: Service | Router):
                 req = json.loads(self._body() or b"{}")
                 if not isinstance(req, dict):
                     raise ValueError("send a JSON object")
+                if "tandem" in req and path != "/v1/chat/completions":
+                    raise ValueError("tandem requires Chat Completions")
                 if "adamant_session" in req and path not in ("/v1/chat/completions", "/v1/adamant/sessions/continue"):
                     raise ValueError("adamant_session requires a chat session endpoint")
                 if path == "/v1/adamant/sessions/release":
@@ -488,7 +491,9 @@ def make_handler(target: Service | Router):
                 elif path == "/v1/adamant/sessions/continue":
                     self._session_chat(req, continuing=True)
                 elif path == "/v1/chat/completions":
-                    if "adamant_session" in req:
+                    if "tandem" in req:
+                        self._tandem(req)
+                    elif "adamant_session" in req:
                         self._session_chat(req, continuing=False)
                     else:
                         self._openai(req)
@@ -659,6 +664,28 @@ def make_handler(target: Service | Router):
                 self._json(404, {"type": "error", "error": {"type": "not_found_error", "message": text}})
             else:
                 self._json(404, responses_error_body(text, "invalid_request_error", "model", "model_not_found"))
+
+        def _tandem(self, req):
+            self._take_turn()
+            cancel = self._client_cancel()
+            service = self.svc
+            while not service.fifo.acquire(timeout=TURN_POLL_S):
+                if cancel.is_set():
+                    raise ClientGone
+            try:
+                service.ensure_loaded()
+                with service.status_lock:
+                    service.scoring += 1
+            finally:
+                service.fifo.release()
+            try:
+                result = tandem.generate(service, req, cancel)
+            finally:
+                with service.status_lock:
+                    service.scoring -= 1
+                    service.last_request_at = time.time()
+                    service.requests_done += 1
+            self._json(200, result)
 
         def _systemone(self, state, questions):
             answers = {}

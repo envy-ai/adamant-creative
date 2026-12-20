@@ -18,6 +18,33 @@ namespace {
 constexpr uint64_t pack_head(uint32_t epoch, uint32_t n, uint32_t i) {
     return ((uint64_t) epoch << 32) | ((uint64_t) n << 16) | (uint64_t) i;
 }
+
+float sum4(__m128 v) {
+    v = _mm_add_ps(v, _mm_movehl_ps(v, v));
+    return _mm_cvtss_f32(_mm_add_ss(v, _mm_shuffle_ps(v, v, 1)));
+}
+
+void rank8_project(const float* a, const float* x, int n, float* rank) {
+    for (int r = 0; r < 8; ++r) {
+        const float* row = a + (size_t) r * n;
+        __m128 s0 = _mm_setzero_ps(), s1 = s0, s2 = s0, s3 = s0;
+        int i = 0;
+        for (; i + 16 <= n; i += 16) {
+            s0 = _mm_add_ps(s0, _mm_mul_ps(_mm_loadu_ps(row + i), _mm_loadu_ps(x + i)));
+            s1 = _mm_add_ps(s1, _mm_mul_ps(_mm_loadu_ps(row + i + 4), _mm_loadu_ps(x + i + 4)));
+            s2 = _mm_add_ps(s2, _mm_mul_ps(_mm_loadu_ps(row + i + 8), _mm_loadu_ps(x + i + 8)));
+            s3 = _mm_add_ps(s3, _mm_mul_ps(_mm_loadu_ps(row + i + 12), _mm_loadu_ps(x + i + 12)));
+        }
+        float v = sum4(_mm_add_ps(_mm_add_ps(s0, s1), _mm_add_ps(s2, s3)));
+        for (; i < n; ++i) v += row[i] * x[i];
+        rank[r] = v;
+    }
+}
+
+float rank8_dot(const float* b, const float* rank) {
+    return sum4(_mm_add_ps(_mm_mul_ps(_mm_loadu_ps(b), _mm_loadu_ps(rank)),
+                           _mm_mul_ps(_mm_loadu_ps(b + 4), _mm_loadu_ps(rank + 4))));
+}
 }  // namespace
 
 std::vector<int> physical_cores(bool skip_first, PoolAffinity affinity) {
@@ -275,8 +302,11 @@ void ExpertPool::drain(int id, uint32_t epoch) {
         } else {
             // a native layer in one batch: gate/up parts, then down parts, each down part after its expert's quantize
             const int n = fused_n_, pg = fused_gu_parts_, pd = fused_d_parts_;
-            if ((int) i < n * pg) {
-                const int e = (int) i / pg, part = (int) i % pg;
+            const int task = (int) i - fused_projects_;
+            if (task < 0) {
+                lora_project_gu((int) i);
+            } else if (task < n * pg) {
+                const int e = task / pg, part = task % pg;
                 native_gu_range(e, part_row(part, pg, (int) nfmt_->n_ff), part_row(part + 1, pg, (int) nfmt_->n_ff));
                 FusedExpert& fe = fused_[(size_t) e];
                 if (fe.gu_left.fetch_sub(1, std::memory_order_acq_rel) == 1) {
@@ -284,7 +314,7 @@ void ExpertPool::drain(int id, uint32_t epoch) {
                     fe.ready.store(1, std::memory_order_release);
                 }
             } else {
-                const int k = (int) i - n * pg, e = k / pd, part = k % pd;
+                const int k = task - n * pg, e = k / pd, part = k % pd;
                 const int r0 = part_row(part, pd, (int) nfmt_->n_embd), r1 = part_row(part + 1, pd, (int) nfmt_->n_embd);
                 // every gate/up task is claimed before any down task, so this waits only for tasks already running;
                 // the wait would leave the memory bus idle, so it first pulls this part's down rows into the cache
@@ -316,18 +346,51 @@ void ExpertPool::prefetch_until_ready(int e, const uint8_t* p, size_t bytes) con
     }
 }
 
+void ExpertPool::lora_project_gu(int e) {
+    const ExpertJobMulti& j = mjobs_[e];
+    if (j.lora.gu_a)
+        for (int t = 0; t < j.nt; ++t)
+            rank8_project(j.lora.gu_a, j.x[t], (int) nfmt_->n_embd, split_multi_[(size_t) e].gu_rank[t]);
+    fused_[(size_t) e].projected.store(true, std::memory_order_release);
+}
+
 void ExpertPool::native_gu_range(int e, int r0, int r1) {
     SplitBufMulti& sb = split_multi_[(size_t) e];
     const ExpertJobMulti& j = mjobs_[e];
-    if (q2_native_kernels(nfmt_->gu_type)) {
-        // a native Q2_0 pack: gate and up rows on the Q2_0 kernels, then SwiGLU
+    const bool q2 = q2_native_kernels(nfmt_->gu_type);
+    if (q2 || j.lora.gu_a) {
         thread_local float gbuf[MAXT][kNativeMaxFF], ubuf[MAXT][kNativeMaxFF];
         float* gp[MAXT];
         float* up[MAXT];
         for (int t = 0; t < j.nt; ++t) { gp[t] = gbuf[t]; up[t] = ubuf[t]; }
-        const int nbk = (int) (nfmt_->n_embd / 64);
-        q2_rows_any(j.blob, nfmt_->gu_row, nbk, j.act, j.nt, gp, r0, r1);
-        q2_rows_any(j.blob + nfmt_->up_off, nfmt_->gu_row, nbk, j.act, j.nt, up, r0, r1);
+        if (q2) {
+            const int nbk = (int) (nfmt_->n_embd / 64);
+            q2_rows_any(j.blob, nfmt_->gu_row, nbk, j.act, j.nt, gp, r0, r1);
+            q2_rows_any(j.blob + nfmt_->up_off, nfmt_->gu_row, nbk, j.act, j.nt, up, r0, r1);
+        } else {
+            native_gu_dot_rows(*nfmt_, j.blob, j.nact, j.nt, gp, up, r0, r1);
+        }
+        if (j.lora.gu_a) {
+            StallClock clock;
+            while (!fused_[(size_t) e].projected.load(std::memory_order_acquire)) {
+                clock.pause(periodic_yield_);
+                if (clock.expired(done_.load(std::memory_order_relaxed))) {
+                    basalt::log::error("basalt", "the CPU expert pool stalled: LoRA projection of expert %d", e);
+                    stalled();
+                }
+            }
+            const float* b = j.lora.gu_b;
+            const float* bu = b + (size_t) nfmt_->n_ff * 8;
+            for (int t = 0; t < j.nt; ++t)
+                for (int r = r0; r < r1; ++r) {
+                    gbuf[t][r] += j.lora.scale * rank8_dot(b + (size_t) r * 8, sb.gu_rank[t]);
+                    ubuf[t][r] += j.lora.scale * rank8_dot(bu + (size_t) r * 8, sb.gu_rank[t]);
+                    if (nfmt_->swiglu_limit > 0.f) {
+                        gbuf[t][r] = std::fmin(gbuf[t][r], nfmt_->swiglu_limit);
+                        ubuf[t][r] = std::fmax(std::fmin(ubuf[t][r], nfmt_->swiglu_limit), -nfmt_->swiglu_limit);
+                    }
+                }
+        }
         for (int t = 0; t < j.nt; ++t)
             for (int r = r0; r < r1; ++r)
                 sb.ff[t][r] = (gbuf[t][r] / (1.f + std::exp(-gbuf[t][r]))) * ubuf[t][r];
@@ -346,18 +409,25 @@ void ExpertPool::native_down_range(int e, int r0, int r1) {
         const ActQ* a2[MAXT];
         for (int t = 0; t < j.nt; ++t) a2[t] = &sb.a2[t];
         q2_rows_any(j.blob + nfmt_->down_off, nfmt_->d_row, (int) (nfmt_->n_ff / 64), a2, j.nt, j.out, r0, r1);
-        return;
+    } else {
+        const void* hq[MAXT];
+        for (int t = 0; t < j.nt; ++t) hq[t] = sb.hq[t];
+        native_down_rows(*nfmt_, j.blob, hq, j.nt, j.out, r0, r1);
     }
-    const void* hq[MAXT];
-    for (int t = 0; t < j.nt; ++t) hq[t] = sb.hq[t];
-    native_down_rows(*nfmt_, j.blob, hq, j.nt, j.out, r0, r1);
+    if (j.lora.down_a)
+        for (int t = 0; t < j.nt; ++t)
+            for (int r = r0; r < r1; ++r)
+                j.out[t][r] += j.lora.scale * rank8_dot(j.lora.down_b + (size_t) r * 8, sb.down_rank[t]);
 }
 
 void ExpertPool::native_quantize(int e) {
     SplitBufMulti& sb = split_multi_[(size_t) e];
-    for (int t = 0; t < mjobs_[e].nt; ++t)
+    const ExpertJobMulti& j = mjobs_[e];
+    for (int t = 0; t < j.nt; ++t) {
+        if (j.lora.down_a) rank8_project(j.lora.down_a, sb.ff[t], (int) nfmt_->n_ff, sb.down_rank[t]);
         if (q2_native_kernels(nfmt_->d_type)) act_quant_any(sb.ff[t], (int) nfmt_->n_ff, sb.a2[t]);
         else native_quant_h(*nfmt_, sb.ff[t], sb.hq[t]);
+    }
 }
 
 int ExpertPool::set_active_workers(int k) {
@@ -423,11 +493,16 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
     fused_tail_ = threads;
     fused_gu_parts_ = (std::min)((int) f.n_ff, (std::max)(1, (int) std::lround(kTasksPerThread * threads * gu_share / nb)));
     fused_d_parts_ = (std::min)((int) f.n_embd, (std::max)(1, (int) std::lround(kTasksPerThread * threads * (1.0 - gu_share) / nb)));
+    fused_projects_ = 0;
     for (int e = 0; e < nb; ++e) {
         fused_[(size_t) e].gu_left.store(fused_gu_parts_, std::memory_order_relaxed);
         fused_[(size_t) e].ready.store(0, std::memory_order_relaxed);
+        if (jobs[e].lora.gu_a) {
+            fused_projects_ = nb;
+            fused_[(size_t) e].projected.store(false, std::memory_order_relaxed);
+        }
     }
-    return nb * (fused_gu_parts_ + fused_d_parts_);
+    return fused_projects_ + nb * (fused_gu_parts_ + fused_d_parts_);
 }
 
 void ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n) {

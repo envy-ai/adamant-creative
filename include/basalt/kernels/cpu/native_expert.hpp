@@ -54,6 +54,9 @@ inline constexpr size_t kNvfp4Tail = 16;
 /// s_gate and s_up first).
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1);
+/// The native gate/up dots before SwiGLU, including per-expert scales if present.
+void native_gu_dot_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt,
+                        float* const* gate, float* const* up, int r0, int r1);
 /// out[t][r] = down_r . hq[t] for rows r in [r0, r1) (NVFP4: times s_down).
 void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out,
                       int r0, int r1);

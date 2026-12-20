@@ -229,6 +229,43 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
     else gu_rows_ggml<false>(f, blob, act, nt, ff, r0, r1, sg, su);
 }
 
+void native_gu_dot_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt,
+                        float* const* gate, float* const* up, int r0, int r1) {
+    static const bool avx512 = cpu_avx512_ok(), avx2 = cpu_avx2_ok();
+    const int n = (int) f.n_embd;
+    const uint8_t* u = blob + f.up_off;
+    if (f.up_act_off == 0 && f.swiglu_limit <= 0.f && !f.tail) {
+        if (avx512 && iq512_supported(f.gu_type) && iq512_supported(f.up_type)) {
+            iq512_rows(f.gu_type, blob, f.gu_row, n, act, nt, gate, r0, r1);
+            iq512_rows(f.up_type, u, f.up_row, n, act, nt, up, r0, r1);
+            return;
+        }
+        if (!avx512 && avx2 && iq256_supported(f.gu_type) && iq256_supported(f.up_type)) {
+            iq256_rows(f.gu_type, blob, f.gu_row, n, act, nt, gate, r0, r1);
+            iq256_rows(f.up_type, u, f.up_row, n, act, nt, up, r0, r1);
+            return;
+        }
+    }
+    float sg = 1.f, su = 1.f;
+    if (f.tail) {
+        std::memcpy(&sg, blob + f.bytes - f.tail, 4);
+        std::memcpy(&su, blob + f.bytes - f.tail + 4, 4);
+    }
+    const ggml_vec_dot_t dot_g = traits(f.gu_type)->vec_dot, dot_u = traits(f.up_type)->vec_dot;
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t* gr = blob + (size_t) r * f.gu_row;
+        const uint8_t* ur = u + (size_t) r * f.up_row;
+        for (int t = 0; t < nt; ++t) {
+            dot_g(n, gate[t] + r, 0, gr, 0, act[t], 0, 1);
+            dot_u(n, up[t] + r, 0, ur, 0, static_cast<const uint8_t*>(act[t]) + f.up_act_off, 0, 1);
+            if (f.tail) {
+                gate[t][r] *= sg;
+                up[t][r] *= su;
+            }
+        }
+    }
+}
+
 void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out,
                       int r0, int r1) {
     // IQ4_NL down rows: the AVX-2 multi-token kernel decodes the nibbles once per block instead of once per token;

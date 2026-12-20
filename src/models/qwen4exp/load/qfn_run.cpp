@@ -243,6 +243,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     if (const auto code = cli::validate_kv_streaming(o)) return *code;
     basalt::core::qsa_set_kv_resident(o.kv_resident);
     const bool no_spec = cli::normalize_speculation_options(o);
+    if (const auto code = cli::resolve_lora_options(o, no_spec, multi_gpu || chosen_cards.size() > 1)) return *code;
     basalt::core::layer_set_shared_early(true);
     {
         // the source tensors hold the PLE table

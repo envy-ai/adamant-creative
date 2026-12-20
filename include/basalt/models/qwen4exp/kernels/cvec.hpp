@@ -52,6 +52,7 @@ bool cvec_replicate(std::string& err);
 /// between requests.
 void cvec_set_enabled(bool on);
 bool cvec_enabled();
+bool cvec_set_multiplier(float multiplier, std::string& err);
 
 /// Layer `layer`'s vector on T tokens' residual stacks (`R + t * r_ld`, hc streams of n_embd).  With `write`, the
 /// pending FFN write `R += bo * 2 sigmoid(inj / hc)` (the fused read's arithmetic) is applied first, for callers

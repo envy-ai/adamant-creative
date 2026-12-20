@@ -1,3 +1,5 @@
+#include "basalt/models/qwen4exp/lora.hpp"
+#include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
 
@@ -89,6 +91,18 @@ int weights(Context& context) {
     basalt::log::info("basalt generate", "%llu MiB of weights loaded from %s in %.1f s (%zu tensors "
                          "skipped: served from the source tensors)",
                  (unsigned long long) (pool_bytes >> 20), o.model.c_str(), load_s(), skip.size());
+    qfn_lora::Adapter adapter;
+    if (!o.lora.empty()) {
+        const auto* head = wt.find("output.weight");
+        if (!head || head->ne1 != 248320 || g.n_layers != 48 || g.n_expert != 512 ||
+            g.n_embd != 2560 || g.n_ff != 640 || K != 10 || g.hc != 4 || g.hc_lr != 320 ||
+            g.qsa_interval != 4 || g.n_head != 24 || g.n_head_kv != 2 || g.head_dim != 256 ||
+            g.ssm_state_size != 128 || g.ssm_k_heads != 16 || g.ssm_v_heads != 48 ||
+            g.ssm_conv_channels != 10240 || g.ssm_value_dim != 6144)
+            return fatal_start_error("LoRA requires 48x512 Flash-Next");
+        adapter.merge_requested = o.lora_merge && o.lora_scale != 0;
+        if (!adapter.load(o.lora, o.lora_scale, wt, err)) return fatal_start_error(err);
+    }
     if (!hc8_names.empty()) {
         // the matrices held only as 8-bit copies are registered from the model file's table
         for (const std::string& n : hc8_names) {
@@ -117,6 +131,7 @@ int weights(Context& context) {
             basalt::log::error("basalt generate", "native dense projections: %s", err.c_str());
             return 1;
         }
+        if (adapter.merge_requested && !adapter.merge_dense(wt, err)) return fatal_start_error(err);
         basalt::log::info("basalt generate", "%zu native projection matrices, %.2f MiB of weights, in %.1f s",
                      native_dense.tensor_count(), (double) native_dense.weight_bytes() / (1024.0 * 1024.0), load_s());
     }
@@ -150,6 +165,7 @@ int weights(Context& context) {
             return 2;
         }
     }
+    if (o.tandem_vector) basalt::kernels::cvec_set_enabled(false);
     if (o.max_context < (int64_t) o.tokens.size() + o.max_new) {
         basalt::log::error("basalt generate", "--max-context %lld cannot hold %zu prompt + %lld new tokens",
                      (long long) o.max_context, o.tokens.size(), (long long) o.max_new);

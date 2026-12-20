@@ -25,6 +25,11 @@ bool Verifier::WindowRecorder::ple_fork() {
         copy_from_mapped(v_.ple_, v_.m_ple_, (int64_t) T * N, v_.ple_s_);
         bf16_gemv_fp32_mmvf_multi(v_.ple_, N, ss.ple.w.key_bf16, v_.ple_key_, HC * N, N, HC * N, T, v_.ple_s_);
         bf16_gemv_fp32_mmvf_multi(v_.ple_, N, ss.ple.w.value_bf16, v_.ple_val_, N, N, N, T, v_.ple_s_);
+        if (qfn_lora::active()) {
+            auto& a = qfn_lora::current->layers[1];
+            a.ple_key.add(v_.ple_, v_.ple_key_, T, v_.ple_s_);
+            a.ple_value.add(v_.ple_, v_.ple_val_, T, v_.ple_s_);
+        }
         cudaEventRecord(v_.ev_ple_join_, v_.ple_s_);
     } catch (const std::exception& e) {
         err = std::string("verify PLE side: ") + e.what();
