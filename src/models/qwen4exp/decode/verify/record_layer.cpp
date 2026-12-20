@@ -37,6 +37,9 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     using namespace basalt::kernels;
     const int n = T;
     stamp(l, 0);
+    // The previous forecast reads mixed_ until its matrix-vector product completes.
+    if (dm && l > 0 && v_.dm_->predictions && v_.dm_->stage_for(v_.batch_rec_, n))
+        cudaStreamWaitEvent(cs, v_.dm_->input_read, 0);
     const LayerView v(wt, l);
     const char* pfx[2] = {"hc_attn_", "hc_ffn_"};
     const WeightRef *wn[2], *wd[2], *wu[2], *wi[2];
@@ -288,6 +291,11 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         ra.peer_cap = 0;
         ra.rows = v_.dm_->rq != nullptr || v_.dm_->warm != nullptr;
         if (v_.dm_->stage_for(v_.batch_rec_, n)) {
+            if (v_.dm_->predictions && l > 0) {
+                cudaStreamWaitEvent(cs, v_.dm_->prediction_done, 0);
+                ra.prediction = v_.dm_->predictions + l;
+                ra.prediction_slot = v_.dm_->prediction_slot(v_.staging_, l);
+            }
             ra.stage_src = v_.dm_->stage_src + l * g.n_expert;
             ra.stage_k = v_.dm_->stage_k + (v_.dm_->stage_table.empty() ? 0 : l * (kDmCap + 1));
         }
@@ -311,12 +319,36 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         }
         if (!glue_on) dec_moe_route(ra, cs);
         if (ra.stage_src != nullptr) {   // the staged share's copy, beside the ring and CUDA0's own experts
-            cudaEventRecord(v_.dm_->st_fork, cs);
-            cudaStreamWaitEvent(v_.dm_->st_s, v_.dm_->st_fork, 0);
+            auto& d = *v_.dm_;
+            cudaEventRecord(d.st_fork, cs);
+            cudaStreamWaitEvent(d.st_s, d.st_fork, 0);
             PdlScope pst(false);
-            dec_moe_stage(ra, v_.staging_, v_.dm_->stage_stride,
-                          (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(l), v_.dm_->stage_blocks, v_.dm_->st_s);
-            cudaEventRecord(v_.dm_->st_join, v_.dm_->st_s);
+            dec_moe_stage(ra, v_.staging_, d.stage_stride,
+                          (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(l), d.stage_blocks, d.st_s);
+            cudaEventRecord(d.st_join, d.st_s);
+            if (d.predictions && l + 1 < g.n_layers) {
+                const auto* router = need(LayerView(wt, l + 1), "ffn_gate_inp.weight", err);
+                if (!router) return false;
+                auto* f = d.forecast;
+                try {
+                    bf16_gemv_fp32_mmvf_multi(xm, N, (const uint16_t*) router->data, f->logits, NE, N, NE, 1, d.st_s);
+                    cudaEventRecord(d.input_read, d.st_s);
+                    native_router_multi(f->logits, f->ids, f->weights, 1, (int) NE, (int) K, d.st_s, g.norm_topk);
+                } catch (const std::exception& e) {
+                    err = "verify prediction: " + std::string(e.what());
+                    return false;
+                }
+                DmRouteArgs next;
+                // Limit speculative traffic to the strongest guesses. The real route still takes every pick.
+                next.ids = f->ids; next.n_tok = 1; next.k = 3; next.n_expert = (int) NE;
+                next.res0 = ra.res0 + NE;
+                next.stage_src = ra.stage_src + NE;
+                next.prediction = d.predictions + l + 1;
+                next.prediction_slot = d.prediction_slot(v_.staging_, l + 1);
+                dec_moe_predict(next, (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(l + 1),
+                                d.stage_blocks, d.st_s);
+                cudaEventRecord(d.prediction_done, d.st_s);
+            }
         }
     } else if (v_.ar_on()) {
         resident_plan(v_.ids_, n * (int) K, (int) K, v_.hits_.d_res + l * g.n_expert, (int) g.n_expert,

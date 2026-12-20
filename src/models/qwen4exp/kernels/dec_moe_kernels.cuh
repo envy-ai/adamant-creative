@@ -164,6 +164,29 @@ __global__ void __launch_bounds__(kDmThreads) dm_route_kernel(DmRouteArgs a) {
     }
 }
 
+// Each block picks the same candidate from the immutable ranking. The stream join publishes the complete blob.
+__global__ void __launch_bounds__(kDmThreads) dm_predict_kernel(DmRouteArgs a, long long blob) {
+    __shared__ unsigned long long src;
+    const int tid = threadIdx.x;
+    if (tid < 32) {
+        const int e = tid < a.k && !a.prediction->cooldown ? a.ids[tid] : -1;
+        const bool eligible = e >= 0 && e < a.n_expert && a.res0[e] < 0 && a.stage_src[e];
+        const unsigned mask = __ballot_sync(0xffffffffu, eligible);
+        const int pick = __shfl_sync(0xffffffffu, e, mask ? __ffs(mask) - 1 : 0);
+        if (!tid) {
+            src = mask ? a.stage_src[pick] : 0;
+            if (!blockIdx.x) a.prediction->id = mask ? pick : -1;
+        }
+    }
+    __syncthreads();
+    if (!src) return;
+    const uint4* s = (const uint4*) src;
+    uint4* d = (uint4*) a.prediction_slot;
+    const long long step = (long long) gridDim.x * kDmThreads;
+    for (long long i = (long long) blockIdx.x * kDmThreads + tid; i < blob / 16; i += step)
+        d[i] = __ldcv(s + i);
+}
+
 // The staged share's copy and plan (dec_moe_stage): every block derives the layer's kinds (the ring's on a card without
 // peers) and the split, then copies its part of each staged blob from host RAM into its staging slot, whole 128-byte
 // lines (a blob starts 16-byte aligned: its first line holds the bytes before it); block 0 writes the staged groups.
@@ -187,7 +210,10 @@ __global__ void __launch_bounds__(kDmThreads) dm_stage_kernel(DmRouteArgs a, uin
     dm_stage_split(a, s_ids, s_kind, n, tid, s_first);
     dm_group(s_ids, s_kind, n, 1, tid, s_first, s_cnt, s_gstart, s_gidx, s_pos, s_start, &s_ng, &s_ne);
     const int ng = min(s_ng, kDmStageMax);
-    if (tid < n && s_first[tid] && s_gidx[tid] < kDmStageMax) s_src[s_gidx[tid]] = a.stage_src[s_ids[tid]];
+    if (tid < n && s_first[tid] && s_gidx[tid] < kDmStageMax) {
+        const int e = s_ids[tid];
+        s_src[s_gidx[tid]] = a.prediction && e == a.prediction->id ? 0 : a.stage_src[e];
+    }
     __syncthreads();
     if (blockIdx.x == 0) {
         DmPlan* p = a.plan;
@@ -196,7 +222,25 @@ __global__ void __launch_bounds__(kDmThreads) dm_stage_kernel(DmRouteArgs a, uin
             p->stok[s_pos[tid]] = tid / a.k;
         }
         if (tid <= ng) p->sstart[tid] = s_start[tid];
-        if (tid < ng) p->sptr[tid] = (unsigned long long) (staging + (long long) tid * stride) + (s_src[tid] & 127ull);
+        if (tid < ng)
+            p->sptr[tid] = s_src[tid] ? (unsigned long long) (staging + (long long) tid * stride) + (s_src[tid] & 127ull)
+                                      : (unsigned long long) a.prediction_slot;
+        if (!tid && a.prediction) {
+            auto& pred = *a.prediction;
+            if (pred.cooldown) {
+                --pred.cooldown;
+                ++pred.skipped;
+            } else if (pred.id >= 0) {
+                bool hit = false;
+                for (int g = 0; g < ng; ++g) hit |= !s_src[g];
+                pred.hits += hit;
+                pred.recent_hits += hit;
+                if (++pred.attempts % 8 == 0) {
+                    if (pred.recent_hits < 4) pred.cooldown = 64;
+                    pred.recent_hits = 0;
+                }
+            }
+        }
         if (tid == 0) {
             p->scounts[0] = ng;
             p->scounts[1] = s_ne;
@@ -205,6 +249,7 @@ __global__ void __launch_bounds__(kDmThreads) dm_stage_kernel(DmRouteArgs a, uin
     const long long step = (long long) gridDim.x * kDmThreads;
     for (int g = 0; g < ng; ++g) {
         const unsigned long long src = s_src[g];
+        if (!src) continue;
         const uint4* s = (const uint4*) (src & ~127ull);
         uint4* d = (uint4*) (staging + (long long) g * stride);
         const long long chunks = (long long) ((src + (unsigned long long) blob + 127ull) / 128ull - src / 128ull) * 8;

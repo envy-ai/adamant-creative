@@ -91,6 +91,16 @@ struct DecMoe {
     int32_t* stage_k = nullptr;
     std::vector<int32_t> stage_table;
     int stage_slots = 0;
+    struct Forecast {
+        float logits[512], weights[10];
+        int32_t ids[10];
+    };
+    Forecast* forecast = nullptr;
+    basalt::kernels::DmPrediction* predictions = nullptr;
+    cudaEvent_t input_read = nullptr, prediction_done = nullptr;
+    uint8_t* prediction_slot(uint8_t* staging, int64_t layer) const {
+        return staging + (stage_slots + (layer & 1)) * stage_stride;
+    }
     unsigned stage_windows = 0;
     bool stage_for(bool batch, int tokens) const {
         return stage_src && (stage_table.empty() ? batch : !batch && tokens == 1);

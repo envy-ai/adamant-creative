@@ -1360,6 +1360,68 @@ int main(int argc, char** argv) {
                         std::printf("  bench: staged compute T=%d, %d groups, %d block rows: %.1f us\n", T, (int) staged.size(),
                                     rows, us);
                     }
+                if (T == 1 && !elig.empty()) {
+                    auto* pred = dmal<K::DmPrediction>(1);
+                    auto* ranking = dmal<int32_t>(KK);
+                    ck(cudaMemset(pred, 0, sizeof(*pred)), "predict reset");
+                    rs.prediction = pred;
+                    rs.prediction_slot = d_stg + (K::kDmStageMax - 1) * stride;
+                    K::DmRouteArgs guess = rs;
+                    guess.ids = ranking;
+                    int outside = -1, resident = -1, unmapped = -1;
+                    for (int e = 0; e < NE; ++e) {
+                        if (res0[e] >= 0) resident = e;
+                        else if (!src[e]) unmapped = e;
+                        else if (std::find(ids.begin(), ids.end(), e) == ids.end()) outside = e;
+                    }
+                    auto rank = [&](int candidate) {
+                        std::vector<int32_t> order(KK, resident);
+                        order[1] = unmapped;
+                        order[2] = candidate;
+                        ck(cudaMemcpy(ranking, order.data(), KK * 4, cudaMemcpyHostToDevice), "predict ranking");
+                    };
+                    auto copy = [&] { K::dec_moe_predict(guess, L.bytes, 8, s0); };
+                    auto step = [&] {
+                        copy();
+                        K::dec_moe_route(rs, s0);
+                        K::dec_moe_stage(rs, d_stg, stride, L.bytes, 8, s0);
+                    };
+                    rank(outside);
+                    for (int i = 0; i < 8; ++i) step();
+                    ck(cudaStreamSynchronize(s0), "predict misses");
+                    auto stats = down(pred, 1)[0];
+                    size_t bad = stats.id != outside || stats.hits || stats.attempts != 8 || stats.cooldown != 64;
+                    auto actual = down(d_plan, 1)[0];
+                    for (int i = 0; i < n; ++i) bad += actual.kind[i] != S.kind[i] || h_rings[5].kind[i] != S.kind[i];
+                    const int target = ids[elig.front()];
+                    rank(target);
+                    for (int i = 0; i < 64; ++i) step();
+                    ck(cudaStreamSynchronize(s0), "predict cooldown");
+                    stats = down(pred, 1)[0];
+                    bad += stats.id != -1 || stats.skipped != 64 || stats.attempts != 8 || stats.cooldown;
+                    step();
+                    ck(cudaStreamSynchronize(s0), "predict hit");
+                    stats = down(pred, 1)[0];
+                    bad += stats.id != target || stats.hits != 1 || stats.attempts != 9;
+                    actual = down(d_plan, 1)[0];
+                    const int extra = std::min(kt[m - 1], (int) elig.size() - 1);
+                    bad += actual.scounts[0] != extra + 1 || actual.counts[3] != m - 1 - extra;
+                    for (int i = 0; i < n; ++i) {
+                        const bool copied = ids[i] == target || std::find(elig.end() - extra, elig.end(), i) != elig.end();
+                        const int want = copied ? 1 : res0[ids[i]] >= 0 ? 0 : -1;
+                        bad += actual.kind[i] != want || h_rings[5].kind[i] != want;
+                    }
+                    bad += actual.sptr[0] != (unsigned long long) rs.prediction_slot;
+                    const auto bytes = down(rs.prediction_slot, (size_t) L.bytes);
+                    bad += std::memcmp(bytes.data(), blobs.data() + (size_t) (target % NX) * L.bytes, L.bytes) != 0;
+                    report("predicted miss, cooldown, hit and bytes", l, bad, n);
+                    if (bench) {
+                        const double us = time_us(s0, 100, copy);
+                        std::printf("  bench: predicted copy %.1f us, %.1f GB/s\n", us, L.bytes / us / 1000.);
+                    }
+                    cudaFree(pred);
+                    cudaFree(ranking);
+                }
                 for (void* q : {(void*) d_src, (void*) d_kt, (void*) d_stg, (void*) d_res2, (void*) d_plan2, (void*) d_pa,
                                 (void*) d_pb, (void*) d_ba, (void*) d_bb})
                     cudaFree(q);

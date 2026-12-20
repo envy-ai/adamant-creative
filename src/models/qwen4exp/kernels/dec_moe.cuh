@@ -155,6 +155,13 @@ __device__ void dm_stage_split(const DmRouteArgs& a, const int32_t* s_ids, int32
     if (a.stage_src == nullptr) return;
     const bool in = tid < n;
     const int32_t e = in ? s_ids[tid] : -1;
+    if (a.prediction) {
+        bool hit = in && e >= 0 && e < a.n_expert && s_kind[tid] < 0 && e == a.prediction->id;
+        for (int j = 0; hit && j < n; ++j)
+            if (j != tid && s_ids[j] == e) hit = false;
+        if (hit) s_kind[tid] = 1;
+        __syncthreads();
+    }
     const bool miss = in && s_kind[tid] < 0 && e >= 0 && e < a.n_expert;
     bool first = miss;
     for (int j = 0; first && j < tid; ++j)

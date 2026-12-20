@@ -73,7 +73,7 @@ int resident_plan(Context& context) {
     const bool periodic = basalt::core::exp_flag("iq3_yield") == 1;
     const double ceiling = basalt::core::exp_flag("iq3_prefill");
     const bool pools = basalt::core::exp_flag("iq3_pools") == 1;
-    const bool stage_misses = basalt::core::exp_flag("iq3_stage") == 1;
+    const bool stage_misses = basalt::core::exp_flag("iq3_stage", basalt::core::exp_flag("iq3_predict")) == 1;
     const bool experiment = l3 || periodic || ceiling != 0 || pools || stage_misses;
     iq3::Setup setup;
     const char* reason = "disabled";

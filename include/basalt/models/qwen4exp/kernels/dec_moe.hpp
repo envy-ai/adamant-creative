@@ -50,6 +50,12 @@ struct DmPlan {
 /// Staged groups a layer takes at most (the staging slots).
 constexpr int kDmStageMax = 16;
 
+/// One layer's speculative copy and feedback, carried between single-token windows.
+struct DmPrediction {
+    int32_t id;
+    uint32_t attempts, hits, recent_hits, cooldown, skipped;
+};
+
 struct DmRouteArgs {
     const int32_t* ids = nullptr;    ///< device: n_tok * k routed experts
     const float* x = nullptr;        ///< device: n_tok * n_embd FFN input
@@ -95,10 +101,14 @@ struct DmRouteArgs {
     /// and per count of the layer's distinct CPU misses the staged ones (kDmCap + 1 entries, device); null: none
     const unsigned long long* stage_src = nullptr;
     const int32_t* stage_k = nullptr;
+    DmPrediction* prediction = nullptr;
+    uint8_t* prediction_slot = nullptr;
 };
 /// Blocks dec_moe_route launches for `n_tok` rows (the arrival counter advances by this much).
 int dec_moe_route_blocks(int n_tok, int n_embd);
 void dec_moe_route(const DmRouteArgs& a, void* stream);
+/// Copy the first mapped miss in the predicted ranking into the layer's temporary slot.
+void dec_moe_predict(const DmRouteArgs& a, int64_t blob_bytes, int blocks, void* stream);
 /// The staged share of one layer: the same split the ring's kinds make (a.stage_src, a.stage_k, a.res0, a.ids),
 /// the staged blobs copied from host RAM into `staging` (slot q at q * stride, whole 128-byte lines, the blob at its
 /// source's offset within its first line), and their groups into a.plan's staged lists.

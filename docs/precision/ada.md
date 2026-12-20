@@ -32,6 +32,15 @@ Build with `-DCMAKE_CUDA_ARCHITECTURES="86;89"` for a binary covering both targe
   the CPU handles the rest. The split uses layer bytes, measured CPU time and the startup link probe.
   It skips unmerged adapters. Check `dec_moe_parity` with mixed formats, then compare per-window time,
   staged entries, CPU time and decode PPL/KLD. The extra launches may cost more than the overlap saves.
+- `--exp iq3_predict=1` enables single-token staging unless `iq3_stage=0` is explicit. The staging stream
+  applies the next BF16 router to this layer's FFN input and copies the highest-ranked mapped miss among
+  its top three into one of two alternating scratch slots. The next real route keeps its original IDs and
+  weights. A matching expert uses the staged GPU path, which can round differently from CPU execution.
+  No weights are requantized. Fewer than four hits in eight copies pauses transfers for that layer for
+  64 tokens. The forecast still runs. Exit logs count hits, unused copies and skipped layer visits.
+  On the RTX 4090 at **360 W** with 7,492 fixed slots, greedy output matched staging alone for the
+  first 27, 128 and 46 of 128 tokens on conv, struct and prose respectively. The BF16 PPL/KLD gate
+  remains open. See the [generation comparison](../benchmarks/qwen38-iq3-plan.md#predicting-expert-transfers-during-generation).
 - `--exp iq3_pools=1` shares adaptive slots between layers with exactly equal expert byte counts.
   A smoothed CPU time per missed expert weights recent usage. Check slot ownership through prompt loans,
   KV growth and repeated swaps. Compare misses, transfers and decode quality with the per-layer policy.

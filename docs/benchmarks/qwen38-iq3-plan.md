@@ -86,3 +86,29 @@ Use the [placement experiments](../precision/ada.md#flash-next-placement) indepe
   Run CPU reference and kernel parity tests, microbenchmarks and pinned-placement greedy checks. If placement, chunking or
   arithmetic changes numerics, run the [decode quality gate](../precision/quality.md) with the matching reference.
   Report missing references and leave unvalidated tuning out of automatic defaults.
+
+## Predicting expert transfers during generation
+
+1. Compare single-token IQ3 staging alone with staging plus `iq3_predict=1`. Keep the profile, cache size,
+   GPU power limit and prompts fixed. Use the same base or already merged pack in both arms.
+2. Apply the next layer's router to the current FFN input. Copy at most one mapped, nonresident expert
+   from its predicted top three. Alternate two slots in the existing scratch space so the current layer can
+   still read its prediction. Keep these slots outside adaptive placement.
+3. Match the prediction against the real route. Reuse its bytes directly on a hit, then split remaining
+   misses normally. Ignore a wrong guess. Back off independently on inaccurate layers and periodically retry.
+4. Check exact bytes, selected IDs, CPU and GPU assignments, cooldown and recovery. Compare generation
+   time per token, useful copies, wasted copies and quality. Keep the experiment off by default.
+   Permanent promotion still uses its own source because the scratch slots expire within the token.
+
+Development ABBA on an RTX 4090 at **360 W** used the base IQ3_S pack, stock 48×512 profile,
+7,492 initial slots, adaptive swaps, 131,072 context, int8 KV, `--spec 0`, staging and the
+`basalt-bench` prose fixture with seed 428. Each window produced one token.
+
+| Prediction | Passes/s, two runs | Mean ms/window | Tokens per run |
+| --- | --- | ---: | --- |
+| Off | 104.0, 103.8 | 9.62 | 1,200, 1,034 |
+| On | 101.5, 101.6 | 9.85 | 1,200, 1,041 |
+
+The router used 9,514 of 13,996 speculative copies (68%). Comparing only the first 1,000 windows
+of each run also showed higher mean verify time with prediction (9.72 vs 9.53 ms at **360 W**).
+The generated sequences and adaptive placements can differ. Leave prediction off for this workload.

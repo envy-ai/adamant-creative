@@ -238,6 +238,19 @@ bool Verifier::dm_init(std::string& err) {
             d->stage_table = kt;
             d->stage_slots = stage_slots;
         }
+        if (single && exp_flag("iq3_predict") == 1 && K == 10 && g.n_expert == 512 && stage_slots >= K + 2) {
+            d->stage_slots -= 2;
+            const size_t bytes = (size_t) g.n_layers * sizeof(DmPrediction);
+            if (cudaMalloc((void**) &d->predictions, bytes) != cudaSuccess ||
+                cudaMemset(d->predictions, 0, bytes) != cudaSuccess ||
+                cudaMalloc((void**) &d->forecast, sizeof(DecMoe::Forecast)) != cudaSuccess ||
+                cudaEventCreateWithFlags(&d->input_read, cudaEventDisableTiming) != cudaSuccess ||
+                cudaEventCreateWithFlags(&d->prediction_done, cudaEventDisableTiming) != cudaSuccess) {
+                err = "verify: IQ3 prediction buffers";
+                return false;
+            }
+            basalt::log::info("basalt verify", "IQ3 expert prediction: 2 staging slots, 1 layer ahead");
+        }
         bool sok = cudaMalloc((void**) &d->stage_src, (size_t) LE * 8) == cudaSuccess &&
                    cudaMemset(d->stage_src, 0, (size_t) LE * 8) == cudaSuccess &&
                    cudaMallocHost((void**) &d->stage_host, (size_t) LE * 8) == cudaSuccess &&
@@ -294,11 +307,12 @@ void Verifier::dm_free() {
             if (h) cudaFreeHost(h);
     }
     if (d->st_s) { cudaStreamSynchronize(d->st_s); cudaStreamDestroy(d->st_s); }
-    for (cudaEvent_t e : {d->st_fork, d->st_join})
+    for (cudaEvent_t e : {d->st_fork, d->st_join, d->input_read, d->prediction_done})
         if (e) cudaEventDestroy(e);
     for (void* p : {(void*) d->res0, (void*) d->res1, (void*) d->plan, (void*) d->ctr, (void*) d->slot_off, d->vscr,
                     (void*) d->vsync, d->xq_pub, (void*) d->wstat,
                     (void*) d->ptab0, (void*) d->pub, (void*) d->cseen, (void*) d->landed,
+                    (void*) d->predictions, (void*) d->forecast,
                     (void*) d->stage_src, (void*) d->stage_k, (void*) d->route_counts})
         if (p) cudaFree(p);
     if (d->stage_host) cudaFreeHost(d->stage_host);
@@ -311,8 +325,23 @@ void Verifier::dm_free() {
 }
 
 std::vector<std::string> Verifier::route_report() const {
-    if (dm_ == nullptr || dm_->route_counts == nullptr) return {};
+    if (!dm_ || (!dm_->route_counts && !dm_->predictions)) return {};
     const OnDevice on(device_);
+    if (dm_->predictions) {
+        std::vector<kernels::DmPrediction> rows((size_t) dm_->rings);
+        if (cudaMemcpy(rows.data(), dm_->predictions, rows.size() * sizeof(rows[0]), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            cudaGetLastError();
+            return {};
+        }
+        uint64_t hits = 0, attempts = 0, skipped = 0;
+        for (const auto& p : rows) {
+            hits += p.hits;
+            attempts += p.attempts;
+            skipped += p.skipped;
+        }
+        return {"IQ3 prediction totals: " + std::to_string(hits) + " hits, " + std::to_string(attempts - hits) +
+                " unused copies, " + std::to_string(skipped) + " layer skips"};
+    }
     unsigned long long c[8] = {};
     if (cudaMemcpy(c, dm_->route_counts, sizeof c, cudaMemcpyDeviceToHost) != cudaSuccess) {
         cudaGetLastError();

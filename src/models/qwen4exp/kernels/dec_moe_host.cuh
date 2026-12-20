@@ -15,6 +15,16 @@ void dec_moe_route(const DmRouteArgs& a, void* stream) {
     check("dec_moe_route");
 }
 
+void dec_moe_predict(const DmRouteArgs& a, int64_t blob_bytes, int blocks, void* stream) {
+    if (a.n_tok != 1 || a.k < 1 || a.k > 32 || !a.prediction || !a.prediction_slot ||
+        !a.stage_src || !a.res0 || !a.ids || blob_bytes <= 0 || blob_bytes % 16 || blocks < 1) {
+        basalt::log::error("basalt", "dec_moe_predict: invalid staging arguments");
+        std::exit(1);
+    }
+    dm_predict_kernel<<<(unsigned) blocks, kDmThreads, 0, (cudaStream_t) stream>>>(a, (long long) blob_bytes);
+    check("dec_moe_predict");
+}
+
 void dec_moe_stage(const DmRouteArgs& a, uint8_t* staging, int64_t stride, int64_t blob_bytes, int blocks, void* stream) {
     if (a.n_tok * a.k > kDmCap || a.stage_src == nullptr || a.stage_k == nullptr || blob_bytes % 16 != 0 ||
         stride % 128 != 0 || stride < dec_moe_stage_stride(blob_bytes) || blocks < 1) {
