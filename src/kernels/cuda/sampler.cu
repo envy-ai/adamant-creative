@@ -414,7 +414,9 @@ __device__ void sampled_tail_warp(const int* sel_ids, const float* sel_logit, in
             if (sel_logit[i] < thresh) { n_keep = i; break; }
     }
     if (p.top_ids != nullptr)
-        for (int i = lane; i < p.n_top; i += 32) p.top_ids[(size_t) t * p.n_top + i] = i < n_keep ? sel_ids[i] : -1;
+        for (int i = lane; i < p.n_top; i += 32)
+            p.top_ids[(size_t) t * p.n_top + i] =
+                i < n_keep || (p.top_probs != nullptr && n_keep == 0 && i == 0) ? sel_ids[i] : -1;
     // temperature, then one Philox draw
     float smx = sel_logit[0] * inv_t;
     for (int i = 1; i < n_keep; ++i) smx = fmaxf(smx, sel_logit[i] * inv_t);
@@ -427,6 +429,9 @@ __device__ void sampled_tail_warp(const int* sel_ids, const float* sel_logit, in
     __syncwarp();
     for (int i = lane; i < n_keep; i += 32) ex[i] = ex[i] / sum;
     __syncwarp();
+    if (p.top_probs != nullptr)
+        for (int i = lane; i < p.n_top; i += 32)
+            p.top_probs[(size_t) t * p.n_top + i] = i < n_keep ? ex[i] : (n_keep == 0 && i == 0 ? 1.0 : 0.0);
     if (lane == 0) {
         const float u = philox_uniform(p.seed, p.counter + (uint64_t) t);
         double cum = 0.0;
@@ -1023,11 +1028,15 @@ __device__ void sampled_tail_pair(TailShared& ts, int k, const SamplerParams& p,
         if (first < n_keep) n_keep = first;
     }
     if (p.top_ids != nullptr && lane < p.n_top)
-        p.top_ids[(size_t) t * p.n_top + lane] = lane < n_keep ? ts.id[lane] : -1;
+        p.top_ids[(size_t) t * p.n_top + lane] =
+            lane < n_keep || (p.top_probs != nullptr && n_keep == 0 && lane == 0) ? ts.id[lane] : -1;
     tail_pair_sync();                        // warp 1's terms and prefix sums
     const double sum2 = n_keep > 0 ? ts.pre2[n_keep - 1] : 0.0;
     if (lane < n_keep) ts.e2[lane] = ts.e2[lane] / sum2;
     __syncwarp();
+    if (p.top_probs != nullptr && lane < p.n_top)
+        p.top_probs[(size_t) t * p.n_top + lane] =
+            lane < n_keep ? ts.e2[lane] : (n_keep == 0 && lane == 0 ? 1.0 : 0.0);
     if (lane == 0) {
         const float u = philox_uniform(p.seed, p.counter + (uint64_t) t);
         int pi = n_keep > 0 ? n_keep - 1 : 0;
@@ -1393,6 +1402,11 @@ sampler_wide_search_kernel(const unsigned* __restrict__ keys, const int* __restr
         }
         return;
     }
+    if (p.top_probs && !p.top_ids && p.n_top == n_vocab) {
+        const int* irow = ids + (size_t) t * n_vocab;
+        double* probabilities = p.top_probs + (size_t) t * n_vocab;
+        for (int i = lo; i < hi; ++i) probabilities[irow[i]] = er[i] / r.total2;
+    }
     const double thr = (double) philox_uniform(p.seed, p.counter + (uint64_t) t) * r.total2;
     double cum = pre[(size_t) t * kWideChunks + c];
     for (int i = lo; i < hi; ++i) {
@@ -1513,6 +1527,10 @@ void sample_wide(const float* logits, int n_tokens, int n_vocab, const int* hist
     for (int t0 = 0; t0 < n_tokens; t0 += kWideRows) {
         const int R = n_tokens - t0 < kWideRows ? n_tokens - t0 : kWideRows;
         SamplerParams pr = p;
+        if (p.top_probs && !p.top_ids && p.n_top == n_vocab) {
+            pr.top_probs += (size_t) t0 * n_vocab;
+            cudaMemsetAsync(pr.top_probs, 0, (size_t) R * n_vocab * sizeof(double), cs);
+        }
         pr.counter = p.counter + (uint64_t) t0;   // row t0 + t draws Philox(seed, counter + t0 + t)
         sampler_wide_keys_kernel<<<dim3((unsigned) nb, (unsigned) R), kWideKeyThreads, 0, cs>>>(
             logits + (size_t) t0 * n_vocab, n_vocab, hist ? history + (size_t) t0 * history_len : nullptr, history_len,
@@ -1682,12 +1700,13 @@ void sample_tokens_impl(int split, const float* logits, int n_tokens, int n_voca
         const int n_blocks = (n_vocab + kSplitBlockSpan - 1) / kSplitBlockSpan;
         int2* scratch = nullptr;
         unsigned* done = nullptr;
-        if (k <= kSelMax && split != 3 && n_blocks <= kSplitMaxBlocks && n_tokens <= kSplitMaxRows &&
+        const bool dense = p.top_probs && !p.top_ids && p.n_top == n_vocab;
+        if (!dense && k <= kSelMax && split != 3 && n_blocks <= kSplitMaxBlocks && n_tokens <= kSplitMaxRows &&
             !stream_capturing(stream))
             // sized for 16 rows and 64 entries at least, so a verify window or a wider top_k does not regrow it
             scratch = split_scratch(stream, (size_t) (n_tokens > 16 ? n_tokens : 16) * n_blocks * kSelMax, &done);
         const dim3 grid((unsigned) n_blocks, (unsigned) n_tokens);
-        if (k > kSelMax || split == 3) {
+        if (dense || k > kSelMax || split == 3) {
             sample_wide(logits, n_tokens, n_vocab, history, history_len, p, k, out, query, n_query, qprob, stream);
         } else if (scratch == nullptr) {
             sampler_one_block_kernel<<<(unsigned) n_tokens, 1024, shmem, cs>>>(

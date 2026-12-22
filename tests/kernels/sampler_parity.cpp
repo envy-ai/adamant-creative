@@ -9,6 +9,7 @@
 // DIFFER - then requires the kernel to agree with the specified one.  Without the first half, the test would pass
 // against either order.
 #include "basalt/kernels/sampler.hpp"
+#include "../../src/models/hy4flash/spec_sampling.hpp"
 
 #include <cuda_runtime.h>
 
@@ -985,16 +986,159 @@ int split_parity(bool bench) {
     return bad;
 }
 
+// The proposal, acceptance, and residual together must produce the target law.
+int spec_cpu_parity() {
+    using namespace basalt::models::hy4flash;
+    SpecDistribution q{}, p{};
+    q.ids[0] = 0; q.ids[1] = 1; q.ids[2] = 2;
+    q.probs[0] = 6; q.probs[1] = 3; q.probs[2] = 1;
+    p.ids[0] = 0; p.ids[1] = 1; p.ids[2] = 3;
+    p.probs[0] = 2; p.probs[1] = 3; p.probs[2] = 5;
+    int proposals[4]{}, result[4]{};
+    constexpr int n = 200000;
+    int bad = 0;
+    for (int i = 0; i < n; ++i) {
+        const int draft = spec_draw(q, 132, (uint64_t) i);
+        if (draft < 0 || draft >= 4) { ++bad; continue; }
+        ++proposals[draft];
+        const int token = spec_verify(q, draft, p, -7, 132, (uint64_t) i);
+        if (token < 0 || token >= 4) { ++bad; continue; }
+        ++result[token];
+    }
+    const double qw[] = {0.6, 0.3, 0.1, 0.0};
+    const double pw[] = {0.2, 0.3, 0.0, 0.5};
+    for (int i = 0; i < 4; ++i) {
+        if (std::abs((double) proposals[i] / n - qw[i]) > 0.006 ||
+            std::abs((double) result[i] / n - pw[i]) > 0.006) ++bad;
+    }
+    // Identical distributions always accept; malformed distributions fail closed.
+    for (int i = 0; i < 100; ++i) {
+        const int d = spec_draw(q, 4, i);
+        if (spec_verify(q, d, q, -7, 5, i) != d) ++bad;
+    }
+    SpecDistribution empty{}, invalid = q;
+    if (spec_draw(empty, 1, 0) != -1 || spec_verify(empty, 0, p, 17, 1, 0) != 17 ||
+        spec_verify(q, 0, empty, 17, 1, 0) != 17 || spec_verify(q, 3, p, 17, 1, 0) != 17) ++bad;
+    invalid.ids[1] = invalid.ids[0];
+    if (spec_draw(invalid, 1, 0) != -1 || spec_verify(invalid, 0, p, 17, 1, 0) != 17) ++bad;
+    invalid = q; invalid.probs[0] = std::numeric_limits<double>::quiet_NaN();
+    if (spec_draw(invalid, 1, 0) != -1) ++bad;
+    invalid = q; invalid.probs[0] = -1;
+    if (spec_draw(invalid, 1, 0) != -1) ++bad;
+    // Dense target scratch is fresh for each verification: rejection may modify it.
+    int dense_result[4]{};
+    for (int i = 0; i < n; ++i) {
+        double dense[] = {0.2, 0.3, 0.0, 0.5};
+        const int draft = spec_draw(q, 132, (uint64_t) i);
+        const int token = spec_verify_dense(q, draft, dense, 4, -7, 132, (uint64_t) i);
+        if (token < 0 || token >= 4) { ++bad; continue; }
+        ++dense_result[token];
+    }
+    for (int i = 0; i < 4; ++i)
+        if (std::abs((double) dense_result[i] / n - pw[i]) > 0.006) ++bad;
+    {
+        double dense[] = {0.2, 0.3, 0.0, 0.5};
+        if (spec_verify_dense(empty, 0, dense, 4, 17, 1, 0) != 17 ||
+            spec_verify_dense(q, 3, dense, 4, 17, 1, 0) != 17) ++bad;
+        double zero[] = {0, 0, 0, 0};
+        if (spec_verify_dense(q, 0, zero, 4, 17, 1, 0) != 17) ++bad;
+    }
+    std::printf("spec CPU parity: %d failures\n", bad);
+    return bad;
+}
+
+int top_probs_parity() {
+    using namespace basalt::kernels;
+    constexpr int nv = 8, rows = 2, ntop = 5;
+    const std::vector<float> logits = {4, 3, 2, 1, 0, -1, -2, -3,
+                                      0, 2, 4, 3, 1, -1, -2, -3};
+    DeviceRows d(logits, rows, {}, 0);
+    int* ids = nullptr;
+    double* probs = nullptr;
+    check(cudaMalloc(&ids, rows * ntop * sizeof(int)), "top ids malloc");
+    check(cudaMalloc(&probs, rows * ntop * sizeof(double)), "top probs malloc");
+    int bad = 0;
+    for (int mode = 0; mode < 4; ++mode) {
+        SamplerParams p;
+        p.top_k = 3; p.top_p = 1; p.temperature = 2;
+        p.top_ids = ids; p.top_probs = probs; p.n_top = ntop;
+        check(cudaMemset(ids, 0xff, rows * ntop * sizeof(int)), "top ids init");
+        check(cudaMemset(probs, 0xff, rows * ntop * sizeof(double)), "top probs init");
+        if (mode == 3) sample_tokens(d.l, rows, nv, nullptr, 0, p, d.o, nullptr);
+        else sample_tokens_split(mode, d.l, rows, nv, nullptr, 0, p, d.o, nullptr, 0, nullptr, nullptr);
+        std::vector<int> got_ids(rows * ntop);
+        std::vector<double> got_probs(rows * ntop);
+        check(cudaMemcpy(got_ids.data(), ids, got_ids.size() * sizeof(int), cudaMemcpyDeviceToHost), "top ids back");
+        check(cudaMemcpy(got_probs.data(), probs, got_probs.size() * sizeof(double), cudaMemcpyDeviceToHost), "top probs back");
+        const int expected[rows][3] = {{0, 1, 2}, {2, 3, 1}};
+        const double z = 1 + std::exp(-0.5) + std::exp(-1.0);
+        for (int t = 0; t < rows; ++t) for (int i = 0; i < ntop; ++i) {
+            const int id = i < 3 ? expected[t][i] : -1;
+            const double prob = i < 3 ? std::exp(-0.5 * i) / z : 0;
+            const int at = t * ntop + i;
+            if (got_ids[at] != id || !std::isfinite(got_probs[at]) || std::abs(got_probs[at] - prob) > 1e-7) ++bad;
+        }
+    }
+    cudaFree(ids); cudaFree(probs);
+    std::printf("top probabilities: %d failures\n", bad);
+    return bad;
+}
+
+int dense_top_probs_parity() {
+    using namespace basalt::kernels;
+    constexpr int nv = 96, rows = 3;
+    std::vector<float> logits(rows * nv);
+    for (int t = 0; t < rows; ++t)
+        for (int v = 0; v < nv; ++v)
+            logits[t * nv + v] = float((v * 37 + t * 19) % nv) / 24.0f;
+    DeviceRows d(logits, rows, {}, 0);
+    double* probs = nullptr;
+    check(cudaMalloc(&probs, rows * nv * sizeof(double)), "dense probs malloc");
+    int bad = 0;
+    for (int k : {0, 40}) {
+        SamplerParams p;
+        p.top_k = k; p.top_p = 0.82f; p.min_p = 0.08f; p.temperature = 0.7f;
+        p.seed = 981; p.counter = 11;
+        for (int trial = 0; trial < 32; ++trial) {
+            p.counter = 11 + trial * rows;
+            p.top_probs = nullptr; p.top_ids = nullptr; p.n_top = 0;
+            const auto ordinary = d.sample(p, nullptr);
+            check(cudaMemset(probs, 0xff, rows * nv * sizeof(double)), "dense probs init");
+            p.top_probs = probs; p.n_top = nv;
+            const auto dense_pick = d.sample(p, nullptr);
+            if (ordinary != dense_pick) ++bad;
+            std::vector<double> got(rows * nv);
+            check(cudaMemcpy(got.data(), probs, got.size() * sizeof(double), cudaMemcpyDeviceToHost), "dense probs back");
+            for (int t = 0; t < rows; ++t) {
+                const SelList sel = mirror_select(logits.data() + t * nv, nv, {}, p, sampled_k(k, nv));
+                double sum = 0;
+                for (int v = 0; v < nv; ++v) {
+                    const double expected = mirror_prob(sel, sampled_k(k, nv), p, v);
+                    const double actual = got[t * nv + v];
+                    if (!std::isfinite(actual) || std::abs(actual - expected) > 1e-7) ++bad;
+                    sum += actual;
+                }
+                if (std::abs(sum - 1.0) > 1e-7) ++bad;
+            }
+        }
+    }
+    cudaFree(probs);
+    std::printf("dense top probabilities: %d failures\n", bad);
+    return bad;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-    bool selftest = false, bench = false, split = false;
+    bool selftest = false, bench = false, split = false, spec_cpu = false;
     for (int i = 1; i < argc; ++i) {
-        if (std::string(argv[i]) == "--selftest") selftest = true;
+        if (std::string(argv[i]) == "--spec-cpu") spec_cpu = true;
+        else if (std::string(argv[i]) == "--selftest") selftest = true;
         else if (std::string(argv[i]) == "--bench") bench = true;
         else if (std::string(argv[i]) == "--split") split = true;
-        else { std::fprintf(stderr, "usage: sampler_parity [--selftest] [--bench] [--split [--bench]]\n"); return 2; }
+        else { std::fprintf(stderr, "usage: sampler_parity [--selftest] [--bench] [--split [--bench]] [--spec-cpu]\n"); return 2; }
     }
+    if (spec_cpu) return spec_cpu_parity() ? 1 : 0;
     if (split) {
         const int bad = split_parity(bench);
         std::printf(bad ? "SPLIT PARITY FAIL (%d)\n" : "SPLIT PARITY OK\n", bad);
@@ -1919,6 +2063,8 @@ int main(int argc, char** argv) {
         bad += wrong;
     }
 
+    bad += top_probs_parity();
+    bad += dense_top_probs_parity();
     bad += probe_parity();
     bad += split_parity(false);
 

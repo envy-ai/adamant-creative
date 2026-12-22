@@ -33,6 +33,9 @@ struct SamplerParams {
     const float* logit_bias = nullptr;   // optional device array [n_vocab] added to the logits first; -inf bans
     int* top_ids = nullptr;      // optional device array [n_tokens][n_top]: the sampled path's kept list, best first,
     int n_top = 0;               // -1 after it (0..32 ids per row; the greedy path leaves it unwritten)
+    double* top_probs = nullptr; // optional device array [n_tokens][n_top]: the corresponding probabilities after temperature,
+                                 // zero after the kept list. With null top_ids and n_top == n_vocab the sampler
+                                 // writes the full distribution in vocabulary order via its sorted path.
 };
 
 // logits (n_tokens, n_vocab) -> one sampled token id per row in `out`.
