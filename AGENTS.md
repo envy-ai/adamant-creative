@@ -8,6 +8,8 @@ Adamant is a local inference engine for the Qwen3.8-Flash-Next mixture-of-expert
 
 ### Test memory budget
 
+Run one test at a time. Wait for the previous test to finish and release its resources before starting another.
+
 For Adamant tests, replace the 16 GiB limit in `~/AGENTS.md` with the host's available RAM minus 8 GiB.
 This leaves current system usage plus 8 GiB outside the test budget. Read Linux `MemAvailable` immediately
 before each test run. Keep swap disabled for the test and use one transient systemd unit for the entire run.
@@ -18,7 +20,7 @@ below with the test command for the build being checked.
 limit_kib=$(awk '/^MemAvailable:/ {print $2 - 8 * 1024 * 1024}' /proc/meminfo)
 test "$limit_kib" -gt 0 && systemd-run --user --wait --collect --pipe \
   -p "MemoryMax=${limit_kib}K" -p MemorySwapMax=0 -p "WorkingDirectory=$PWD" \
-  ctest --test-dir build --output-on-failure
+  ctest --test-dir build --parallel 1 --output-on-failure
 ```
 
 ### Project conventions
