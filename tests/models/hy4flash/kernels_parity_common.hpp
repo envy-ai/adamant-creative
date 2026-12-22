@@ -50,12 +50,14 @@ inline uint64_t fnv(const std::vector<float>& v) {
 }
 inline void report(const char* what, const std::vector<float>& got, const std::vector<double>& ref, double tol) {
     double max_abs = 0, max_ref = 0;
-    for (size_t i = 0; i < got.size(); ++i) {
+    bool finite = got.size() == ref.size();
+    for (size_t i = 0; i < std::min(got.size(), ref.size()); ++i) {
+        finite = finite && std::isfinite(got[i]) && std::isfinite(ref[i]);
         max_abs = std::max(max_abs, std::fabs(got[i] - ref[i]));
         max_ref = std::max(max_ref, std::fabs(ref[i]));
     }
     const double rel = max_abs / std::max(max_ref, 1e-30);
-    const bool ok = rel <= tol && std::isfinite(max_abs);
+    const bool ok = finite && rel <= tol && std::isfinite(max_abs);
     std::printf("%-30s max abs %.3e  max rel %.3e  %s\n", what, max_abs, rel, ok ? "ok" : "FAIL");
     failures += !ok;
 }
@@ -102,6 +104,7 @@ inline bool peer_only = false;   // an older peer card: only the expert-tier ker
 
 // kernels_parity_mla.cpp
 void test_mla();
+void test_mla_prompt_batch();
 void test_fp8();
 void test_query();
 void test_mla_long();

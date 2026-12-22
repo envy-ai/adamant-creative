@@ -191,6 +191,7 @@ add_library(model_hy4flash STATIC
   src/models/hy4flash/adapter.cpp src/models/hy4flash/pretok_hy4.cpp
   src/models/hy4flash/pack.cpp src/models/hy4flash/model.cpp src/models/hy4flash/session.cpp
   src/models/hy4flash/session_attention.cpp src/models/hy4flash/session_moe.cpp
+  src/models/hy4flash/session_prompt.cpp src/models/hy4flash/prompt_experts.cpp
   src/models/hy4flash/vision.cpp src/models/hy4flash/vision_encoder.cpp
   src/models/hy4flash/kernels/ops.cu src/models/hy4flash/kernels/indexer.cu
   src/models/hy4flash/kernels/mla.cu)
@@ -215,6 +216,11 @@ if(BUILD_TESTING)
   add_executable(hy4flash_vision_parity tests/models/hy4flash/vision_encoder_parity.cpp)
   target_link_libraries(hy4flash_vision_parity PRIVATE vision_cuda)
   basalt_gpu_test(NAME hy4flash_vision_parity COMMAND hy4flash_vision_parity)
+
+  add_executable(hy4flash_mmq_parity tests/models/hy4flash/prefill_mmq_parity.cpp)
+  target_link_libraries(hy4flash_mmq_parity PRIVATE mmq kernels ${_gpu_runtime_target})
+  basalt_gpu_test(NAME hy4flash_mmq_parity COMMAND hy4flash_mmq_parity)
+  set_tests_properties(hy4flash_mmq_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
 
   add_executable(hy4flash_kernels_parity tests/models/hy4flash/kernels_parity.cpp
     tests/models/hy4flash/kernels_parity_mla.cpp tests/models/hy4flash/kernels_parity_indexer.cpp)

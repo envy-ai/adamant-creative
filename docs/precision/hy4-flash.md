@@ -29,6 +29,20 @@ Sizing slots by expert bytes can change which device runs an expert and therefor
 Fused residual mixing and RMS normalization matched the separate kernels bitwise at one and eight
 rows with coefficient strides of 4 and 24.
 
+## Batched prefill
+
+The GPU uses the original Q3_K and Q4_K blocks and quantizes activations to Q8_1 for MMQ.
+The routed gate is capped and the up projection is clamped before SwiGLU. Expert results are
+scattered back to routing order for the FP32 sum. GPU placement, activation rounding and reduction
+order can change the output. Batched FP16/FP8 attention uses FP16 queries and probabilities.
+The batched indexer splits its queries into high and low FP16 components, so close scores can change
+which cells are selected. Decode still runs the small-window kernels.
+
+On an RTX 4090 at 360 W the 128-row grouped MMQ test measured relative RMS errors of 0.005397
+(Q3_K) and 0.005608 (Q4_K) against CPU dots, and 0.000216 and 0.000772 against native MMVQ.
+The 9- and 128-row query projections and cache writes matched the separate reference steps bitwise
+for FP32, FP16 and FP8 caches.
+
 ## Development checks
 
 On an RTX 4090 at 360 W, `hy4flash_kernels_parity` reproduced the host E4M3 normalization result

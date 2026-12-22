@@ -9,7 +9,7 @@
 namespace basalt::models::hy4flash {
 namespace bk = basalt::kernels;
 
-void Session::attention(int l,int R,int pos) {
+void Session::attention(int l,int R,int pos,const float* xn_,float* att_) {
     const int H=g_.heads[l], E=g_.n_embd, V=H*g_.v_dim, Q=g_.q_lora, K=g_.kv_lora, W=K+g_.rope_dim;
     const bool swa=g_.swa[l], fp8=!swa&&m_.fp8();
     Cell& c=cells_[l];
@@ -20,27 +20,30 @@ void Session::attention(int l,int R,int pos) {
     bk::rms_norm_rows(qa_,f(l,"attn_q_a_norm.weight"),R,Q,g_.rms_eps,qan_,st_);
     gemm(l,"attn_q_b.weight",qan_,q_,Q,H*g_.qk_dim,R);
     gemm(l,"attn_kv_a_mqa.weight",xn_,kv_,E,W,R);
-    std::array<int32_t, Rmax*3> meta{};
+    std::array<int32_t, AttentionRows*6> meta{};
     const int P=g_.idx_pool, keep=g_.idx_top_k/P-(g_.idx_select_tail?1:0);
-    bool selecting=false;
+    int selected0=R;
     for (int t=0;t<R;++t) {
         const int at=pos+t, pools=at/P;
-        meta[2*Rmax+t]=at;
+        meta[2*AttentionRows+t]=at;
         if (swa) {
             meta[t]=std::max(0,at+1-g_.window);
-            meta[Rmax+t]=at+1-meta[t];
+            meta[AttentionRows+t]=at+1-meta[t];
         } else {
-            selecting |= pools>keep;
-            meta[Rmax+t]=pools>keep?keep*P+at%P+1:at+1;
+            const int tail=at%P+1;
+            if (pools>keep) selected0=std::min(selected0,t);
+            meta[AttentionRows+t]=pools>keep?keep*P+tail:at+1;
+            auto* is=meta.data()+3*AttentionRows+3*t;
+            is[0]=pools; is[1]=pools*P; is[2]=tail;
         }
     }
     mx(meta_,meta.data(),sizeof(meta),cudaMemcpyHostToDevice);
     const auto& kb=m_.tensor(l,"attn_k_b.weight");
     if (kb.type!=8) throw std::runtime_error("k_b must be Q8_0");
     const float* kvnorm=f(l,"attn_kv_a_norm.weight");
-    if (fp8) mla_query(kb.ptr,q_,kv_,kvnorm,a,meta_+2*Rmax,R,0,qc_,c.latent,st_);
-    else if (m_.fp32()) mla_query(kb.ptr,q_,kv_,kvnorm,a,meta_+2*Rmax,R,0,qc_,(float*)c.latent,st_);
-    else mla_query(kb.ptr,q_,kv_,kvnorm,a,meta_+2*Rmax,R,0,qc_,(uint16_t*)c.latent,st_);
+    if (fp8) mla_query(kb.ptr,q_,kv_,kvnorm,a,meta_+2*AttentionRows,R,0,qc_,c.latent,st_);
+    else if (m_.fp32()) mla_query(kb.ptr,q_,kv_,kvnorm,a,meta_+2*AttentionRows,R,0,qc_,(float*)c.latent,st_);
+    else mla_query(kb.ptr,q_,kv_,kvnorm,a,meta_+2*AttentionRows,R,0,qc_,(uint16_t*)c.latent,st_);
     if (!swa) {
         const int D=g_.idx_dim, N=g_.idx_heads, ring=((int)m_.context()+P-1)/P*P;
         IndexerArgs ia; ia.heads=N; ia.dim=D; ia.pool=P; ia.rope_base=g_.rope_base; ia.eps=g_.rms_eps;
@@ -55,30 +58,40 @@ void Session::attention(int l,int R,int pos) {
         const int g0=pos/P, g1=(pos+R)/P;
         if (g1>g0) idx_pool(c.iv,c.ig,f(l,"indexer_compressor_ape.weight"),f(l,"indexer_compressor_norm.weight"),
                             ia,ring,g0*P,g1-g0,c.pool,st_);
-        if (selecting) {
+        if (selected0<R) {
             gemm(l,"indexer.attn_q_b.weight",qan_,iq_,Q,N*D,R);
             idx_rope_heads(iq_,ia,pos,R,st_);
             f32_gemm_rows(xn_,f(l,"indexer.proj.weight"),N,E,1.0f/std::sqrt((float)(N*D)),R,iw_,st_);
-            for (int t=0;t<R;++t) {
-                const int at=pos+t,pools=at/P;
-                if (pools<=keep) continue;
-                idx_scores(iq_+(size_t)t*N*D,iw_+(size_t)t*N,c.pool,pools,ia,scores_,st_);
-                idx_select(scores_,pools,keep,P,pools*P,at%P+1,selected_+(size_t)t*selected_stride_,st_);
+            if (R<=Rmax) {
+                for (int t=selected0;t<R;++t) {
+                    const int at=pos+t,pools=at/P;
+                    idx_scores(iq_+(size_t)t*N*D,iw_+(size_t)t*N,c.pool,pools,ia,scores_,st_);
+                    idx_select(scores_,pools,keep,P,pools*P,at%P+1,selected_+(size_t)t*selected_stride_,st_);
+                }
+            } else {
+                const int max_pool=(pos+R-1)/P, n=R-selected0;
+                const int stride=std::min((int)m_.context()/P+1,(max_pool+3)&~3);
+                const int32_t* is=meta_+3*AttentionRows+3*selected0;
+                idx_scores_rows(iq_+(size_t)selected0*N*D,iw_+(size_t)selected0*N,c.pool,is,max_pool,n,ia,scores_,stride,st_);
+                idx_select_rows(scores_,stride,is,n,keep,P,selected_+(size_t)selected0*selected_stride_,selected_stride_,st_);
             }
         }
     }
     const float* sinks=f(l,"attn_sinks.weight");
-    for (int t=0;t<R;++t) {
-        RowSpans rs; rs.firsts=meta_+t; rs.counts=meta_+Rmax+t;
-        if (!swa && (pos+t)/P>keep) rs.cells=selected_+(size_t)t*selected_stride_;
+    auto attend = [&](int first,int n,bool selected) {
+        if (n==0) return;
+        RowSpans rs; rs.firsts=meta_+first; rs.counts=meta_+AttentionRows+first;
+        if (selected) rs.cells=selected_+(size_t)first*selected_stride_;
         rs.cells_stride=selected_stride_;
-        const float* q=qc_+(size_t)t*H*W;
-        float* o=olat_+(size_t)t*H*K;
+        const float* q=qc_+(size_t)first*H*W;
+        float* o=olat_+(size_t)first*H*K;
         const int max_cells=swa?g_.window:selected_stride_;
-        if (fp8) mla_attend(q,c.latent,rs,1,sinks,a,0,max_cells,attwork_,o,st_);
-        else if (m_.fp32()) mla_attend(q,(const float*)c.latent,rs,1,sinks,a,0,max_cells,attwork_,o,st_);
-        else mla_attend(q,(const uint16_t*)c.latent,rs,1,sinks,a,0,max_cells,attwork_,o,st_);
-    }
+        if (fp8) mla_attend(q,c.latent,rs,n,sinks,a,0,max_cells,attwork_,o,st_);
+        else if (m_.fp32()) mla_attend(q,(const float*)c.latent,rs,n,sinks,a,0,max_cells,attwork_,o,st_);
+        else mla_attend(q,(const uint16_t*)c.latent,rs,n,sinks,a,0,max_cells,attwork_,o,st_);
+    };
+    attend(0,selected0,false);
+    attend(selected0,R-selected0,true);
     const auto& vb=m_.tensor(l,"attn_v_b.weight");
     if (vb.type!=8) throw std::runtime_error("v_b must be Q8_0");
     q8_0_heads_gemv(vb.ptr,olat_,K,H*K,H,g_.v_dim,K,R,vo_,st_);
@@ -140,19 +153,21 @@ Session::EngramBatch::Read* Session::EngramBatch::get(int layer) {
     if (!ok) throw std::runtime_error("Engram read: "+err);
     return &*it;
 }
-void Session::engram(int l,int R,EngramBatch& batch) {
+void Session::engram(int l,int R,EngramBatch& batch,float* streams) {
     const auto* read=batch.get(l);
     if (!read) return;
     const auto& en=m_.pack().engram;
-    const int cols=en.n_cols(),W=en.row_values;
-    mx(engraw_,read->raw.data(),read->raw.size(),cudaMemcpyHostToDevice);
-    mx(valid_,read->valid.data(),read->valid.size()*4,cudaMemcpyHostToDevice);
-    engram_norm_e4m3(engraw_,f(l,"engram_lookup_norm.weight"),valid_,R,cols,W,engrows_,st_);
-    gemm(l,"engram_kv.weight",engrows_,engkv_,cols*W,5*g_.n_embd,R);
-    EngramArgs a; a.n_embd=g_.n_embd;
-    engram_apply(engkv_,f(l,"engram_kv_b.weight"),f(l,"engram_gate.weight"),f(l,"engram_pre_gamma.weight"),
-                 f(l,"engram_hc_scale.weight"),valid_,R,a,x_,st_);
-    sync();
+    const int cols=en.n_cols(),W=en.row_values,E=g_.n_embd;
+    EngramArgs a; a.n_embd=E;
+    for (int i=0;i<R;i+=AttentionRows) {
+        const int n=std::min(AttentionRows,R-i);
+        mx(engraw_,read->raw.data()+(size_t)i*cols*W,(size_t)n*cols*W,cudaMemcpyHostToDevice);
+        mx(valid_,read->valid.data()+i,(size_t)n*4,cudaMemcpyHostToDevice);
+        engram_norm_e4m3(engraw_,f(l,"engram_lookup_norm.weight"),valid_,n,cols,W,engrows_,st_);
+        gemm(l,"engram_kv.weight",engrows_,engkv_,cols*W,5*E,n);
+        engram_apply(engkv_,f(l,"engram_kv_b.weight"),f(l,"engram_gate.weight"),f(l,"engram_pre_gamma.weight"),
+                     f(l,"engram_hc_scale.weight"),valid_,n,a,streams+(size_t)i*4*E,st_);
+    }
 }
 
 } // namespace basalt::models::hy4flash

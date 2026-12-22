@@ -1,4 +1,5 @@
 #include "models/hy4flash/session.hpp"
+#include "models/hy4flash/session_prompt.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
@@ -44,37 +45,43 @@ const float* Session::f(const char* key) {
 void Session::init() {
     check(cudaStreamCreateWithFlags(&st_,cudaStreamNonBlocking));
     const int E=g_.n_embd,H=*std::max_element(g_.heads.begin(),g_.heads.end()), Q=g_.q_lora,L=g_.n_latent;
-    const int V=g_.n_vocab,F=std::max(g_.n_ff,g_.n_ff_exp),D=g_.idx_dim,R=Rmax;
+    const int V=g_.n_vocab,F=std::max(g_.n_ff,g_.n_ff_exp),D=g_.idx_dim,R=AttentionRows;
     const int C=(int)m_.context(), P=g_.idx_pool, raw_ring=(C+P-1)/P*P;
-    const int M=R*g_.n_used, W=g_.kv_lora+g_.rope_dim;
+    const int M=Rmax*g_.n_used, W=g_.kv_lora+g_.rope_dim;
     const auto& en=m_.pack().engram;
     selected_stride_=g_.idx_top_k+P;
     auto row = [&](int width) { return take<float>((size_t)R*width); };
-    x_=row(4*E); other_=row(4*E); xn_=row(E); cur_=row(E); coef_=row(bk::kHcCoef);
-    hcwork_=take<float>(bk::hc_plain_workspace_floats(R)); logits_=take<float>(V);
+    const size_t small_bytes=small_.layout(g_,Rmax,nullptr);
+    small_.layout(g_,Rmax,take<uint8_t>(small_bytes));
+    logits_=take<float>(V);
     bias_=take<float>(V); mask_=take<float>(V);
     qa_=row(Q); qan_=row(Q); q_=row(H*g_.qk_dim); kv_=row(W); qc_=row(H*W);
-    olat_=row(H*g_.kv_lora); vo_=row(H*g_.v_dim); gate_=row(H*g_.v_dim); att_=row(E);
+    olat_=row(H*g_.kv_lora); vo_=row(H*g_.v_dim); gate_=row(H*g_.v_dim);
     ik_=row(D); ikn_=row(D); iv_=row(D); ig_=row(D); iq_=row(g_.idx_heads*D); iw_=row(g_.idx_heads);
     scores_=take<float>((size_t)R*(C/P+1));
-    gu_=row(2*F); h_=row(F); mlp_=row(E); shared_=row(E); lat_=row(L); lat_out_=row(L);
-    route_log_=row(g_.n_expert); route_weights_=row(g_.n_used);
-    cpu_parts_=take<float>((size_t)M*L); gpu_parts_=take<float>((size_t)M*L);
+    gu_=row(2*F); h_=row(F);
+    cpu_parts_=take<float>((size_t)M*L);
     engrows_=row(en.row_values*en.n_cols()); engkv_=row(5*E); valid_=row(1);
     engraw_=take<uint8_t>((size_t)R*en.row_bytes*en.n_cols());
-    const int max_in=std::max({F,H*g_.v_dim,Q,E,L});
-    q8_=take<uint8_t>(bk::native_q8_1_bytes(max_in,R));
-    xlat_q8_=take<uint8_t>(bk::native_q8_1_bytes(L,R));
+    const int max_in=std::max({F,H*g_.v_dim,Q,E,L,en.n_cols()*en.row_values});
+    q8_=take<uint8_t>(bk::native_q8_1_bytes(max_in,Rmax));
+    xlat_q8_=take<uint8_t>(bk::native_q8_1_bytes(L,Rmax));
     expert_work_=take<uint8_t>(bk::native_expert_scratch_bytes(M,g_.n_ff_exp));
     const size_t aw=mla_attend_work_bytes(H,std::max(g_.window,selected_stride_),R);
     attwork_=take<uint8_t>(aw); check(cudaMemsetAsync(attwork_,0,aw,st_));
-    meta_=take<int32_t>(3*R); selected_=take<int32_t>((size_t)R*selected_stride_);
-    ids_=take<int32_t>(M); pick_=take<int32_t>(1); penalty_=take<int32_t>(kPenaltyWindowCap); combine_map_=take<int32_t>(M);
+    meta_=take<int32_t>(6*R); selected_=take<int32_t>((size_t)R*selected_stride_);
+    pick_=take<int32_t>(1); penalty_=take<int32_t>(kPenaltyWindowCap);
     grp_ptr_=take<uint64_t>(M); grp_start_=take<int32_t>(M+1); grp_num_=take<int32_t>(1);
     ent_tok_=take<int32_t>(M); ent_dst_=take<int32_t>(M);
-    std::vector<int32_t> map(M);
-    for (int i=0;i<M;++i) map[i]=i;
-    mx(combine_map_,map.data(),M*4,cudaMemcpyHostToDevice);
+    prefill::mmq::iota(small_.combine_map,M,st_);
+    std::vector<int32_t> bounds(2*(R+1));
+    if (m_.flags().prefill_chunk_limit!=Rmax && prefill::mmq::built()) {
+        dense_=std::make_unique<prefill::mmq::Context>();
+        dense_q8_=take<uint8_t>(prefill::mmq::q8_bytes(R,max_in));
+        bounds_=take<int32_t>(bounds.size());
+        for (int i=1;i<=R;++i) bounds[2*i+1]=i;
+        mx(bounds_,bounds.data(),bounds.size()*4,cudaMemcpyHostToDevice);
+    }
     uint64_t cell_bytes=0;
     if (m_.flags().vision) {
         rope_dev_=take<int32_t>((size_t)C*3);
@@ -105,15 +112,36 @@ model::Result Session::prepare() {
     prepared_=true;
     return {};
 }
-void Session::gemm(const DevTensor& t,const float* x,float* y,int ni,int no,int rows) {
+void Session::gemm(const DevTensor& t,const float* x,float* y,int ni,int no,int rows,int stride) {
     if (t.shape.size()!=2 || t.shape[0]!=(uint64_t)ni || t.shape[1]!=(uint64_t)no)
         throw std::runtime_error("projection shape mismatch");
-    if (t.type==30) bk::bf16_gemv_fp32_mmvf_cols(x,(const uint16_t*)t.ptr,y,ni,no,rows,st_);
-    else if (t.type==0) bk::f32_gemv_mmvf_cols(x,(const float*)t.ptr,y,ni,no,rows,st_);
-    else {
-        if (!bk::native_mmvq_supported(t.type)) throw std::runtime_error("unsupported projection type");
-        bk::native_quantize_q8_1(x,q8_,ni,rows,st_);
-        bk::native_mmvq(t.type,t.ptr,q8_,y,ni,no,rows,st_);
+    namespace mmq = prefill::mmq;
+    if (dense_ && rows>Rmax && ni%512==0 && mmq::fits(t.type,no)) {
+        mmq::Product p;
+        p.w=t.ptr; p.type=t.type; p.w_rows=no; p.w_cols=ni;
+        p.expert_bytes=mmq::matrix_bytes(t.type,no,ni); p.n=1;
+        p.xq=dense_q8_; p.ld_dst=stride?stride:no;
+        for (int i=0;i<rows;i+=AttentionRows) {
+            const int n=std::min(AttentionRows,rows-i);
+            mmq::quantize(x+(size_t)i*ni,nullptr,dense_q8_,t.type,ni,ni,n,st_);
+            p.bounds=bounds_+2*n; p.total_rows=p.max_rows=n;
+            p.dst=y+(size_t)i*p.ld_dst;
+            dense_->run(p,st_);
+        }
+        return;
+    }
+    if (stride) throw std::runtime_error("strided projection requires MMQ");
+    for (int i=0;i<rows;i+=Rmax) {
+        const int n=std::min(Rmax,rows-i);
+        const auto* in=x+(size_t)i*ni;
+        auto* out=y+(size_t)i*no;
+        if (t.type==30) bk::bf16_gemv_fp32_mmvf_cols(in,(const uint16_t*)t.ptr,out,ni,no,n,st_);
+        else if (t.type==0) bk::f32_gemv_mmvf_cols(in,(const float*)t.ptr,out,ni,no,n,st_);
+        else {
+            if (!bk::native_mmvq_supported(t.type)) throw std::runtime_error("unsupported projection type");
+            bk::native_quantize_q8_1(in,q8_,ni,n,st_);
+            bk::native_mmvq(t.type,t.ptr,q8_,out,ni,no,n,st_);
+        }
     }
 }
 void Session::rewind_rope(int64_t pos) {
@@ -148,8 +176,10 @@ void Session::place_rope(int64_t pos,int R,const ImageRows* image) {
     }
     upload_rope();
 }
-void Session::run(const int32_t* tokens,int R,int64_t pos,bool head,const ImageRows* image) {
-    if (pos<0 || pos>(int64_t)history_.size() || R<=0 || R>Rmax || pos+R>m_.context() || (stale_ && pos>0))
+void Session::run(const int32_t* tokens,int R,int64_t pos,bool head,const ImageRows* image,Prompt* prompt) {
+    if (!cache_valid_) throw std::runtime_error("invalid expert cache after failed restore");
+    Rows& b=prompt?prompt->rows:small_;
+    if (pos<0 || pos>(int64_t)history_.size() || R<=0 || R>(prompt?prompt->capacity:Rmax) || pos+R>m_.context() || (stale_ && pos>0))
         throw std::runtime_error("invalid token position or stale state");
     if (m_.flags().vision && pos>rope_.size()) throw std::runtime_error("invalid rotary position");
     if (auto r=prepare(); !r.ok()) throw std::runtime_error(r.message);
@@ -173,29 +203,32 @@ void Session::run(const int32_t* tokens,int R,int64_t pos,bool head,const ImageR
     else history_.insert(history_.end(),tokens,tokens+R);
     EngramBatch engram_batch(m_.engram_reader(),st_);
     engram_batch.issue(m_.pack().engram,history_,R,(int)pos);
-    mx(cur_,input,(size_t)R*E*sizeof(float),cudaMemcpyHostToDevice);
-    fill_streams(cur_,E,R,x_,st_);
+    mx(b.cur,input,(size_t)R*E*sizeof(float),cudaMemcpyHostToDevice);
+    fill_streams(b.cur,E,R,b.x,st_);
     bk::HcPlainArgs hc; hc.n_embd=E; hc.rms_eps=g_.rms_eps; hc.hc_eps=g_.hc_eps; hc.magnitude=g_.hc_magnitude;
     for (int l=0;l<g_.n_layers;++l) {
-        engram(l,R,engram_batch);
-        if (m_.directions()) remove_directions(x_,m_.directions()+(size_t)l*8*E,R,E,st_);
-        bk::hc_mixes_plain(x_,f(l,"hc_attn_fn.weight"),f(l,"hc_attn_scale.weight"),f(l,"hc_attn_base.weight"),R,8,hc,hcwork_,coef_,st_);
-        bk::hc_pre_rms_norm(x_,coef_,bk::kHcCoef,f(l,"attn_norm.weight"),R,E,g_.rms_eps,nullptr,xn_,st_);
-        attention(l,R,(int)pos);
-        bk::rms_norm_rows(att_,f(l,"post_attention_norm.weight"),R,E,g_.rms_eps,cur_,st_);
-        bk::hc_post(cur_,x_,coef_,bk::kHcCoef,R,E,other_,st_); std::swap(x_,other_);
-        bk::hc_mixes_plain(x_,f(l,"hc_ffn_fn.weight"),f(l,"hc_ffn_scale.weight"),f(l,"hc_ffn_base.weight"),R,8,hc,hcwork_,coef_,st_);
-        bk::hc_pre_rms_norm(x_,coef_,bk::kHcCoef,f(l,"ffn_norm.weight"),R,E,g_.rms_eps,nullptr,xn_,st_);
-        ffn(l,R);
-        bk::rms_norm_rows(mlp_,f(l,"post_ffw_norm.weight"),R,E,g_.rms_eps,cur_,st_);
-        bk::hc_post(cur_,x_,coef_,bk::kHcCoef,R,E,other_,st_); std::swap(x_,other_);
+        if (prompt && l>0 && prompt->request.live)
+            prompt->request.live(prompt->offset+(int)((int64_t)R*l/g_.n_layers));
+        engram(l,R,engram_batch,b.x);
+        if (m_.directions()) remove_directions(b.x,m_.directions()+(size_t)l*8*E,R,E,st_);
+        bk::hc_mixes_plain(b.x,f(l,"hc_attn_fn.weight"),f(l,"hc_attn_scale.weight"),f(l,"hc_attn_base.weight"),R,8,hc,b.hcwork,b.coef,st_);
+        bk::hc_pre_rms_norm(b.x,b.coef,bk::kHcCoef,f(l,"attn_norm.weight"),R,E,g_.rms_eps,nullptr,b.xn,st_);
+        for (int i=0;i<R;i+=AttentionRows)
+            attention(l,std::min(AttentionRows,R-i),(int)pos+i,b.xn+(size_t)i*E,b.out+(size_t)i*E);
+        bk::rms_norm_rows(b.out,f(l,"post_attention_norm.weight"),R,E,g_.rms_eps,b.cur,st_);
+        bk::hc_post(b.cur,b.x,b.coef,bk::kHcCoef,R,E,b.other,st_); std::swap(b.x,b.other);
+        bk::hc_mixes_plain(b.x,f(l,"hc_ffn_fn.weight"),f(l,"hc_ffn_scale.weight"),f(l,"hc_ffn_base.weight"),R,8,hc,b.hcwork,b.coef,st_);
+        bk::hc_pre_rms_norm(b.x,b.coef,bk::kHcCoef,f(l,"ffn_norm.weight"),R,E,g_.rms_eps,nullptr,b.xn,st_);
+        ffn(l,R,b,prompt);
+        bk::rms_norm_rows(b.out,f(l,"post_ffw_norm.weight"),R,E,g_.rms_eps,b.cur,st_);
+        bk::hc_post(b.cur,b.x,b.coef,bk::kHcCoef,R,E,b.other,st_); std::swap(b.x,b.other);
     }
     if (head) {
-        if (m_.directions()) remove_directions(x_,m_.directions()+(size_t)g_.n_layers*8*E,R,E,st_);
-        const float* last=x_+(size_t)(R-1)*4*E;
-        bk::hc_mixes_plain(last,f("output_hc_fn.weight"),f("output_hc_scale.weight"),f("output_hc_base.weight"),1,4,hc,hcwork_,coef_,st_);
-        bk::hc_pre_rms_norm(last,coef_,4,f("output_norm.weight"),1,E,g_.rms_eps,nullptr,xn_,st_);
-        gemm(m_.tensor("output.weight"),xn_,logits_,E,g_.n_vocab,1);
+        if (m_.directions()) remove_directions(b.x,m_.directions()+(size_t)g_.n_layers*8*E,R,E,st_);
+        const float* last=b.x+(size_t)(R-1)*4*E;
+        bk::hc_mixes_plain(last,f("output_hc_fn.weight"),f("output_hc_scale.weight"),f("output_hc_base.weight"),1,4,hc,b.hcwork,b.coef,st_);
+        bk::hc_pre_rms_norm(last,b.coef,4,f("output_norm.weight"),1,E,g_.rms_eps,nullptr,b.xn,st_);
+        gemm(m_.tensor("output.weight"),b.xn,logits_,E,g_.n_vocab,1);
         logits_valid_=true;
     }
     check(cudaGetLastError()); sync(); stale_=false;
@@ -229,14 +262,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     try {
         if (r.n_tokens<0 || (r.n_tokens && !r.tokens)) throw std::runtime_error("invalid prefill request");
-        const int chunk=m_.flags().prefill_chunk_limit>0?std::min(Rmax,m_.flags().prefill_chunk_limit):Rmax;
-        for (int at=0;at<r.n_tokens;) {
-            if (r.stop && r.stop()) break;
-            const int n=std::min(chunk,r.n_tokens-at);
-            run(r.tokens+at,n,r.pos+at,false);
-            at+=n;
-            if (r.progress) r.progress(at);
-        }
+        prefill(r,nullptr);
         return {};
     } catch (const std::exception& e) { return failure(e); }
 }
@@ -262,14 +288,10 @@ model::Result Session::prefill_embeddings(const float* rows,int n_rows,int nx,in
             (stale_ && pos>0))
             throw std::runtime_error("invalid image block or position");
         const int32_t start=pos?rope_.at(pos-1).last()+1:0;
-        const int chunk=m_.flags().prefill_chunk_limit>0?std::min(Rmax,m_.flags().prefill_chunk_limit):Rmax;
-        for (int at=0;at<n_rows;) {
-            const int count=std::min(chunk,n_rows-at);
-            const ImageRows image{rows+(size_t)at*g_.n_embd,start,nx,at};
-            run(nullptr,count,pos+at,false,&image);
-            at+=count;
-            core::progress_beat();
-        }
+        model::PrefillRequest r;
+        r.n_tokens=n_rows; r.pos=pos;
+        const ImageRows image{rows,start,nx,0};
+        prefill(r,&image);
         return {};
     } catch (const std::exception& e) { return failure(e); }
 }

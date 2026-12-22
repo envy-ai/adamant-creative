@@ -2,6 +2,7 @@
 #include "models/hy4flash/model.hpp"
 #include "basalt/kernels/mhc.hpp"
 #include "basalt/models/hy4flash/kernels.hpp"
+#include "basalt/prefill/moe_mmq.hpp"
 #include <cuda_runtime.h>
 #include <array>
 
@@ -31,6 +32,14 @@ public:
     std::string info_words() const override;
 private:
     static constexpr int Rmax = 8;
+    static constexpr int AttentionRows = 128;
+    struct Rows {
+        float *x, *other, *xn, *cur, *coef, *hcwork, *out;
+        float *lat, *lat_out, *route_log, *route_weights, *parts;
+        int32_t *ids, *combine_map;
+        size_t layout(const Geometry& g, int rows, uint8_t* arena);
+    };
+    struct Prompt;
     struct Cell {
         uint8_t* latent = nullptr;
         float* iv = nullptr;
@@ -44,13 +53,15 @@ private:
         int nx;
         int offset;
     };
-    void run(const int32_t* tokens, int rows, int64_t pos, bool head, const ImageRows* image = nullptr);
+    void run(const int32_t* tokens, int rows, int64_t pos, bool head, const ImageRows* image = nullptr,
+             Prompt* prompt = nullptr);
+    void prefill(const model::PrefillRequest& r, const ImageRows* image);
     void rewind_rope(int64_t pos);
     void place_rope(int64_t pos,int rows,const ImageRows* image);
     void upload_rope();
     const int32_t* cell_rope() const { return rope_.has_image() ? rope_dev_ : nullptr; }
-    void attention(int l, int rows, int pos);
-    void ffn(int l, int rows);
+    void attention(int l, int rows, int pos, const float* input, float* output);
+    void ffn(int l, int rows, Rows& b, Prompt* prompt);
     struct EngramBatch {
         struct Read {
             int layer = -1;
@@ -70,8 +81,8 @@ private:
         int exceptions;
         std::vector<Read> reads;
     };
-    void engram(int l,int rows,EngramBatch& batch);
-    void gemm(const DevTensor& t, const float* x, float* y, int ni, int no, int rows);
+    void engram(int l,int rows,EngramBatch& batch,float* streams);
+    void gemm(const DevTensor& t, const float* x, float* y, int ni, int no, int rows, int stride = 0);
     void gemm(int l, const char* key, const float* x, float* y, int ni, int no, int rows) {
         gemm(m_.tensor(l,key),x,y,ni,no,rows);
     }
@@ -101,13 +112,18 @@ private:
     bool prepared_ = false, stale_ = false, logits_valid_ = false, bias_on_ = false;
     int penalty_len_ = 0;
     kernels::SamplerParams sampling_;
-    float *x_, *other_, *xn_, *cur_, *coef_, *hcwork_, *logits_, *bias_, *mask_;
-    float *qa_, *qan_, *q_, *kv_, *qc_, *olat_, *vo_, *gate_, *att_;
+    Rows small_{};
+    bool cache_valid_ = true;
+    std::unique_ptr<prefill::mmq::Context> dense_;
+    uint8_t* dense_q8_ = nullptr;
+    int32_t* bounds_ = nullptr;
+    float *logits_, *bias_, *mask_;
+    float *qa_, *qan_, *q_, *kv_, *qc_, *olat_, *vo_, *gate_;
     float *ik_, *ikn_, *iv_, *ig_, *iq_, *iw_, *scores_;
-    float *gu_, *h_, *mlp_, *shared_, *lat_, *lat_out_, *route_log_, *route_weights_;
-    float *cpu_parts_, *gpu_parts_, *engrows_, *engkv_, *valid_;
+    float *gu_, *h_;
+    float *cpu_parts_, *engrows_, *engkv_, *valid_;
     uint8_t *q8_, *xlat_q8_, *expert_work_, *attwork_, *engraw_;
-    int32_t *meta_, *selected_, *ids_, *pick_, *penalty_, *combine_map_;
+    int32_t *meta_, *selected_, *pick_, *penalty_;
     uint64_t* grp_ptr_;
     int32_t *grp_start_, *grp_num_, *ent_tok_, *ent_dst_;
     int selected_stride_ = 0;

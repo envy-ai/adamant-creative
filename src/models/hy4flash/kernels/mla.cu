@@ -203,8 +203,10 @@ template <int NB>
 __global__ void __launch_bounds__(kGemvThreads) heads_gemv_kernel(const uint8_t* __restrict__ w, const float* __restrict__ x, int x_head,
                                                                   int x_tok, int rows, int heads, int n_tok, int ltr, float* __restrict__ y) {
     extern __shared__ __align__(16) unsigned char sm[];
+    const size_t t0 = (size_t) blockIdx.y * n_tok;
     const int tiles = rows >> ltr, h = blockIdx.x / tiles, tile = blockIdx.x - h * tiles;
-    gemv_tile<kGemvThreads, NB, kGemvTile>(w, x, x_head, x_tok, rows, n_tok, h, tile << ltr, ltr, y, rows, heads * rows, sm);
+    gemv_tile<kGemvThreads, NB, kGemvTile>(w, x + t0 * x_tok, x_head, x_tok, rows, n_tok, h, tile << ltr, ltr,
+                                           y + t0 * heads * rows, rows, heads * rows, sm);
 }
 
 // Rotation of consecutive pairs (2i, 2i + 1) by pos * base^(-2i / n_rot).
@@ -289,6 +291,11 @@ __global__ void __launch_bounds__(kThreads) query_kernel(const uint8_t* __restri
                                                          int ring, int ltr, float* __restrict__ qcur, C* __restrict__ cache) {
     extern __shared__ __align__(16) unsigned char sm[];
     const int W = a.rank + a.rope, Q = a.nope + a.rope, tiles = a.rank >> ltr, b = blockIdx.x;
+    const size_t t0 = (size_t) blockIdx.y * n_tok;
+    q += t0 * a.heads * Q;
+    qcur += t0 * a.heads * W;
+    kv_raw += t0 * W;
+    pos += t0;
     if (b < a.heads * tiles) {
         const int h = b / tiles, tile = b - h * tiles;
         gemv_tile<kThreads, NB, kQueryTile>(w_kb, q, Q, a.heads * Q, a.rank, n_tok, h, tile << ltr, ltr, qcur, W, a.heads * W, sm);
@@ -912,11 +919,17 @@ void attend_impl(const float* qcur, const C* cache, const RowSpans& r, int n_tok
 template <typename C>
 void query_impl(const void* w_kb, const float* q, const float* kv_raw, const float* kv_norm, const MlaArgs& a, const int32_t* pos, int n_tok,
                 int ring, float* qcur, C* cache, void* stream) {
-    if (n_tok < 1 || n_tok > kAttTok) throw std::invalid_argument("mla_query: 1 to 8 rows");
+    if (n_tok < 1) throw std::invalid_argument("mla_query: positive row count required");
     if (a.nope != 192 || ((uintptr_t) w_kb & 15)) throw std::invalid_argument("mla_query: k_b rows of 192, 16-byte aligned");
-    const int nb = a.nope / 32, ltr = gemv_rows_log2(a.rank, nb, n_tok, kQueryTile), tr = 1 << ltr;
-    query_kernel<C, 6><<<a.heads * (a.rank / tr) + n_tok, kThreads, gemv_smem(tr, nb, n_tok), (cudaStream_t) stream>>>(
-        (const uint8_t*) w_kb, q, kv_raw, kv_norm, a, pos, n_tok, ring, ltr, qcur, cache);
+    const int W = a.rank + a.rope, Q = a.nope + a.rope, nb = a.nope / 32;
+    for (int t0 = 0; t0 < n_tok;) {
+        const int T = std::min(kAttTok, n_tok - t0), groups = (n_tok - t0) / T;
+        const int ltr = gemv_rows_log2(a.rank, nb, T, kQueryTile), tr = 1 << ltr;
+        query_kernel<C, 6><<<dim3(a.heads * (a.rank / tr) + T, groups), kThreads, gemv_smem(tr, nb, T), (cudaStream_t) stream>>>(
+            (const uint8_t*) w_kb, q + (size_t) t0 * a.heads * Q, kv_raw + (size_t) t0 * W, kv_norm, a, pos + t0, T, ring, ltr,
+            qcur + (size_t) t0 * a.heads * W, cache);
+        t0 += T * groups;
+    }
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 
@@ -928,10 +941,12 @@ void q8_0_heads_gemv(const void* w, const float* x, int x_head_stride, int x_tok
     if ((k != 512 && k != 192) || ((uintptr_t) w & 15)) throw std::invalid_argument("q8_0_heads_gemv: rows of 512 or 192, 16-byte aligned");
     const int nb = k / 32;
     const auto kern = nb == 16 ? heads_gemv_kernel<16> : heads_gemv_kernel<6>;   // v_b's rows (the latent), k_b's (the query's nope part)
-    for (int t0 = 0; t0 < n_tok; t0 += kAttTok) {
-        const int T = std::min(kAttTok, n_tok - t0), ltr = gemv_rows_log2(rows, nb, T, kGemvTile), tr = 1 << ltr;
-        kern<<<heads * (rows / tr), kGemvThreads, gemv_smem(tr, nb, T), (cudaStream_t) stream>>>(
+    for (int t0 = 0; t0 < n_tok;) {
+        const int T = std::min(kAttTok, n_tok - t0), groups = (n_tok - t0) / T;
+        const int ltr = gemv_rows_log2(rows, nb, T, kGemvTile), tr = 1 << ltr;
+        kern<<<dim3(heads * (rows / tr), groups), kGemvThreads, gemv_smem(tr, nb, T), (cudaStream_t) stream>>>(
             (const uint8_t*) w, x + (size_t) t0 * x_tok_stride, x_head_stride, x_tok_stride, rows, heads, T, ltr, y + (size_t) t0 * heads * rows);
+        t0 += T * groups;
     }
     if (!stream) cudaStreamSynchronize(nullptr);
 }

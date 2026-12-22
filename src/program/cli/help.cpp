@@ -25,7 +25,7 @@ void usage() {
                  "  --expert-spill-cache DIR  DeepSeek 4.1: persist file-backed expert weights in DIR\n"
                  "  --expert-retention   DeepSeek 4.1: use recent demand to place expert copies\n"
                  "  --expert-prefetch    DeepSeek 4.1: predict file-backed expert reads during decode\n"
-                 "  --prefill-chunk-limit N  DeepSeek 4.1: cap prompt chunks at 2048, 4096 or 8192 tokens\n"
+                 "  --prefill-chunk-limit N  DeepSeek 4.1: 2048/4096/8192; Hy4: 8/512/1024/2048/4096/8192/16384\n"
                  "  --tokens LIST        the prompt as comma-separated token IDS (required)\n"
                  "  --tokens-file PATH   pretokenized prompt, commas or whitespace (alternative to --tokens)\n"
                  "  --ple-gguf FILE     read the n-gram table from this GGUF instead of the model file\n"

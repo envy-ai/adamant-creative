@@ -1,4 +1,5 @@
 #include "models/hy4flash/session.hpp"
+#include "models/hy4flash/session_prompt.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/router.hpp"
@@ -10,34 +11,58 @@
 
 namespace basalt::models::hy4flash {
 namespace bk = basalt::kernels;
-void Session::ffn(int l,int R) {
+void Session::ffn(int l,int R,Rows& b,Prompt* prompt) {
     const int E=g_.n_embd,F=g_.n_ff_exp,L=g_.n_latent,K=g_.n_used;
     auto mlp = [&](const char* gate,const char* up,const char* down,int width,float* result) {
-        float* up_rows=gu_+(size_t)R*width;
-        gemm(l,gate,xn_,gu_,E,width,R);
-        gemm(l,up,xn_,up_rows,E,width,R);
+        const auto& gw=m_.tensor(l,gate);
+        const auto& uw=m_.tensor(l,up);
         const auto& weight=m_.tensor(l,down);
         if (!bk::native_mmvq_supported(weight.type) || weight.shape.size()!=2 ||
             weight.shape[0]!=(uint64_t)width || weight.shape[1]!=(uint64_t)E)
             throw std::runtime_error("invalid MLP down projection");
-        bk::native_swiglu_quantize_q8_1(gu_,up_rows,q8_,width,R,st_);
-        bk::native_mmvq(weight.type,weight.ptr,q8_,result,width,E,R,st_);
+        const bool fast=prompt && E%512==0 && prefill::mmq::fits(gw.type,width) && prefill::mmq::fits(uw.type,width);
+        for (int i=0;i<R;) {
+            const int n=std::min(fast?AttentionRows:Rmax,R-i);
+            const auto* input=b.xn+(size_t)i*E;
+            auto* output=result+(size_t)i*E;
+            if (fast && n>Rmax) {
+                gemm(gw,input,gu_,E,width,n,2*width);
+                gemm(uw,input,gu_+width,E,width,n,2*width);
+                prefill::mmq::swiglu(gu_,h_,n,width,false,st_);
+                gemm(weight,h_,output,width,E,n);
+            } else {
+                float* up_rows=gu_+(size_t)n*width;
+                gemm(gw,input,gu_,E,width,n);
+                gemm(uw,input,up_rows,E,width,n);
+                bk::native_swiglu_quantize_q8_1(gu_,up_rows,q8_,width,n,st_);
+                bk::native_mmvq(weight.type,weight.ptr,q8_,output,width,E,n,st_);
+            }
+            i+=n;
+        }
     };
     if (l<g_.n_dense) {
-        mlp("ffn_gate.weight","ffn_up.weight","ffn_down.weight",g_.n_ff,mlp_);
+        mlp("ffn_gate.weight","ffn_up.weight","ffn_down.weight",g_.n_ff,b.out);
         return;
     }
     const auto& router=m_.tensor(l,"ffn_gate_inp.weight");
-    if (router.type==30) bk::router_bf16(xn_,(const uint16_t*)router.ptr,f(l,"exp_probs_b.bias"),R,g_.n_expert,E,K,
-                                        g_.expert_scale,route_log_,ids_,route_weights_,st_);
+    if (router.type==30) bk::router_bf16(b.xn,(const uint16_t*)router.ptr,f(l,"exp_probs_b.bias"),R,g_.n_expert,E,K,
+                                        g_.expert_scale,b.route_log,b.ids,b.route_weights,st_);
     else {
-        gemm(router,xn_,route_log_,E,g_.n_expert,R);
-        bk::router_select(route_log_,f(l,"exp_probs_b.bias"),R,g_.n_expert,K,g_.expert_scale,ids_,route_weights_,st_);
+        gemm(router,b.xn,b.route_log,E,g_.n_expert,R);
+        bk::router_select(b.route_log,f(l,"exp_probs_b.bias"),R,g_.n_expert,K,g_.expert_scale,b.ids,b.route_weights,st_);
     }
-    gemm(l,"ffn_routed_down.weight",xn_,lat_,E,L,R);
+    gemm(l,"ffn_routed_down.weight",b.xn,b.lat,E,L,R);
+    if (prompt) {
+        prompt->experts->run(l,R,b.lat,b.ids,b.parts);
+        mlp("ffn_gate_shexp.weight","ffn_up_shexp.weight","ffn_down_shexp.weight",F,b.cur);
+        weighted_sum_tokens(b.parts,b.combine_map,b.route_weights,R,K,L,b.lat_out,st_);
+        gemm(l,"ffn_routed_up.weight",b.lat_out,b.out,L,E,R);
+        bk::add_inplace(b.out,b.cur,(size_t)R*E,st_);
+        return;
+    }
     const int n=R*K;
-    mx(host_ids_.data(),ids_,(size_t)n*4,cudaMemcpyDeviceToHost);
-    mx(host_lat_.data(),lat_,(size_t)R*L*4,cudaMemcpyDeviceToHost);
+    mx(host_ids_.data(),b.ids,(size_t)n*4,cudaMemcpyDeviceToHost);
+    mx(host_lat_.data(),b.lat,(size_t)R*L*4,cudaMemcpyDeviceToHost);
     sync();
 
     const auto& fmt=m_.format(l);
@@ -86,7 +111,7 @@ void Session::ffn(int l,int R) {
         }
     }
     // GPU and CPU work have disjoint output rows. The separate buffers permit an overlapped join.
-    if (cudaMemsetAsync(gpu_parts_,0,(size_t)n*L*4,st_)!=cudaSuccess) throw std::runtime_error("zeroing expert rows failed");
+    if (cudaMemsetAsync(b.parts,0,(size_t)n*L*4,st_)!=cudaSuccess) throw std::runtime_error("zeroing expert rows failed");
     if (!pointers.empty()) {
         const int32_t groups=(int32_t)pointers.size();
         mx(grp_ptr_,pointers.data(),pointers.size()*8,cudaMemcpyHostToDevice);
@@ -94,20 +119,20 @@ void Session::ffn(int l,int R) {
         mx(grp_num_,&groups,4,cudaMemcpyHostToDevice);
         mx(ent_tok_,etok.data(),etok.size()*4,cudaMemcpyHostToDevice);
         mx(ent_dst_,edst.data(),edst.size()*4,cudaMemcpyHostToDevice);
-        bk::native_quantize_q8_1(lat_,xlat_q8_,L,R,st_);
+        bk::native_quantize_q8_1(b.lat,xlat_q8_,L,R,st_);
         const auto lay=bk::native_expert_layout(el.gu_type,el.d_type,L,F,g_.clamp_exp[l]);
         bk::native_expert_grouped(lay,(const unsigned long long*)grp_ptr_,grp_start_,grp_num_,ent_dst_,ent_tok_,
-                                   groups,(int)etok.size(),xlat_q8_,expert_work_,gpu_parts_,st_,groups);
+                                   groups,(int)etok.size(),xlat_q8_,expert_work_,b.parts,st_,groups);
     }
     if (!jobs.empty()) pool_->start_split_multi_native(fmt,jobs.data(),(int)jobs.size());
-    try { mlp("ffn_gate_shexp.weight","ffn_up_shexp.weight","ffn_down_shexp.weight",F,shared_); }
+    try { mlp("ffn_gate_shexp.weight","ffn_up_shexp.weight","ffn_down_shexp.weight",F,b.cur); }
     catch (...) { if (!jobs.empty()) pool_->finish_split_multi_native(); throw; }
     if (!jobs.empty()) pool_->finish_split_multi_native();
     mx(cpu_parts_,host_parts_.data(),(size_t)n*L*4,cudaMemcpyHostToDevice);
-    bk::add_inplace(gpu_parts_,cpu_parts_,(size_t)n*L,st_);
-    weighted_sum_tokens(gpu_parts_,combine_map_,route_weights_,R,K,L,lat_out_,st_);
-    gemm(l,"ffn_routed_up.weight",lat_out_,mlp_,L,E,R);
-    bk::add_inplace(mlp_,shared_,(size_t)R*E,st_);
+    bk::add_inplace(b.parts,cpu_parts_,(size_t)n*L,st_);
+    weighted_sum_tokens(b.parts,b.combine_map,b.route_weights,R,K,L,b.lat_out,st_);
+    gemm(l,"ffn_routed_up.weight",b.lat_out,b.out,L,E,R);
+    bk::add_inplace(b.out,b.cur,(size_t)R*E,st_);
     sync();
 
     // On a pack without a routing profile, the static tier fills its per-layer share as experts are first used.

@@ -86,6 +86,7 @@ void validate_weights(const Pack& pack) {
 Hy4Model::~Hy4Model() {
     for (auto& [name, t] : dev_) cudaFree(t.ptr);
     if (directions_) cudaFree(directions_);
+    if (ram_) core::unpin_ram(ram_,pin_);
     platform::free_aligned(ram_);
 }
 const DevTensor& Hy4Model::tensor(const std::string& name) const {
@@ -199,7 +200,13 @@ bool Hy4Model::prepare_experts(std::string& err) {
     if (cudaMemGetInfo(&free,&total) != cudaSuccess) { err = "cannot size expert cache"; return false; }
     for (int l = g.n_dense; l < g.n_layers; ++l) stride = std::max(stride, (size_t)pack_.experts[l].blob_bytes);
     stride = (stride + 255) & ~size_t(255);
-    const size_t reserve = (size_t)std::max(1024, flags_.vram_reserve_mib) << 20;
+    size_t reserve = (size_t)std::max(1024, flags_.vram_reserve_mib) << 20;
+    if (flags_.prefill_chunk_limit!=8) {
+        // Leave room for GPU page tables for registered host memory and MMQ stream-k scratch.
+        size_t expert_bytes=0;
+        for (int l=g.n_dense;l<g.n_layers;++l) expert_bytes+=pack_.experts[l].blob_bytes*g.n_expert;
+        reserve+=expert_bytes/512+(64ull<<20);
+    }
     size_t room = free > reserve ? free-reserve : 0;
     const int capacity = (g.n_layers-g.n_dense)*g.n_expert;
     const int limit = flags_.expert_cache > 0 ? std::min(flags_.expert_cache, capacity) : capacity;
@@ -290,6 +297,13 @@ bool Hy4Model::prepare_ram(const std::vector<std::pair<int32_t,int32_t>>& ranked
         const bool ok=core::read_ram_runs(load,stats,err);
         platform::close_fd(fd);
         if (!ok) return false;
+        // Registration is optional. Never displace resident experts to pay for driver bookkeeping.
+        if (flags_.prefill_chunk_limit != 8 && core::detail::host_available_memory(mem) &&
+            mem.available > reserve + core::pin_tracking_bytes(ram_bytes_)) {
+            pin_=core::pin_ram(ram_,ram_bytes_,0,{},false);
+            all_pinned_=wanted==ram_bytes_ && pin_.registered_bytes==ram_bytes_;
+            if (!pin_.registered_bytes) log::warn("basalt hy4flash","expert staging via host buffer: %s",pin_.refused.c_str());
+        }
         progress.finish();
     }
     log::info("basalt hy4flash","expert RAM %.2f GiB, file %.2f GiB",(double)ram_bytes_/1073741824.0,

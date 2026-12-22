@@ -179,7 +179,7 @@ void test_remove_directions() {
 void test_hot_paths() {
     namespace bk = basalt::kernels;
     constexpr int E = 3072, L = 1536, K = 16, V = 8192, stride = 24;
-    for (int T : {1, 3, 8}) {
+    for (int T : {1, 3, 8, 128}) {
         auto e = randn((size_t)T * E), coef = randn((size_t)T * stride);
         auto rows = randn((size_t)T * K * L), weights = randn((size_t)T * K, .1f);
         auto gate = randn((size_t)T * V), value = randn((size_t)T * V);
@@ -259,7 +259,7 @@ int main() {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) return 77;
     test_engram(); test_projection(); test_hc(); test_remove_directions(); test_hot_paths(); test_hc_pre_fusion();
-    test_mla(); test_fp8(); test_query(); test_mla_long(); test_fp8_chunk();
+    test_mla(); test_mla_prompt_batch(); test_fp8(); test_query(); test_mla_long(); test_fp8_chunk();
     test_indexer(); test_select_long();
     bench_mla(); bench_indexer_batch();
     std::printf(failures ? "FAILED\n" : "all ok\n");

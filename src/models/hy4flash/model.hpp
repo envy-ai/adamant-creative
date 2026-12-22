@@ -1,5 +1,6 @@
 #pragma once
 #include "basalt/core/expert_cache.hpp"
+#include "basalt/core/ram_load.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/ngram/ple_reader.hpp"
@@ -29,6 +30,8 @@ public:
     const uint8_t* expert(int layer, int expert) const;
     void advise(int layer, int expert) const;
     bool resident(int layer,int expert) const;
+    bool ram_pinned() const { return all_pinned_; }
+    bool pinned(int layer,int e) const { return pin_.registered_bytes && resident(layer,e); }
     uint64_t ram_bytes() const { return ram_bytes_; }
     const kernels::cpu::NativeFmt& format(int layer) const { return formats_.at(layer); }
     core::ExpertCache& cache() { return cache_; }
@@ -49,6 +52,8 @@ private:
     uint8_t* ram_ = nullptr;
     uint64_t ram_bytes_ = 0;
     std::vector<uint64_t> ram_offsets_;
+    core::RamPin pin_;
+    bool all_pinned_ = false;
     core::ExpertCache cache_;
     ngram::PleReader engram_;
     std::vector<kernels::cpu::NativeFmt> formats_;

@@ -62,6 +62,72 @@ std::vector<double> ref_attend(const std::vector<float>& qcur, const std::vector
 
 namespace hy4flash_kernels_parity_detail {
 
+// Full prompt-sized batch against individual rows and a CPU reference.
+void test_mla_prompt_batch() {
+    constexpr int T = 128, N = 192, stride = N;
+    MlaArgs a;
+    for (int heads : {32, 64}) {
+        a.heads = heads;
+        const int W = a.rank + a.rope;
+        auto q = randn((size_t)T * heads * W, 0.3f);
+        auto cache = randn((size_t)N * W, 0.3f);
+        auto sinks = randn(heads);
+        std::vector<uint16_t> cache16(cache.size());
+        for (size_t i = 0; i < cache.size(); ++i) cache16[i] = to_f16(cache[i]);
+        std::vector<int32_t> first(T), count(T), cells((size_t)T * stride), fill(T);
+        for (int t = 0; t < T; ++t) {
+            first[t] = 0;
+            count[t] = 1 + t;
+            fill[t] = t % 3 == 0 ? count[t] : 0;
+            for (int j = 0; j < count[t]; ++j) cells[(size_t)t * stride + j] = (j * 7 + t) % N;
+        }
+        float *dq = dev(q), *ds = dev(sinks), *d32 = dev(cache);
+        uint16_t* d16 = dev(cache16);
+        int32_t *df = dev(first), *dc = dev(count), *di = dev(cells), *dfill = dev(fill);
+        float *batch = devf((size_t)T * heads * a.rank), *single = devf((size_t)T * heads * a.rank);
+        void* work = nullptr;
+        cudaMalloc(&work, mla_attend_work_bytes(heads, N, T));
+        cudaMemset(work, 0, mla_attend_work_bytes(heads, N, T));
+        for (int fp16 = 0; fp16 < 2; ++fp16) for (int indexed = 0; indexed < 2; ++indexed) {
+            RowSpans rs; rs.firsts = df; rs.counts = dc;
+            rs.cells = indexed ? di : nullptr; rs.cells_stride = stride; rs.fill = indexed ? dfill : nullptr;
+            auto launch = [&](const float* query, const RowSpans& span, int n, float* out) {
+                if (fp16) mla_attend(query, d16, span, n, ds, a, 0, N, work, out, nullptr);
+                else mla_attend(query, d32, span, n, ds, a, 0, N, work, out, nullptr);
+            };
+            launch(dq, rs, T, batch);
+            for (int t = 0; t < T; ++t) {
+                RowSpans one = rs; one.firsts += t; one.counts += t;
+                if (indexed) { one.cells += (size_t)t * stride; one.fill += t; }
+                launch(dq + (size_t)t * heads * W, one, 1, single + (size_t)t * heads * a.rank);
+            }
+            auto got = host(batch, (size_t)T * heads * a.rank);
+            auto alone = host(single, got.size());
+            char label[96];
+            std::snprintf(label, sizeof label, "prompt %d heads %s %s vs rows", heads, fp16 ? "fp16" : "fp32", indexed ? "indexed" : "spans");
+            report(label, got, std::vector<double>(alone.begin(), alone.end()), fp16 ? 1e-3 : 1e-5);
+            auto decoded = cache;
+            if (fp16) for (size_t i = 0; i < decoded.size(); ++i) decoded[i] = from_f16(cache16[i]);
+            std::vector<float> sampled;
+            std::vector<double> ref;
+            for (int t : {0, 63, 127}) {
+                std::vector<int> list;
+                for (int j = 0; j < count[t]; ++j) list.push_back(indexed && !fill[t] ? cells[(size_t)t * stride + j] : j);
+                std::vector<float> qrow(q.begin() + (size_t)t * heads * W, q.begin() + (size_t)(t + 1) * heads * W);
+                for (int h = 0; h < heads; ++h) {
+                    auto row = ref_attend(qrow, decoded, list, h, a, sinks[h]);
+                    ref.insert(ref.end(), row.begin(), row.end());
+                }
+                sampled.insert(sampled.end(), got.begin() + (size_t)t * heads * a.rank, got.begin() + (size_t)(t + 1) * heads * a.rank);
+            }
+            std::snprintf(label, sizeof label, "prompt %d heads %s %s vs CPU", heads, fp16 ? "fp16" : "fp32", indexed ? "indexed" : "spans");
+            report(label, sampled, ref, fp16 ? 1e-3 : 1e-5);
+        }
+        cudaFree(dq); cudaFree(ds); cudaFree(d32); cudaFree(d16); cudaFree(df); cudaFree(dc);
+        cudaFree(di); cudaFree(dfill); cudaFree(batch); cudaFree(single); cudaFree(work);
+    }
+}
+
 void test_mla() {
     // 1: three rows at pos0, a window ring; 2: the rows over explicit cell lists; both with fp32 and BF16 caches
     for (auto [heads, base_f, ring] : {std::tuple<int, float, int>{32, 1e7f, 0}, {64, 1e4f, 700}}) {
@@ -300,16 +366,22 @@ void test_fp8() {
 }
 
 // mla_query (the k_b product, the query rows and the cache rows of a window in one launch) against q8_0_heads_gemv then
-// mla_prepare: the same bits, for each cache type, both head counts, 1 and 6 rows.
+// mla_prepare: the same bits, for each cache type, both head counts and several window sizes.
 void test_query() {
     for (auto [heads, base_f, ring] : {std::tuple<int, float, int>{32, 1e7f, 0}, {64, 1e4f, 700}}) {
         MlaArgs a;
         a.heads = heads;
         a.rope_base = base_f;
-        const int W = a.rank + a.rope, Q = a.nope + a.rope, pos0 = 650, cap = 1000;
+        const int W = a.rank + a.rope, Q = a.nope + a.rope, pos0 = 650, cap = 1100;
+        std::vector<int32_t> positions((size_t)cap * 3);
+        for (int i = 0; i < cap; ++i) {
+            positions[3 * i] = i; positions[3 * i + 1] = i / 3; positions[3 * i + 2] = i / 7;
+        }
+        int32_t* drope = heads == 64 ? dev(positions) : nullptr;
+        a.cell_rope = drope; a.sec_h = 8; a.sec_w = 8;
         Q8 kb = make_q8(heads * a.rank, a.nope);
         uint8_t* dkb = dev(kb.bytes);
-        for (int T : {1, 6}) {
+        for (int T : {1, 6, 9, 128}) {
             std::vector<float> q = randn((size_t) T * heads * Q), kvraw = randn((size_t) T * W), norm = randn(a.rank, 0.2f);
             for (auto& v : norm) v += 1.f;
             std::vector<int32_t> pos(T);
@@ -343,7 +415,10 @@ void test_query() {
                 cudaFree(c1);
                 cudaFree(c2);
             }
+            cudaFree(dq); cudaFree(dkv); cudaFree(dn); cudaFree(dqa);
+            cudaFree(qc1); cudaFree(qc2); cudaFree(dpos);
         }
+        cudaFree(dkb); cudaFree(drope);
     }
 }
 
@@ -434,19 +509,21 @@ void bench_mla() {
         const int W = a.rank + a.rope, Q = a.nope + a.rope;
         const size_t kb = (size_t) heads * a.rank * (a.nope / 32) * 34, vb = (size_t) heads * 256 * (a.rank / 32) * 34;
         const int nkb = (int) (pool / kb), nvb = (int) (pool / vb);
-        float *dq = dev(randn((size_t) 8 * heads * Q)), *dkv = dev(randn((size_t) 8 * W)), *dn = dev(randn(a.rank)),
-              *qc = devf((size_t) 8 * heads * W), *lat = dev(randn((size_t) 8 * heads * a.rank)), *vo = devf((size_t) 8 * heads * 256);
-        std::vector<int32_t> pos(8);
-        for (int t = 0; t < 8; ++t) pos[t] = 100 + t;
+        float *dq = dev(randn((size_t) 128 * heads * Q)), *dkv = dev(randn((size_t) 128 * W)), *dn = dev(randn(a.rank)),
+              *qc = devf((size_t) 128 * heads * W), *lat = dev(randn((size_t) 128 * heads * a.rank)), *vo = devf((size_t) 128 * heads * 256);
+        std::vector<int32_t> pos(128);
+        for (int t = 0; t < 128; ++t) pos[t] = 100 + t;
         int32_t* dpos = dev(pos);
         uint16_t* cache = nullptr;
         cudaMalloc(&cache, (size_t) 4096 * W * 2);
-        for (int T : {1, 2, 6}) {
+        for (int T : {1, 2, 6, 128}) {
             const double uq = timed(200, [&](int i) { mla_query(wp + (size_t) (i % nkb) * kb, dq, dkv, dn, a, dpos, T, 0, qc, cache, st); });
             const double uv = timed(200, [&](int i) { q8_0_heads_gemv(wp + (size_t) (i % nvb) * vb, lat, a.rank, heads * a.rank, heads, 256, a.rank, T, vo, st); });
             std::printf("bench: %d heads, %d rows: mla_query %.1f us (%.0f GB/s of k_b), v_b %.1f us (%.0f GB/s)\n", heads, T, uq, kb / uq / 1e3, uv,
                         vb / uv / 1e3);
         }
+        cudaFree(dq); cudaFree(dkv); cudaFree(dn); cudaFree(qc);
+        cudaFree(lat); cudaFree(vo); cudaFree(dpos);
         cudaFree(cache);
     }
     // attention: SWA (64 heads, 512 cells) and sparse (32 heads, 2,048 cells; and 100 at a short context), BF16 rows

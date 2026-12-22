@@ -57,3 +57,16 @@ Set `--conversation-cache-mib` to budget additional RAM for switching between co
 The engine places ranked experts in VRAM by their actual byte sizes. It requests Engram rows for all
 layers at the start of each input group and waits for each layer's rows only when needed. Image rows
 skip lookups and count as padding in the following text's hashes.
+
+## Prompt speed
+
+For a long uncached span, Adamant groups the chunk's tokens by expert. It transfers one group while
+the GPU processes another. Attention uses tiles of up to 128 rows. The working buffers use free VRAM
+above the reserve or borrow the end of the expert cache. A pinned RAM copy supplies the borrowed
+experts during prefill and restores the slots before generation. The engine also tries to pin resident
+experts for direct transfers when there is room for driver bookkeeping.
+
+Automatic sizing starts at up to 16,384 rows and reduces the chunk to fit. Short spans below 192 rows
+and requests without enough workspace use the small eight-row path. To cap the chunk, set
+`--prefill-chunk-limit` to `512`, `1024`, `2048`, `4096`, `8192` or `16384`. Use `8` for a small-path control.
+See the [comparison plan](../benchmarks/hy4-prefill.md) and [precision notes](../precision/hy4-flash.md).

@@ -72,8 +72,9 @@ void mla_attend(const float* qcur, const uint16_t* cache, const RowSpans& r, int
 void mla_attend(const float* qcur, const uint8_t* cache, const RowSpans& r, int n_tok, const float* sinks, const MlaArgs& a, int ring,
                 int max_cells, void* work, float* o_lat, void* stream);
 
-/// mla_prepare for a window of 1 to 8 rows in one launch, with q_abs computed in it: the k_b product (w_kb: Q8_0 [heads][rank][nope],
+/// mla_prepare with q_abs computed in groups of up to 8 rows: the k_b product (w_kb: Q8_0 [heads][rank][nope],
 /// as q8_0_heads_gemv with the query's head stride) goes straight into qcur. Row t is at position pos[t] (device).
+/// All positions must map to distinct cache cells within the call.
 void mla_query(const void* w_kb, const float* q, const float* kv_raw, const float* kv_norm, const MlaArgs& a, const int32_t* pos, int n_tok,
                int ring, float* qcur, float* cache, void* stream);
 void mla_query(const void* w_kb, const float* q, const float* kv_raw, const float* kv_norm, const MlaArgs& a, const int32_t* pos, int n_tok,

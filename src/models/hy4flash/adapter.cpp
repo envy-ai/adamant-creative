@@ -50,7 +50,15 @@ public:
     }
     bool parse_flag(const std::string& name, model::FlagArgs& args, program::CommonOptions& o, int& code) const override {
         if (name == "--kv") o.kv = args.next("--kv");
-        else if (name == "--spec") {
+        else if (name == "--prefill-chunk-limit") {
+            const std::string value = args.next("--prefill-chunk-limit");
+            if (value == "8" || value == "512" || value == "1024" || value == "2048" ||
+                value == "4096" || value == "8192" || value == "16384") o.prefill_chunk_limit = std::stoi(value);
+            else {
+                log::error("basalt hy4flash", "--prefill-chunk-limit expects 8, 512, 1024, 2048, 4096, 8192 or 16384");
+                code = 2;
+            }
+        } else if (name == "--spec") {
             std::string value = args.next("--spec");
             if (value != "0" && value != "1") { log::error("basalt hy4flash", "--spec expects 0 or 1"); code = 2; }
             else o.spec = value == "1" ? 1 : 0;
