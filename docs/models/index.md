@@ -28,6 +28,8 @@ switch. Several entries can share one address ([router](../configuration/models.
 [Qwen4-35B-A3B](qwen4-35b-a3b.md) uses the same architecture ID with its own geometry. The guide covers
 conversion and serving for the text-only Heretic Q6_K GGUF.
 
+[Hy4-flash Q3_K](hy4-flash.md) supports single-GPU text inference with an NVMe Engram table and optional residual projections.
+
 [Mistral 5 Nano](mistral5.md) uses `mistral5` and native MXFP4/MXFP8 packs. GPU validation is pending.
 
 The adapter registry in `src/models/builtin.cpp` is the list of architectures the engine can run; a model's own code lives in

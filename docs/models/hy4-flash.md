@@ -1,0 +1,42 @@
+# Hy4-flash Q3_K
+
+[简体中文](../zh/models/hy4-flash.md)
+
+Adamant runs text on one GPU with one session. The 42 transformer blocks include one dense block and
+41 routed blocks. Each routed block selects 16 of 512 experts. The pack retains the next-token prediction
+block and optional projector. This adapter does not run speculative decoding or process images.
+
+## Build a pack
+
+Place both Q3_K shards, the directions, the projector and the license from
+[alesha-pro](https://huggingface.co/alesha-pro/Hy4-flash-Uncensored-GGUF) in the same directory.
+Add `config.json` from [Tencent](https://huggingface.co/tencent/Hy4-flash).
+Run from the repository root with `SRC` set to that directory.
+
+```sh
+python tools/convert/convert.py \
+  --gguf "$SRC/Hy4-flash-Q3_K-00001-of-00002.gguf" --hf-dir "$SRC" \
+  --ablation "$SRC/Hy4-flash-refusal-directions.bin" \
+  --mmproj "$SRC/mmproj-Hy4-flash-bf16.gguf" \
+  --name "Hy4-flash Uncensored Q3_K" --out Hy4-flash-Uncensored-Q3_K.basalt
+```
+
+The GGUF contains stock weights. Including `--ablation` enables the [residual projections](../precision/hy4-flash.md)
+whenever the pack loads. Omit that option for stock behavior. Adamant reads the tokenizer and chat template
+from the first shard. The standalone tokenizer has different special-token suffixes.
+
+## Serve
+
+```sh
+basalt serve --model Hy4-flash-Uncensored-Q3_K.basalt --gpu 0 --spec 0 \
+  --max-context 32768 --kv fp16 --vram-reserve-mib 2048 --ram-reserve-mib 10240
+```
+
+The engine places the highest-ranked experts in available VRAM after allocating the context.
+It loads the remaining experts into RAM as capacity allows and reads overflow from the pack.
+Keep `data/profiles/hy_v4_flash-43x512.prof` beside the installed engine under its installation root.
+The filename counts all GGUF blocks, including the unused prediction block. Engram lookups read
+individual rows from disk. Use a fast SSD. Increasing context trades GPU expert capacity for KV and indexer storage.
+
+Use `"chat_template_kwargs": {"enable_thinking": false}` for direct answers. The template supports
+`high` and `max` reasoning and its own tool-call format.

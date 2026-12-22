@@ -18,6 +18,9 @@ class Dialect:
     in_engine_vision = False                # the image encoder always lives in the engine (only --vision dynamic)
     effort_turn = ""                        # a trailing turn that states the reasoning effort ("{}" for its text)
 
+    def template_kwargs(self, kwargs):
+        return kwargs
+
     def effort_level(self, level):
         """The frontend's reasoning level (low, medium, high, max or a number) as this model's template takes it."""
         if isinstance(level, int):
@@ -52,6 +55,9 @@ def dialect_for(arch: str | None, tokenizer_pre: str | None = None) -> Dialect:
     if arch == "qwen4exp" and tokenizer_pre == "qwen4":
         from serve.models.qwen4exp import Qwen4
         return Qwen4()
+    if arch in ("hy4flash", "hy_v4_flash"):
+        from serve.models.hy4flash import Hy4Flash
+        return Hy4Flash()
     if arch == "deepseek41":
         from serve.models.deepseek41 import DeepSeek41
         return DeepSeek41()
