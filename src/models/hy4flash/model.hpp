@@ -5,6 +5,7 @@
 #include "basalt/ngram/ple_reader.hpp"
 #include "basalt/platform/mapped_file.hpp"
 #include "models/hy4flash/pack.hpp"
+#include "models/hy4flash/vision_encoder.hpp"
 
 namespace basalt::models::hy4flash {
 struct DevTensor {
@@ -36,9 +37,11 @@ public:
     bool fp8() const { return flags_.kv == "fp8"; }
     bool fp32() const { return flags_.kv == "f32"; }
     const float* directions() const { return directions_; }
+    ImageEncoder& encoder() { return encoder_; }
 private:
     bool prepare_ram(const std::vector<std::pair<int32_t,int32_t>>& rank, std::string& err);
     Pack pack_;
+    ImageEncoder encoder_;
     model::ModelDesc desc_;
     model::LoadRequest flags_;
     std::map<std::string, DevTensor> dev_;

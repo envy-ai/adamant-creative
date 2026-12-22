@@ -191,16 +191,30 @@ add_library(model_hy4flash STATIC
   src/models/hy4flash/adapter.cpp src/models/hy4flash/pretok_hy4.cpp
   src/models/hy4flash/pack.cpp src/models/hy4flash/model.cpp src/models/hy4flash/session.cpp
   src/models/hy4flash/session_attention.cpp src/models/hy4flash/session_moe.cpp
+  src/models/hy4flash/vision.cpp src/models/hy4flash/vision_encoder.cpp
   src/models/hy4flash/kernels/ops.cu src/models/hy4flash/kernels/indexer.cu
   src/models/hy4flash/kernels/mla.cu)
 target_include_directories(model_hy4flash PRIVATE src src/program/tokenizer ${_gpu_include_directories})
-target_link_libraries(model_hy4flash PUBLIC model tokenizer serve_shared kernels tiers core mmq ${_gpu_runtime_target} CUDA::cublas)
+target_link_libraries(model_hy4flash PUBLIC model tokenizer serve_shared kernels tiers core mmq vision_cuda ${_gpu_runtime_target} CUDA::cublas)
 target_link_libraries(models PUBLIC model_hy4flash)
 if(BUILD_TESTING)
   add_executable(hy4flash_pretok_test tests/models/hy4flash/pretok_test.cpp)
   target_include_directories(hy4flash_pretok_test PRIVATE src)
   target_link_libraries(hy4flash_pretok_test PRIVATE model_hy4flash)
   basalt_cpu_test(NAME hy4flash_pretok_test COMMAND hy4flash_pretok_test)
+
+  add_executable(hy4flash_prefix_test tests/models/hy4flash/prefix_test.cpp)
+  target_link_libraries(hy4flash_prefix_test PRIVATE core)
+  basalt_cpu_test(NAME hy4flash_prefix_test COMMAND hy4flash_prefix_test)
+
+  add_executable(hy4flash_vision_test tests/models/hy4flash/vision_test.cpp)
+  target_include_directories(hy4flash_vision_test PRIVATE src)
+  target_link_libraries(hy4flash_vision_test PRIVATE model_hy4flash)
+  basalt_cpu_test(NAME hy4flash_vision_test COMMAND hy4flash_vision_test)
+
+  add_executable(hy4flash_vision_parity tests/models/hy4flash/vision_encoder_parity.cpp)
+  target_link_libraries(hy4flash_vision_parity PRIVATE vision_cuda)
+  basalt_gpu_test(NAME hy4flash_vision_parity COMMAND hy4flash_vision_parity)
 
   add_executable(hy4flash_kernels_parity tests/models/hy4flash/kernels_parity.cpp
     tests/models/hy4flash/kernels_parity_mla.cpp tests/models/hy4flash/kernels_parity_indexer.cpp)

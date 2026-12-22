@@ -23,7 +23,7 @@ public:
     bool init(const Mmproj& mp, int threads, bool round_bf16, bool f16_quirks, std::string& err);
 
     /// patches: [n_patches][768] in merge order (patchify); canvas: the image size in pixels.
-    /// out: [n_patches / 4][proj] floats.
+    /// out: [n_patches / 4][proj] floats, with a newline after each merged-grid row for hy_v4_flash.
     bool encode(const std::vector<float>& patches, Size canvas, std::vector<float>& out, const TapFn& tap = {});
 
 private:
@@ -33,11 +33,14 @@ private:
     };
     const Mmproj* mp_ = nullptr;
     int threads_ = 1;
-    bool round_ = false, f16_ = false;
+    bool round_ = false, f16_ = false, hy4_ = false;
+    int edge_ = 48;
     std::vector<Layer> layers_;
-    std::vector<float> wpatch_;               // [embd][768]: the two temporal taps summed
+    std::vector<float> wpatch_;               // [embd][768]
+    std::vector<std::vector<uint16_t>> own_w_;
+    std::vector<std::vector<float>> own_b_;
     const float *bpatch_ = nullptr, *pos_ = nullptr, *postw_ = nullptr, *postb_ = nullptr;
-    const float *bm0_ = nullptr, *bm2_ = nullptr;
+    const float *bm0_ = nullptr, *bm2_ = nullptr, *newline_ = nullptr;
     const uint16_t *wm0_ = nullptr, *wm2_ = nullptr;
 };
 

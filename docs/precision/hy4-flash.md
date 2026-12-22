@@ -17,6 +17,18 @@ The optional `ablation` section contains pairs of FP32 directions for each of fo
 When present, the engine projects out both directions sequentially after each block's Engram step,
 before attention, and once before the output mixing step. This changes the predicted distribution.
 
+## Vision and positional state
+
+The projector is copied unchanged into the pack. At load time the encoder rearranges the FP32 merge
+convolution and output projection for BF16 matrix products, rounding the working copies to nearest
+even. Attention uses FP16 queries, keys and values. Images include learned newline embeddings.
+The cache records time, row, column and an image flag per position to restore rotary positions and
+Engram history after a rewind.
+
+Sizing slots by expert bytes can change which device runs an expert and therefore the greedy output.
+Fused residual mixing and RMS normalization matched the separate kernels bitwise at one and eight
+rows with coefficient strides of 4 and 24.
+
 ## Development checks
 
 On an RTX 4090 at 360 W, `hy4flash_kernels_parity` reproduced the host E4M3 normalization result
@@ -24,3 +36,7 @@ bitwise. Direction removal at width 3072 differed from a double-precision refere
 2.38e-7 absolute over the one- and eight-row test cases. The 32-head, 2,048-cell single-row
 attention microbenchmark took 31.8 µs. These are kernel checks. End-to-end decode PPL and KLD
 against a matching BF16 reference remain unmeasured.
+
+On the same RTX 4090 at 360 W, GPU versus CPU output relative L2 error was at most 0.00435 across
+two synthetic encoder grids. The newline embeddings matched the file exactly. The two-layer test
+encoder took 2.114 ms for 40 × 24 patches including transfers.

@@ -99,12 +99,13 @@ const DevTensor& Hy4Model::tensor(int layer, const char* suffix) const {
 model::Result Hy4Model::open(const model::LoadRequest& req) {
     try {
         std::string err;
-        require(req.paths.size() == 1 && req.sessions <= 1 && req.peer_devices.empty() && !req.vision && req.spec >= 0 && req.spec <= 1 && !req.draft,
-                "one card and one text session without drafting required");
+        require(req.paths.size() == 1 && req.sessions <= 1 && req.peer_devices.empty() && req.spec >= 0 && req.spec <= 1 && !req.draft,
+                "one card and one session without drafting required");
         if (!open_pack(req.paths[0], pack_, err)) throw std::runtime_error(err);
         require(req.expert_spill_cache.empty() && !req.expert_retention && !req.expert_prefetch &&
                 req.diag_tier_ram < 0 && req.diag_tier_vram < 0 && req.drafter_device < 0 && req.diag_dump.empty(),
                 "unsupported expert migration, diagnostic or drafting option");
+        require(!req.vision || !pack_.vision.empty(), "--vision needs a vision/mmproj section");
         flags_ = req;
         const Geometry& g = geo();
         context_ = req.max_context > 0 ? req.max_context : 8192;
@@ -159,6 +160,10 @@ model::Result Hy4Model::open(const model::LoadRequest& req) {
             check(cudaMemcpy(directions_,raw.data()+sizeof(dims),bytes,cudaMemcpyHostToDevice));
         }
         log::info("basalt hy4flash","ablation %s", ablate ? "on" : "off");
+        if (req.vision) {
+            if (!encoder_.stage(pack_.vision,g.n_embd,err)) throw std::runtime_error("vision: " + err);
+            log::info("basalt hy4flash","vision arena %.1f MiB",(double) encoder_.device_bytes()/1048576.0);
+        }
         desc_.arch = "hy4flash"; desc_.n_layers = g.n_layers; desc_.n_embd = g.n_embd; desc_.n_vocab = g.n_vocab;
         desc_.n_expert = g.n_expert; desc_.n_expert_used = g.n_used; desc_.n_ff_exp = g.n_ff_exp;
         desc_.n_expert_shared = g.n_shared; desc_.context_length = g.context_length;
@@ -195,9 +200,9 @@ bool Hy4Model::prepare_experts(std::string& err) {
     for (int l = g.n_dense; l < g.n_layers; ++l) stride = std::max(stride, (size_t)pack_.experts[l].blob_bytes);
     stride = (stride + 255) & ~size_t(255);
     const size_t reserve = (size_t)std::max(1024, flags_.vram_reserve_mib) << 20;
-    const int available = free > reserve ? int((free-reserve)/stride) : 0;
-    const int slots = std::min((g.n_layers-g.n_dense)*g.n_expert,
-        flags_.expert_cache > 0 ? std::min(flags_.expert_cache, available) : available);
+    size_t room = free > reserve ? free-reserve : 0;
+    const int capacity = (g.n_layers-g.n_dense)*g.n_expert;
+    const int limit = flags_.expert_cache > 0 ? std::min(flags_.expert_cache, capacity) : capacity;
     std::vector<std::pair<int32_t,int32_t>> rank;
     int64_t prof_slots = 0;
     const auto prof = flags_.expert_profile.empty() ? pack_.file.range("profile") : core::FileRange(flags_.expert_profile);
@@ -206,23 +211,37 @@ bool Hy4Model::prepare_experts(std::string& err) {
         if (!core::read_expert_profile(prof,g.n_layers-g.n_dense,g.n_expert,rank,prof_slots,err)) return false;
         for (auto& pair : rank) pair.first += g.n_dense;
     }
-    if (slots>0) {
-        if (rank.empty()) cache_.set_per_layer_admission(true);
-        if (!cache_.open(slots,g.n_layers,g.n_expert,stride,err)) return false;
-        if (!rank.empty()) {
-            core::LoadProgress progress("cuda0", (uint64_t)slots*stride, true);
+    if (rank.empty()) {
+        const int slots = (int)std::min<size_t>(limit, room/stride);
+        cache_.set_per_layer_admission(true);
+        if (slots && !cache_.open(slots,g.n_layers,g.n_expert,stride,err)) return false;
+    } else {
+        // A fixed ranking lets each slot hold exactly its expert, including mixed gate/down types.
+        std::vector<int64_t> sizes;
+        uint64_t upload_bytes = 0;
+        for (const auto& entry : rank) {
+            const uint64_t bytes = pack_.experts[entry.first].blob_bytes;
+            const uint64_t aligned = (bytes + 255) & ~uint64_t(255);
+            if (aligned > room || sizes.size() == (size_t)limit) break;
+            sizes.push_back((int64_t)bytes);
+            upload_bytes += bytes;
+            room -= aligned;
+        }
+        if (!sizes.empty()) {
+            if (!cache_.open_sized(sizes,g.n_layers,g.n_expert,err)) return false;
+            core::LoadProgress progress("cuda0", upload_bytes, true);
             core::DirectUploader uploader;
-            for (auto [l,e] : rank) {
-                if (l < g.n_dense || l >= g.n_layers || e < 0 || e >= g.n_expert) continue;
-                if (cache_.resident() == slots) break;
+            for (size_t i=0; i<sizes.size(); ++i) {
+                const auto [l,e] = rank[i];
                 const int32_t slot = cache_.admit(l,e);
-                if (slot < 0) continue;
-                const auto& x=pack_.experts[l];
+                if (slot != (int32_t)i) { err="duplicate expert or inconsistent profile slot"; return false; }
+                const auto& x = pack_.experts[l];
                 if (!uploader.upload(pack_.file.path(),pack_.experts_range.offset+x.offset+(uint64_t)e*x.blob_bytes,
                                      x.blob_bytes,cache_.device_slot(slot),err)) return false;
-                progress.add(stride);
+                progress.add(x.blob_bytes);
             }
             progress.finish();
+            log::info("basalt hy4flash","%zu expert slots, %llu bytes", sizes.size(), (unsigned long long)upload_bytes);
         }
     }
     return prepare_ram(rank,err);

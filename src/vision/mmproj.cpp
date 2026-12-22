@@ -207,6 +207,7 @@ bool Mmproj::open(const core::FileRange& range, std::string& err, const char* pr
         r.data = base + data0 + t.off;
         tensors_[t.name] = std::move(r);
     }
+    projector_ = proj_type;
     return true;
 }
 

@@ -1,7 +1,7 @@
 // basalt/vision/mmproj.hpp - the vision projector file (GGUF, architecture "clip"): hyper-parameters and tensors.
 //
-// Opened read-only and mapped; tensor data stays in the mapping.  Only the layout the Qwen3-VL style encoder uses
-// is checked, and a file that does not match is refused with the reason.
+// Opened read-only and mapped; tensor data stays in the mapping. The projector type is checked against the
+// requested architecture before the encoder reads the weights.
 #pragma once
 
 #include "basalt/core/model_file.hpp"
@@ -46,6 +46,7 @@ public:
     void release();
 
     const Hparams& hp() const { return hp_; }
+    const std::string& projector() const { return projector_; }
     /// A tensor by name; null when absent.
     const TensorRef* find(const std::string& name) const;
     /// A required tensor of the given type and element count (ne product); null with `err` set otherwise.
@@ -57,6 +58,7 @@ private:
     bool mapped_ = false;   ///< `map_` is a file mapping (else allocated memory the file was read into)
     size_t size_ = 0;
     Hparams hp_;
+    std::string projector_;
     std::map<std::string, TensorRef> tensors_;
 };
 

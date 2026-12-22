@@ -61,6 +61,26 @@ class Hy4DialectTest(unittest.TestCase):
         literal = tok.encode(user, parse_special=False)
         self.assertTrue(any(ids[i:i + len(literal)] == literal for i in range(len(ids) - len(literal) + 1)))
 
+    def test_image_placeholders_keep_order_and_use_dialect_tokens(self):
+        d = Hy4Flash()
+        template = d.template(SOURCE)
+        messages = [{"role": "user", "content": [
+            {"type": "text", "text": "before"},
+            {"type": "image_url", "image_url": {"url": "first"}},
+            {"type": "text", "text": "between"},
+            {"type": "image_url", "image_url": {"url": "second"}},
+            {"type": "text", "text": "after"},
+        ]}]
+        prompt = template.render(messages, enable_thinking=False, add_generation_prompt=True)
+        image = T.image_start + T.image_pad + T.image_end
+        self.assertIn("before" + image + "between" + image + "after", prompt)
+        self.assertEqual(prompt.count(T.image_pad), 2)
+        self.assertEqual(d.image_start, T.image_start)
+        self.assertEqual(d.image_pad, T.image_pad)
+        tok = HyTokenizer()
+        ids = tok.encode(prompt, parse_special=True)
+        self.assertEqual(ids.count(tok.encode(T.image_pad, parse_special=True)[0]), 2)
+
     def test_streaming_splits_preserve_reasoning_and_tool_call(self):
         reply = "reason" + T.think_end + "answer" + T.calls + T.call + "weather" + T.key + "city" + T.key_end + T.value + "Paris" + T.value_end + T.call_end + T.calls_end
         tools = [{"name": "weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}]

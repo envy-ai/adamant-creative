@@ -4,6 +4,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/row_norm.hpp"
 #include "basalt/core/load_progress.hpp"
+#include "basalt/core/progress.hpp"
 #include "basalt/core/conversation_cache.hpp"
 #include <algorithm>
 #include <cmath>
@@ -14,6 +15,7 @@ namespace basalt::models::hy4flash {
 namespace bk = basalt::kernels;
 namespace {
 constexpr int kPenaltyWindowCap = 4096;
+constexpr int kRopeCellFormat = 4;
 void check(cudaError_t rc) {
     if (rc != cudaSuccess) throw std::runtime_error(cudaGetErrorString(rc));
 }
@@ -74,6 +76,10 @@ void Session::init() {
     for (int i=0;i<M;++i) map[i]=i;
     mx(combine_map_,map.data(),M*4,cudaMemcpyHostToDevice);
     uint64_t cell_bytes=0;
+    if (m_.flags().vision) {
+        rope_dev_=take<int32_t>((size_t)C*3);
+        cell_bytes+=(size_t)C*3*sizeof(int32_t);
+    }
     cells_.resize(g_.n_layers);
     for (int l=0;l<g_.n_layers;++l) {
         Cell& c=cells_[l]; c.row_bytes=(!g_.swa[l] && m_.fp8()) ? kFp8RowBytes : (size_t)W*(m_.fp32()?4:2);
@@ -110,31 +116,76 @@ void Session::gemm(const DevTensor& t,const float* x,float* y,int ni,int no,int 
         bk::native_mmvq(t.type,t.ptr,q8_,y,ni,no,rows,st_);
     }
 }
-void Session::run(const int32_t* tokens,int R,int64_t pos,bool head) {
+void Session::rewind_rope(int64_t pos) {
+    rope_.rewind(pos);
+    rope_uploaded_=rope_.has_image()?std::min(rope_uploaded_,pos):0;
+}
+void Session::upload_rope() {
+    if (!rope_.has_image()) {
+        rope_uploaded_=0;
+        return;
+    }
+    if (!rope_dev_) throw std::runtime_error("no image rotary table");
+    const int64_t end=rope_.size();
+    if (rope_uploaded_>=end) return;
+    std::vector<int32_t> table;
+    table.reserve((size_t)(end-rope_uploaded_)*3);
+    for (int64_t c=rope_uploaded_;c<end;++c) {
+        const auto& p=rope_.at(c);
+        table.insert(table.end(),{p.t,p.h,p.w});
+    }
+    mx(rope_dev_+(size_t)rope_uploaded_*3,table.data(),table.size()*sizeof(int32_t),cudaMemcpyHostToDevice);
+    sync();
+    rope_uploaded_=end;
+}
+void Session::place_rope(int64_t pos,int R,const ImageRows* image) {
+    if (!m_.flags().vision) return;
+    if (pos>rope_.size()) throw std::runtime_error("missing rotary prefix");
+    rewind_rope(pos);
+    for (int t=0;t<R;++t) {
+        if (image) rope_.push_row(image->rope_start,image->nx,image->offset+t);
+        else rope_.push_text();
+    }
+    upload_rope();
+}
+void Session::run(const int32_t* tokens,int R,int64_t pos,bool head,const ImageRows* image) {
     if (pos<0 || pos>(int64_t)history_.size() || R<=0 || R>Rmax || pos+R>m_.context() || (stale_ && pos>0))
         throw std::runtime_error("invalid token position or stale state");
+    if (m_.flags().vision && pos>rope_.size()) throw std::runtime_error("invalid rotary position");
     if (auto r=prepare(); !r.ok()) throw std::runtime_error(r.message);
     const int E=g_.n_embd;
-    std::vector<float> emb((size_t)R*E);
-    for (int t=0;t<R;++t)
-        if (!m_.embedding_row(tokens[t],emb.data()+(size_t)t*E)) throw std::runtime_error("invalid embedding token");
+    std::vector<float> emb;
+    const float* input=nullptr;
+    if (image) {
+        if (!m_.flags().vision || !image->rows || head) throw std::runtime_error("invalid image rows");
+        input=image->rows;
+    } else {
+        if (!tokens) throw std::runtime_error("missing input tokens");
+        emb.resize((size_t)R*E);
+        for (int t=0;t<R;++t)
+            if (!m_.embedding_row(tokens[t],emb.data()+(size_t)t*E)) throw std::runtime_error("invalid embedding token");
+        input=emb.data();
+    }
     stale_=true; logits_valid_=false;
-    history_.resize(pos); history_.insert(history_.end(),tokens,tokens+R);
-    mx(cur_,emb.data(),emb.size()*4,cudaMemcpyHostToDevice);
+    place_rope(pos,R,image);
+    history_.resize(pos);
+    if (image) history_.insert(history_.end(),R,-1);
+    else history_.insert(history_.end(),tokens,tokens+R);
+    EngramBatch engram_batch(m_.engram_reader(),st_);
+    engram_batch.issue(m_.pack().engram,history_,R,(int)pos);
+    mx(cur_,input,(size_t)R*E*sizeof(float),cudaMemcpyHostToDevice);
     fill_streams(cur_,E,R,x_,st_);
     bk::HcPlainArgs hc; hc.n_embd=E; hc.rms_eps=g_.rms_eps; hc.hc_eps=g_.hc_eps; hc.magnitude=g_.hc_magnitude;
     for (int l=0;l<g_.n_layers;++l) {
-        engram(l,R,(int)pos);
+        engram(l,R,engram_batch);
         if (m_.directions()) remove_directions(x_,m_.directions()+(size_t)l*8*E,R,E,st_);
         bk::hc_mixes_plain(x_,f(l,"hc_attn_fn.weight"),f(l,"hc_attn_scale.weight"),f(l,"hc_attn_base.weight"),R,8,hc,hcwork_,coef_,st_);
-        bk::hc_pre(x_,coef_,bk::kHcCoef,R,E,cur_,st_);
-        bk::rms_norm_rows(cur_,f(l,"attn_norm.weight"),R,E,g_.rms_eps,xn_,st_);
+        bk::hc_pre_rms_norm(x_,coef_,bk::kHcCoef,f(l,"attn_norm.weight"),R,E,g_.rms_eps,nullptr,xn_,st_);
         attention(l,R,(int)pos);
         bk::rms_norm_rows(att_,f(l,"post_attention_norm.weight"),R,E,g_.rms_eps,cur_,st_);
         bk::hc_post(cur_,x_,coef_,bk::kHcCoef,R,E,other_,st_); std::swap(x_,other_);
         bk::hc_mixes_plain(x_,f(l,"hc_ffn_fn.weight"),f(l,"hc_ffn_scale.weight"),f(l,"hc_ffn_base.weight"),R,8,hc,hcwork_,coef_,st_);
-        bk::hc_pre(x_,coef_,bk::kHcCoef,R,E,cur_,st_);
-        bk::rms_norm_rows(cur_,f(l,"ffn_norm.weight"),R,E,g_.rms_eps,xn_,st_);
+        bk::hc_pre_rms_norm(x_,coef_,bk::kHcCoef,f(l,"ffn_norm.weight"),R,E,g_.rms_eps,nullptr,xn_,st_);
         ffn(l,R);
         bk::rms_norm_rows(mlp_,f(l,"post_ffw_norm.weight"),R,E,g_.rms_eps,cur_,st_);
         bk::hc_post(cur_,x_,coef_,bk::kHcCoef,R,E,other_,st_); std::swap(x_,other_);
@@ -143,8 +194,7 @@ void Session::run(const int32_t* tokens,int R,int64_t pos,bool head) {
         if (m_.directions()) remove_directions(x_,m_.directions()+(size_t)g_.n_layers*8*E,R,E,st_);
         const float* last=x_+(size_t)(R-1)*4*E;
         bk::hc_mixes_plain(last,f("output_hc_fn.weight"),f("output_hc_scale.weight"),f("output_hc_base.weight"),1,4,hc,hcwork_,coef_,st_);
-        bk::hc_pre(last,coef_,4,1,E,cur_,st_);
-        bk::rms_norm_rows(cur_,f("output_norm.weight"),1,E,g_.rms_eps,xn_,st_);
+        bk::hc_pre_rms_norm(last,coef_,4,f("output_norm.weight"),1,E,g_.rms_eps,nullptr,xn_,st_);
         gemm(m_.tensor("output.weight"),xn_,logits_,E,g_.n_vocab,1);
         logits_valid_=true;
     }
@@ -190,6 +240,39 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         return {};
     } catch (const std::exception& e) { return failure(e); }
 }
+model::Result Session::encode_image(const uint8_t* data,size_t bytes,std::vector<float>& rows,int& n_rows,int& nx,int& ny) {
+    if (!m_.encoder().staged()) return {model::Status::NotImplemented,"hy4flash: started without --vision"};
+    try {
+        vision::Image img;
+        ImagePlan plan;
+        std::string err;
+        if (!vision::decode_image(data,bytes,img,err) || !plan_image(img.w,img.h,plan,err) ||
+            !m_.encoder().encode(img,plan,rows,n_rows,nx,ny,err))
+            throw std::runtime_error(err);
+        return {};
+    } catch (const std::exception& e) { return failure(e); }
+}
+model::Result Session::prefill_embeddings(const float* rows,int n_rows,int nx,int ny,int64_t pos) {
+    if (!m_.flags().vision) return {model::Status::NotImplemented,"hy4flash: started without --vision"};
+    try {
+        const int64_t merged=((int64_t)nx-1)*ny;
+        if (!rows || nx<2 || ny<1 || n_rows<=0 || (int64_t)nx*ny!=n_rows ||
+            merged<vision_geometry().min_tokens || merged>vision_geometry().max_tokens ||
+            pos<0 || pos>(int64_t)history_.size() || pos>rope_.size() || pos+n_rows>m_.context() ||
+            (stale_ && pos>0))
+            throw std::runtime_error("invalid image block or position");
+        const int32_t start=pos?rope_.at(pos-1).last()+1:0;
+        const int chunk=m_.flags().prefill_chunk_limit>0?std::min(Rmax,m_.flags().prefill_chunk_limit):Rmax;
+        for (int at=0;at<n_rows;) {
+            const int count=std::min(chunk,n_rows-at);
+            const ImageRows image{rows+(size_t)at*g_.n_embd,start,nx,at};
+            run(nullptr,count,pos+at,false,&image);
+            at+=count;
+            core::progress_beat();
+        }
+        return {};
+    } catch (const std::exception& e) { return failure(e); }
+}
 model::Result Session::set_logit_bias(const float* bias) {
     try { bias_on_=bias!=nullptr; if (bias) { mx(bias_,bias,(size_t)g_.n_vocab*4,cudaMemcpyHostToDevice); sync(); } return {}; }
     catch (const std::exception& e) { return failure(e); }
@@ -208,28 +291,37 @@ model::Result Session::copy_logits(float* out) {
 }
 model::Result Session::set_history(const int32_t* tokens,int64_t n) {
     if (n<0 || n>m_.context() || (n && !tokens)) return {model::Status::Error,"invalid history"};
+    if (m_.flags().vision && rope_.size()!=n) return {model::Status::Error,"invalid rotary history"};
     if (n) history_.assign(tokens,tokens+n); else history_.clear();
+    if (m_.flags().vision)
+        for (int64_t i=0;i<n;++i) if (rope_.image_at(i)) history_[(size_t)i]=-1;
     return {};
 }
 model::Result Session::save_running(uint8_t* host,int64_t pos) {
-    if (!host || stale_ || pos<0 || pos>(int64_t)history_.size()) return {model::Status::Error,"invalid checkpoint"};
+    if (!host || stale_ || pos<0 || pos>(int64_t)history_.size() || (m_.flags().vision && pos>rope_.size()))
+        return {model::Status::Error,"invalid checkpoint"};
     memcpy(host,&pos,sizeof(pos)); return {};
 }
 model::Result Session::restore_running(const uint8_t* host,int64_t pos) {
     int64_t saved=-1;
     if (host) memcpy(&saved,host,sizeof(saved));
-    if (saved!=pos || pos<0 || pos>(int64_t)history_.size()) return {model::Status::Error,"invalid checkpoint"};
+    if (saved!=pos || pos<0 || pos>(int64_t)history_.size() || (m_.flags().vision && pos>rope_.size()))
+        return {model::Status::Error,"invalid checkpoint"};
+    rewind_rope(pos);
     history_.resize(pos); stale_=false; logits_valid_=false; return {};
 }
 size_t Session::cells_bytes(int64_t positions) const {
     if (positions<0 || positions>m_.context()) return 0;
     size_t bytes=0;
     for (const auto& c:cells_) bytes+=(size_t)positions*(c.row_bytes+(c.iv?g_.idx_dim*8:0));
+    if (m_.flags().vision) bytes+=(size_t)positions*sizeof(RopePos);
     return bytes;
 }
 model::Result Session::save_cells(std::vector<core::ConversationKv>& kv,int64_t positions) {
     try {
-        if (stale_ || positions<0 || positions>(int64_t)history_.size()) throw std::runtime_error("invalid cell checkpoint");
+        if (stale_ || positions<0 || positions>(int64_t)history_.size() ||
+            (m_.flags().vision && positions>rope_.size()))
+            throw std::runtime_error("invalid cell checkpoint");
         sync();
         kv.clear();
         auto down=[&](core::ConversationBuffer& to,const void* src,size_t bytes) {
@@ -250,14 +342,39 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv,int64_t 
             }
             kv.push_back(std::move(k));
         }
+        if (m_.flags().vision) {
+            core::ConversationKv k;
+            k.cells=positions; k.page_size=1; k.heads=1; k.head_dim=4; k.format=kRopeCellFormat;
+            const size_t bytes=(size_t)positions*sizeof(RopePos);
+            k.k.resize_for_overwrite(bytes);
+            const auto* from=reinterpret_cast<const uint8_t*>(rope_.records().data());
+            if (!k.k.visit(0,bytes,[&](uint8_t* p,size_t n,size_t at) {
+                std::memcpy(p,from+at,n);
+                return true;
+            })) throw std::runtime_error("saving rotary cache failed");
+            kv.push_back(std::move(k));
+        }
         return {};
     } catch (const std::exception& e) { return failure(e); }
 }
 model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv,int64_t positions) {
     try {
-        if (positions<0 || positions>m_.context() || kv.size()!=cells_.size())
+        const size_t entries=cells_.size()+(m_.flags().vision?1:0);
+        if (positions<0 || positions>m_.context() || kv.size()!=entries)
             throw std::runtime_error("invalid positional checkpoint");
         stale_=true;
+        if (m_.flags().vision) {
+            const auto& k=kv.back();
+            const size_t bytes=(size_t)positions*sizeof(RopePos);
+            if (k.format!=kRopeCellFormat || k.cells!=positions || k.page_size!=1 || k.k.size()!=bytes ||
+                !k.v.empty() || !k.k_scale.empty() || !k.v_scale.empty() || !k.pooled.empty())
+                throw std::runtime_error("invalid rotary cache format");
+            std::vector<RopePos> records((size_t)positions);
+            if (!k.k.read(records.data(),0,bytes) || !rope_.restore(records))
+                throw std::runtime_error("invalid rotary cache");
+            rope_uploaded_=0;
+            upload_rope();
+        }
         auto up=[&](void* dst,const core::ConversationBuffer& from,size_t bytes) {
             if (from.size()!=bytes || !from.visit(0,bytes,[&](const uint8_t* p,size_t n,size_t at) {
                 return cudaMemcpy((uint8_t*)dst+at,p,n,cudaMemcpyHostToDevice)==cudaSuccess;
@@ -274,6 +391,7 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
                 const size_t raw=(size_t)positions*D*4;
                 up(c.iv,k.v,raw); up(c.ig,k.k_scale,raw);
                 IndexerArgs ia; ia.heads=g_.idx_heads; ia.dim=D; ia.pool=P; ia.rope_base=g_.rope_base; ia.eps=g_.rms_eps;
+                ia.cell_rope=cell_rope(); ia.sec_h=kMropeH; ia.sec_w=kMropeW;
                 idx_pool(c.iv,c.ig,f((int)l,"indexer_compressor_ape.weight"),f((int)l,"indexer_compressor_norm.weight"),
                          ia,ring,0,(int)(positions/P),c.pool,st_);
             }

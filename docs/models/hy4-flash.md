@@ -2,9 +2,9 @@
 
 [简体中文](../zh/models/hy4-flash.md)
 
-Adamant runs text on one GPU with one session. The 42 transformer blocks include one dense block and
+Adamant accepts text and images in one session on a single GPU. The 42 transformer blocks include one dense block and
 41 routed blocks. Each routed block selects 16 of 512 experts. The pack retains the next-token prediction
-block and optional projector. This adapter does not run speculative decoding or process images.
+block and optional projector. Speculative decoding is unavailable.
 
 ## Build a pack
 
@@ -29,7 +29,7 @@ from the first shard. The standalone tokenizer has different special-token suffi
 
 ```sh
 basalt serve --model Hy4-flash-Uncensored-Q3_K.basalt --gpu 0 --spec 0 \
-  --max-context 32768 --kv fp16 --vram-reserve-mib 2048 --ram-reserve-mib 10240
+  --vision dynamic --max-context 32768 --kv fp16 --vram-reserve-mib 2048 --ram-reserve-mib 10240
 ```
 
 The engine places the highest-ranked experts in available VRAM after allocating the context.
@@ -40,3 +40,20 @@ individual rows from disk. Use a fast SSD. Increasing context trades GPU expert 
 
 Use `"chat_template_kwargs": {"enable_thinking": false}` for direct answers. The template supports
 `high` and `max` reasoning and its own tool-call format.
+
+## Images and prompt caching
+
+With `--vision dynamic`, the built-in encoder reads `vision/mmproj` from the pack and reserves VRAM
+before expert placement. Omit the flag for text only. Use OpenAI chat `image_url` content parts.
+A turn can contain multiple images. Each image is resized to a 32-pixel grid and takes 4 to 4096
+merged patches plus one newline embedding per row.
+
+Prompt caching is on by default. The live session reuses the longest exact prefix, keeping the last
+prompt token for the next logits. Changing the question can reuse a preceding image. A different
+grid or different embedding bytes end reuse before that image. Inspect
+`usage.prompt_tokens_details.cached_tokens` for the count. Use `--prompt-cache 0` to disable reuse.
+Set `--conversation-cache-mib` to budget additional RAM for switching between conversations.
+
+The engine places ranked experts in VRAM by their actual byte sizes. It requests Engram rows for all
+layers at the start of each input group and waits for each layer's rows only when needed. Image rows
+skip lookups and count as padding in the following text's hashes.

@@ -62,8 +62,8 @@ public:
         if (!o.kv.empty() && o.kv != "fp8" && o.kv != "fp16" && o.kv != "f32") {
             log::error("basalt hy4flash", "--kv expects fp16, fp8 or f32"); return 2;
         }
-        if (o.batch > 1 || o.vision || o.spec > 1) {
-            log::error("basalt hy4flash", "one text session; no drafting"); return 2;
+        if (o.batch > 1 || o.spec > 1) {
+            log::error("basalt hy4flash", "one session; no drafting"); return 2;
         }
         return std::nullopt;
     }

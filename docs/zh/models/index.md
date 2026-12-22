@@ -28,7 +28,7 @@
 [Qwen4-35B-A3B](qwen4-35b-a3b.md) 使用相同的架构 ID，并采用自己的模型尺寸。指南介绍如何转换和运行仅支持文本的
 Heretic Q6_K GGUF。
 
-[Hy4-flash Q3_K](hy4-flash.md) 支持单卡文本推理，使用 NVMe 上的 Engram 表和可选的残差投影。
+[Hy4-flash Q3_K](hy4-flash.md) 支持单卡文本和图像推理，使用 NVMe 上的 Engram 表和可选的残差投影。
 
 [Mistral 5 Nano](mistral5.md) 使用 `mistral5` 架构与原生 MXFP4/MXFP8 pack。GPU 验证尚待完成。
 

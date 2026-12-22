@@ -35,7 +35,7 @@ public:
     bool attach(void* arena, size_t bytes, int max_tokens, std::string& err);
     void detach();
 
-    /// As CpuEncoder::encode; the taps copy to the host and are for parity runs only.
+    /// As CpuEncoder::encode, including newline rows for hy_v4_flash. Taps copy to the host for parity runs only.
     bool encode(const std::vector<float>& patches, Size canvas, std::vector<float>& out, const TapFn& tap = {});
 
     /// Device bytes held by the weights and the work buffers.

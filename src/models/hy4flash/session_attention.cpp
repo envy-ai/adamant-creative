@@ -3,6 +3,7 @@
 #include "basalt/kernels/row_norm.hpp"
 #include <algorithm>
 #include <cmath>
+#include <exception>
 #include <stdexcept>
 
 namespace basalt::models::hy4flash {
@@ -14,6 +15,7 @@ void Session::attention(int l,int R,int pos) {
     Cell& c=cells_[l];
     MlaArgs a; a.heads=H; a.nope=g_.qk_dim-g_.rope_dim; a.rope=g_.rope_dim; a.rank=K;
     a.rope_base=swa?g_.rope_base_swa:g_.rope_base; a.scale=1.0f/std::sqrt((float)g_.qk_dim); a.rms_eps=g_.rms_eps;
+    a.cell_rope=cell_rope(); a.sec_h=kMropeH; a.sec_w=kMropeW;
     gemm(l,"attn_q_a.weight",xn_,qa_,E,Q,R);
     bk::rms_norm_rows(qa_,f(l,"attn_q_a_norm.weight"),R,Q,g_.rms_eps,qan_,st_);
     gemm(l,"attn_q_b.weight",qan_,q_,Q,H*g_.qk_dim,R);
@@ -42,6 +44,7 @@ void Session::attention(int l,int R,int pos) {
     if (!swa) {
         const int D=g_.idx_dim, N=g_.idx_heads, ring=((int)m_.context()+P-1)/P*P;
         IndexerArgs ia; ia.heads=N; ia.dim=D; ia.pool=P; ia.rope_base=g_.rope_base; ia.eps=g_.rms_eps;
+        ia.cell_rope=cell_rope(); ia.sec_h=kMropeH; ia.sec_w=kMropeW;
         gemm(l,"indexer.attn_k.weight",xn_,ik_,E,D,R);
         bk::rms_norm_rows(ik_,f(l,"indexer.k_norm.weight"),R,D,g_.rms_eps,ikn_,st_);
         gemm(l,"indexer_compressor_value.weight",ikn_,iv_,D,D,R);
@@ -83,24 +86,67 @@ void Session::attention(int l,int R,int pos) {
     mul_sigmoid(gate_,vo_,R*V,st_);
     gemm(l,"attn_output.weight",vo_,att_,V,E,R);
 }
-void Session::engram(int l,int R,int pos) {
-    const EngramInfo& en=m_.pack().engram;
-    const auto it=std::find(en.layers.begin(),en.layers.end(),l);
-    if (it==en.layers.end()) return;
-    const int e=(int)(it-en.layers.begin()), cols=en.n_cols(), W=en.row_values;
-    std::vector<uint32_t> ids((size_t)R*cols);
-    std::vector<float> valid(R,1.f);
-    std::vector<uint8_t> raw((size_t)R*cols*W);
-    for (int t=0;t<R;++t) {
-        const int at=pos+t;
-        const int32_t p1=at>=1?history_[at-1]:-1,p2=at>=2?history_[at-2]:-1;
-        engram_ids(en,e,history_[at],p1,p2,at,false,ids.data()+(size_t)t*cols,valid[t]);
+Session::EngramBatch::EngramBatch(ngram::PleReader& r,cudaStream_t st)
+    : reader(r),stream(st),exceptions(std::uncaught_exceptions()) {}
+Session::EngramBatch::~EngramBatch() {
+    if (std::uncaught_exceptions()>exceptions) cudaStreamSynchronize(stream);
+    for (auto& read:reads) {
+        if (!read.pending) continue;
+        try {
+            std::string ignored;
+            reader.collect(read.ticket,ignored);
+        } catch (...) {
+            // Without a completed collect, closing the reader joins its outstanding I/O.
+            reader.close();
+            break;
+        }
     }
-    auto ticket=m_.engram_reader().issue(ids.data(),ids.size(),raw.data());
+}
+void Session::EngramBatch::issue(const EngramInfo& en,const std::vector<int32_t>& history,int R,int pos) {
+    // No image embedding has an Engram contribution, and its -1 history pads subsequent text hashes.
+    if (std::all_of(history.begin()+pos,history.begin()+pos+R,[](int32_t token) { return token<0; })) return;
+    if (!reader.is_open()) throw std::runtime_error("Engram reader is closed");
+    const int cols=en.n_cols(),W=en.row_values;
+    reads.resize(en.layers.size());
+    std::vector<uint32_t> ids((size_t)R*cols);
+    for (size_t e=0;e<reads.size();++e) {
+        auto& read=reads[e];
+        read.layer=en.layers[e];
+        read.valid.resize(R);
+        read.raw.resize((size_t)R*cols*W);
+        for (int t=0;t<R;++t) {
+            const int at=pos+t;
+            const int32_t p1=at>=1?history[at-1]:-1,p2=at>=2?history[at-2]:-1;
+            engram_ids(en,(int)e,history[at],p1,p2,at,false,ids.data()+(size_t)t*cols,read.valid[t]);
+        }
+        try {
+            read.ticket=reader.issue(ids.data(),ids.size(),read.raw.data());
+            read.pending=true;
+        } catch (...) {
+            // The reader may have queued part of a ticket before throwing.
+            reader.close();
+            for (auto& other:reads) other.pending=false;
+            throw;
+        }
+    }
+}
+Session::EngramBatch::Read* Session::EngramBatch::get(int layer) {
+    const auto it=std::find_if(reads.begin(),reads.end(),[&](const Read& r) { return r.layer==layer; });
+    if (it==reads.end()) return nullptr;
+    if (!it->pending) throw std::runtime_error("Engram ticket already consumed");
     std::string err;
-    if (!m_.engram_reader().collect(ticket,err)) throw std::runtime_error("Engram read: "+err);
-    mx(engraw_,raw.data(),raw.size(),cudaMemcpyHostToDevice);
-    mx(valid_,valid.data(),valid.size()*4,cudaMemcpyHostToDevice);
+    const bool ok=reader.collect(it->ticket,err);
+    it->pending=false;
+    if (!ok) throw std::runtime_error("Engram read: "+err);
+    return &*it;
+}
+void Session::engram(int l,int R,EngramBatch& batch) {
+    const auto* read=batch.get(l);
+    if (!read) return;
+    const auto& en=m_.pack().engram;
+    const int cols=en.n_cols(),W=en.row_values;
+    mx(engraw_,read->raw.data(),read->raw.size(),cudaMemcpyHostToDevice);
+    mx(valid_,read->valid.data(),read->valid.size()*4,cudaMemcpyHostToDevice);
     engram_norm_e4m3(engraw_,f(l,"engram_lookup_norm.weight"),valid_,R,cols,W,engrows_,st_);
     gemm(l,"engram_kv.weight",engrows_,engkv_,cols*W,5*g_.n_embd,R);
     EngramArgs a; a.n_embd=g_.n_embd;
@@ -108,4 +154,5 @@ void Session::engram(int l,int R,int pos) {
                  f(l,"engram_hc_scale.weight"),valid_,R,a,x_,st_);
     sync();
 }
+
 } // namespace basalt::models::hy4flash

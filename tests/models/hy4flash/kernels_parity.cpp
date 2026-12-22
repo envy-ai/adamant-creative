@@ -231,10 +231,34 @@ void test_hot_paths() {
     }
 }
 
+void test_hc_pre_fusion() {
+    namespace bk = basalt::kernels;
+    constexpr int E = 3072;
+    for (int stride : {4, 24}) for (int T : {1, 8}) {
+        auto x = randn((size_t)T * 4 * E), coef = randn((size_t)T * stride), weight = randn(E, .2f);
+        for (float& w : weight) w += 1.f;
+        float *dx = dev(x), *dc = dev(coef), *dw = dev(weight);
+        float *plain = devf((size_t)T * E), *reference = devf((size_t)T * E);
+        float *saved = devf((size_t)T * E), *fused = devf((size_t)T * E), *no_cur = devf((size_t)T * E);
+        bk::hc_pre(dx, dc, stride, T, E, plain, nullptr);
+        bk::rms_norm_rows(plain, dw, T, E, 1e-6f, reference, nullptr);
+        bk::hc_pre_rms_norm(dx, dc, stride, dw, T, E, 1e-6f, saved, fused, nullptr);
+        bk::hc_pre_rms_norm(dx, dc, stride, dw, T, E, 1e-6f, nullptr, no_cur, nullptr);
+        const size_t n = (size_t)T * E;
+        const auto rcur = host(plain, n), rnorm = host(reference, n), fcur = host(saved, n), fnorm = host(fused, n), nullnorm = host(no_cur, n);
+        const bool ok = std::memcmp(rcur.data(), fcur.data(), n * sizeof(float)) == 0 &&
+                        std::memcmp(rnorm.data(), fnorm.data(), n * sizeof(float)) == 0 &&
+                        std::memcmp(rnorm.data(), nullnorm.data(), n * sizeof(float)) == 0;
+        std::printf("hc_pre + rms fusion stride %d rows %d %s\n", stride, T, ok ? "bitwise" : "FAIL");
+        failures += !ok;
+        cudaFree(dx); cudaFree(dc); cudaFree(dw); cudaFree(plain); cudaFree(reference); cudaFree(saved); cudaFree(fused); cudaFree(no_cur);
+    }
+}
+
 int main() {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) return 77;
-    test_engram(); test_projection(); test_hc(); test_remove_directions(); test_hot_paths();
+    test_engram(); test_projection(); test_hc(); test_remove_directions(); test_hot_paths(); test_hc_pre_fusion();
     test_mla(); test_fp8(); test_query(); test_mla_long(); test_fp8_chunk();
     test_indexer(); test_select_long();
     bench_mla(); bench_indexer_batch();

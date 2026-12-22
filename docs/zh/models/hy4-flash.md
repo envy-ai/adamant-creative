@@ -2,9 +2,9 @@
 
 [English](../../models/hy4-flash.md)
 
-Adamant 支持单卡、单会话文本推理。42 个 Transformer 块中包含 1 个稠密块和 41 个路由块，
+Adamant 支持单卡、单会话文本和图像推理。42 个 Transformer 块中包含 1 个稠密块和 41 个路由块，
 每个路由块从 512 个专家中选择 16 个。模型包保留了下一词元预测块和可选的投影器。
-本适配器暂不支持推测解码或图像输入。
+本适配器暂不支持推测解码。
 
 ## 构建模型包
 
@@ -28,7 +28,7 @@ GGUF 包含原始权重。使用 `--ablation` 打包后，每次加载都会启�
 
 ```sh
 basalt serve --model Hy4-flash-Uncensored-Q3_K.basalt --gpu 0 --spec 0 \
-  --max-context 32768 --kv fp16 --vram-reserve-mib 2048 --ram-reserve-mib 10240
+  --vision dynamic --max-context 32768 --kv fp16 --vram-reserve-mib 2048 --ram-reserve-mib 10240
 ```
 
 引擎分配上下文后，将排名最高的专家放入剩余显存。其余专家尽量载入内存，超出部分从模型包读取。
@@ -37,3 +37,17 @@ Engram 按行从磁盘读取，建议使用高速固态硬盘。增大上下文�
 
 使用 `"chat_template_kwargs": {"enable_thinking": false}` 可直接回答。模板支持
 `high` 和 `max` 推理级别及专用工具调用格式。
+
+## 图像与提示缓存
+
+使用 `--vision dynamic` 时，内置编码器读取包中的 `vision/mmproj`，在分配专家前预留显存。
+只需文本时可省略此参数。请求使用 OpenAI 对话接口的 `image_url` 内容块，支持同一轮中的多张图片。
+每张图片先缩放到 32 像素网格，再生成 4 至 4096 个合并图块，每行另加一个换行嵌入。
+
+默认启用提示缓存。引擎复用当前会话中相同的最长前缀，最后一个词元用于计算下一步的输出。
+修改问题可以复用之前的图像。图像的网格或嵌入改变时，复用在该图像前停止。
+通过 `usage.prompt_tokens_details.cached_tokens` 查看实际复用量。`--prompt-cache 0` 可关闭复用。
+使用 `--conversation-cache-mib` 为切换会话时保留的状态设定额外内存预算。
+
+专家按配置文件排名和实际字节数放入显存。每组输入开始时，引擎提前请求各层的 Engram 行，
+在对应层用到时才等待。图像行跳过查表，后续文本的哈希计算将图像位置视为填充。

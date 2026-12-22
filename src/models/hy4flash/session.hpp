@@ -14,6 +14,9 @@ public:
     model::Result prepare() override;
     model::Result decode_window(const model::DecodeRequest& r) override;
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
+    bool can_rewind_live() const override { return true; }
+    model::Result encode_image(const uint8_t* data,size_t bytes,std::vector<float>& rows,int& n_rows,int& nx,int& ny) override;
+    model::Result prefill_embeddings(const float* rows,int n_rows,int nx,int ny,int64_t pos) override;
     model::Result set_logit_bias(const float* bias) override;
     model::Result resample_row(int row, const float* bias, int32_t& token) override;
     model::Result copy_logits(float* out) override;
@@ -35,10 +38,39 @@ private:
         uint16_t* pool = nullptr;
         size_t row_bytes = 0;
     };
-    void run(const int32_t* tokens, int rows, int64_t pos, bool head);
+    struct ImageRows {
+        const float* rows;
+        int32_t rope_start;
+        int nx;
+        int offset;
+    };
+    void run(const int32_t* tokens, int rows, int64_t pos, bool head, const ImageRows* image = nullptr);
+    void rewind_rope(int64_t pos);
+    void place_rope(int64_t pos,int rows,const ImageRows* image);
+    void upload_rope();
+    const int32_t* cell_rope() const { return rope_.has_image() ? rope_dev_ : nullptr; }
     void attention(int l, int rows, int pos);
     void ffn(int l, int rows);
-    void engram(int l, int rows, int pos);
+    struct EngramBatch {
+        struct Read {
+            int layer = -1;
+            ngram::PleReader::Ticket ticket;
+            std::vector<uint8_t> raw;
+            std::vector<float> valid;
+            bool pending = false;
+        };
+        EngramBatch(ngram::PleReader& reader,cudaStream_t stream);
+        ~EngramBatch();
+        EngramBatch(const EngramBatch&) = delete;
+        EngramBatch& operator=(const EngramBatch&) = delete;
+        void issue(const EngramInfo& en,const std::vector<int32_t>& history,int rows,int pos);
+        Read* get(int layer);
+        ngram::PleReader& reader;
+        cudaStream_t stream;
+        int exceptions;
+        std::vector<Read> reads;
+    };
+    void engram(int l,int rows,EngramBatch& batch);
     void gemm(const DevTensor& t, const float* x, float* y, int ni, int no, int rows);
     void gemm(int l, const char* key, const float* x, float* y, int ni, int no, int rows) {
         gemm(m_.tensor(l,key),x,y,ni,no,rows);
@@ -62,6 +94,9 @@ private:
     std::vector<Cell> cells_;
     std::unique_ptr<kernels::cpu::ExpertPool> pool_;
     std::vector<int32_t> history_;
+    RopeTrack rope_;
+    int32_t* rope_dev_ = nullptr;
+    int64_t rope_uploaded_ = 0;
     ExpertCounts counts_;
     bool prepared_ = false, stale_ = false, logits_valid_ = false, bias_on_ = false;
     int penalty_len_ = 0;
