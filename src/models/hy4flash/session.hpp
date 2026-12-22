@@ -1,0 +1,82 @@
+#pragma once
+#include "models/hy4flash/model.hpp"
+#include "basalt/kernels/mhc.hpp"
+#include "basalt/models/hy4flash/kernels.hpp"
+#include <cuda_runtime.h>
+#include <array>
+
+namespace basalt::models::hy4flash {
+class Session final : public model::ModelSession {
+public:
+    explicit Session(Hy4Model& m);
+    ~Session() override;
+    void init();
+    model::Result prepare() override;
+    model::Result decode_window(const model::DecodeRequest& r) override;
+    model::Result prefill_chunk(const model::PrefillRequest& r) override;
+    model::Result set_logit_bias(const float* bias) override;
+    model::Result resample_row(int row, const float* bias, int32_t& token) override;
+    model::Result copy_logits(float* out) override;
+    model::Result set_history(const int32_t* tokens, int64_t n) override;
+    size_t running_bytes() const override { return sizeof(int64_t); }
+    model::Result save_running(uint8_t* host, int64_t pos) override;
+    model::Result restore_running(const uint8_t* host, int64_t pos) override;
+    size_t cells_bytes(int64_t positions) const override;
+    model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
+    model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
+    ExpertCounts expert_counts() const override { return counts_; }
+    std::string info_words() const override;
+private:
+    static constexpr int Rmax = 8;
+    struct Cell {
+        uint8_t* latent = nullptr;
+        float* iv = nullptr;
+        float* ig = nullptr;
+        uint16_t* pool = nullptr;
+        size_t row_bytes = 0;
+    };
+    void run(const int32_t* tokens, int rows, int64_t pos, bool head);
+    void attention(int l, int rows, int pos);
+    void ffn(int l, int rows);
+    void engram(int l, int rows, int pos);
+    void gemm(const DevTensor& t, const float* x, float* y, int ni, int no, int rows);
+    void gemm(int l, const char* key, const float* x, float* y, int ni, int no, int rows) {
+        gemm(m_.tensor(l,key),x,y,ni,no,rows);
+    }
+    const float* f(int l, const char* key);
+    const float* f(const char* key);
+    void mx(void* dst, const void* src, size_t bytes, cudaMemcpyKind kind);
+    void sync();
+    void draw(const kernels::SamplerParams& sp, int32_t* out);
+    template <typename T> T* take(size_t count) {
+        void* p = nullptr;
+        const auto rc = cudaMalloc(&p, count*sizeof(T));
+        if (rc != cudaSuccess) throw std::runtime_error(cudaGetErrorString(rc));
+        alloc_.push_back(p);
+        return static_cast<T*>(p);
+    }
+    Hy4Model& m_;
+    const Geometry& g_;
+    cudaStream_t st_ = nullptr;
+    std::vector<void*> alloc_;
+    std::vector<Cell> cells_;
+    std::unique_ptr<kernels::cpu::ExpertPool> pool_;
+    std::vector<int32_t> history_;
+    ExpertCounts counts_;
+    bool prepared_ = false, stale_ = false, logits_valid_ = false, bias_on_ = false;
+    int penalty_len_ = 0;
+    kernels::SamplerParams sampling_;
+    float *x_, *other_, *xn_, *cur_, *coef_, *hcwork_, *logits_, *bias_, *mask_;
+    float *qa_, *qan_, *q_, *kv_, *qc_, *olat_, *vo_, *gate_, *att_;
+    float *ik_, *ikn_, *iv_, *ig_, *iq_, *iw_, *scores_;
+    float *gu_, *h_, *mlp_, *shared_, *lat_, *lat_out_, *route_log_, *route_weights_;
+    float *cpu_parts_, *gpu_parts_, *engrows_, *engkv_, *valid_;
+    uint8_t *q8_, *xlat_q8_, *expert_work_, *attwork_, *engraw_;
+    int32_t *meta_, *selected_, *ids_, *pick_, *penalty_, *combine_map_;
+    uint64_t* grp_ptr_;
+    int32_t *grp_start_, *grp_num_, *ent_tok_, *ent_dst_;
+    int selected_stride_ = 0;
+    std::vector<float> host_lat_, host_parts_;
+    std::vector<int32_t> host_ids_;
+};
+} // namespace basalt::models::hy4flash

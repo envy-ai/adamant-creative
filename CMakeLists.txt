@@ -187,6 +187,27 @@ target_include_directories(model_qwen4exp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
 target_link_libraries(model_qwen4exp PUBLIC model tokenizer serve_shared model_qwen4exp_engine engine_session grammar tokenizer model_qwen4exp_prefill spec models ${_gpu_runtime_target})
 
 add_library(models STATIC src/models/builtin.cpp)
+add_library(model_hy4flash STATIC
+  src/models/hy4flash/adapter.cpp src/models/hy4flash/pretok_hy4.cpp
+  src/models/hy4flash/pack.cpp src/models/hy4flash/model.cpp src/models/hy4flash/session.cpp
+  src/models/hy4flash/session_attention.cpp src/models/hy4flash/session_moe.cpp
+  src/models/hy4flash/kernels/ops.cu src/models/hy4flash/kernels/indexer.cu
+  src/models/hy4flash/kernels/mla.cu)
+target_include_directories(model_hy4flash PRIVATE src src/program/tokenizer ${_gpu_include_directories})
+target_link_libraries(model_hy4flash PUBLIC model tokenizer serve_shared kernels tiers core mmq ${_gpu_runtime_target} CUDA::cublas)
+target_link_libraries(models PUBLIC model_hy4flash)
+if(BUILD_TESTING)
+  add_executable(hy4flash_pretok_test tests/models/hy4flash/pretok_test.cpp)
+  target_include_directories(hy4flash_pretok_test PRIVATE src)
+  target_link_libraries(hy4flash_pretok_test PRIVATE model_hy4flash)
+  basalt_cpu_test(NAME hy4flash_pretok_test COMMAND hy4flash_pretok_test)
+
+  add_executable(hy4flash_kernels_parity tests/models/hy4flash/kernels_parity.cpp
+    tests/models/hy4flash/kernels_parity_mla.cpp tests/models/hy4flash/kernels_parity_indexer.cpp)
+  target_link_libraries(hy4flash_kernels_parity PRIVATE model_hy4flash)
+  basalt_gpu_test(NAME hy4flash_kernels_parity COMMAND hy4flash_kernels_parity)
+endif()
+
 add_library(model_deepseek41 STATIC src/models/deepseek41/adapter.cpp src/models/deepseek41/tokenizer/pretok_joyai.cpp src/models/deepseek41/pack.cpp
   src/models/deepseek41/model.cpp src/models/deepseek41/session.cpp src/models/deepseek41/layer_ops.cpp
   src/models/deepseek41/elastic.cpp src/models/deepseek41/ops_kernels.cpp src/models/deepseek41/tier.cpp src/models/deepseek41/placement.cpp src/models/deepseek41/prompt_host.cpp src/models/deepseek41/ops.cu
@@ -363,6 +384,8 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/native_mmvq_mx.cu
                         src/kernels/cuda/mxfp4_experts.cu
                         src/kernels/cuda/row_norm.cu
+                        src/kernels/cuda/mhc.cu
+                        src/kernels/cuda/mhc_plain.cu
                         src/kernels/cuda/router.cu
                         src/kernels/cuda/native_bf16.cu
                         src/kernels/cuda/dequant_bf16.cu
