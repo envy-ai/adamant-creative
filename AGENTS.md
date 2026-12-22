@@ -6,6 +6,23 @@ Adamant is a local inference engine for the Qwen3.8-Flash-Next mixture-of-expert
 
 `CONTRIBUTING.md` sets the project scope (CUDA on Ada and Ampere only) and what every change must include (parity test, profile, quality check). It applies to agents too.
 
+### Test memory budget
+
+For Adamant tests, replace the 16 GiB limit in `~/AGENTS.md` with the host's available RAM minus 8 GiB.
+This leaves current system usage plus 8 GiB outside the test budget. Read Linux `MemAvailable` immediately
+before each test run. Keep swap disabled for the test and use one transient systemd unit for the entire run.
+If available RAM is 8 GiB or less, defer the test until there is enough memory. Replace the final line
+below with the test command for the build being checked.
+
+```bash
+limit_kib=$(awk '/^MemAvailable:/ {print $2 - 8 * 1024 * 1024}' /proc/meminfo)
+test "$limit_kib" -gt 0 && systemd-run --user --wait --collect --pipe \
+  -p "MemoryMax=${limit_kib}K" -p MemorySwapMax=0 -p "WorkingDirectory=$PWD" \
+  ctest --test-dir build --output-on-failure
+```
+
+### Project conventions
+
 - **Commits:** small and logical, message style `area: what it does`. Never amend and never force-push; always make new commits.
 - **Platform code:** engine code never names an OS or a compiler. No `_WIN32`, `_MSC_VER`, `__linux__`, `<windows.h>`, `<sys/mman.h>`, `<unistd.h>` or raw OS calls (mmap, pread, pthread, fork/exec, dlopen, /proc, /sys) outside `src/platform/` and `include/basalt/platform/`. A missing seam is added there with a Linux and a Windows body; the Linux body is the code you would have written anyway. `tools/check_platform_boundary.sh` enforces it.
 - **Log lines:** every engine stderr line goes through `include/basalt/log.hpp` with its real level (`info`, `warn`, `error`); never `fprintf(stderr, ...)`. Do not change the text of lines the server parses. `tools/check_stderr_logging.sh` enforces it. Engine and server log lines are terse facts (what was decided, its value, at most the flag to change it), not prose explanations.
