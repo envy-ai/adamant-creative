@@ -54,3 +54,30 @@ against a matching BF16 reference remain unmeasured.
 On the same RTX 4090 at 360 W, GPU versus CPU output relative L2 error was at most 0.00435 across
 two synthetic encoder grids. The newline embeddings matched the file exactly. The two-layer test
 encoder took 2.114 ms for 40 × 24 patches including transfers.
+
+## Generation and verification
+
+The CPU can use the existing AVX2 Q8_K activation converter before Q4_K down projections with
+Q3_K or Q4_K gate weights. Packed weights stay unchanged. Staging or swapping a routed expert can
+change activation rounding. A seed freezes these decisions for that request. It preserves the
+placement left by earlier requests. Compare fresh starts with the same slot count and cache history.
+
+For `--spec 2` through `8` the prediction block has separate KV and shares the vocabulary projection.
+It observes up to the last 128 text rows of a prompt chunk. Images, restored prefixes and gaps can
+restart its local history. The target retains the full context. Only committed tokens advance the
+target sampler and penalty history. Rejected positions are overwritten on the next window.
+
+An explicit seed uses ordinary target draws at each position. A draft continues the window only on
+a match. Eligible unseeded streaming and non-streaming requests use the post-filter target probabilities
+`p` and recorded proposal probabilities `q`. Accept a proposal with probability `min(1, p/q)`.
+On rejection sample from normalized `max(p-q, 0)`. This preserves the target distribution in exact
+arithmetic. For `top_k` from 1 to 32 the verifier copies only the retained list. Longer lists and
+unrestricted sampling use the sorted sampler's full distribution. Greedy decoding, bias, grammar,
+guards and scoring use ordinary verification. Floating-point changes can still affect close decisions.
+
+In development checks on an RTX 4090 at 360 W with a Ryzen 9 5950X, the AVX2 converter matched
+the reference on 200,000 random vectors. For 2,560 floats it took 0.543 µs versus 2.017 µs.
+The Q8_0 prefetch test left 3,342,336 bytes unchanged and took 1.680 µs. The sampler passed
+the CPU distribution check over 200,000 draws for each verification path and GPU probability
+checks for both retained lists and full distributions. See [generation measurements](../benchmarks/hy4-decode.md)
+for the matched seeded outputs. A matching Hy4 BF16 scoring base was unavailable.

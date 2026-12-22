@@ -162,6 +162,11 @@ void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
 }
 
 void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
+    if (f.d_type == GGML_TYPE_Q4_K && (f.gu_type == GGML_TYPE_Q3_K || f.gu_type == GGML_TYPE_Q4_K)
+        && cpu_avx2_ok()) {
+        quantize_q8_K_avx2(h, dst, f.n_ff);
+        return;
+    }
     traits(f.d_act)->from_float(h, dst, f.n_ff);
 }
 

@@ -7,6 +7,8 @@
 
 namespace basalt::models::hy4flash {
 
+class DecodeExperts;
+
 // MMQ routed experts for a prompt chunk. Workspace is device memory, aligned to 256 bytes.
 // A loaned cache slot's original bytes are in backup, starting at first_loan.
 class PromptExperts {
@@ -14,7 +16,7 @@ public:
     // Zero when the pack or device does not support the MMQ path.
     static size_t bytes(const Hy4Model& m, int max_rows);
     PromptExperts(Hy4Model& m, int max_rows, uint8_t* workspace, cudaStream_t stream,
-                  int first_loan, const uint8_t* backup);
+                  int first_loan, const uint8_t* backup, DecodeExperts* decode);
     ~PromptExperts();
     PromptExperts(const PromptExperts&) = delete;
     PromptExperts& operator=(const PromptExperts&) = delete;

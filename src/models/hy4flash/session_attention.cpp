@@ -9,17 +9,8 @@
 namespace basalt::models::hy4flash {
 namespace bk = basalt::kernels;
 
-void Session::attention(int l,int R,int pos,const float* xn_,float* att_) {
-    const int H=g_.heads[l], E=g_.n_embd, V=H*g_.v_dim, Q=g_.q_lora, K=g_.kv_lora, W=K+g_.rope_dim;
-    const bool swa=g_.swa[l], fp8=!swa&&m_.fp8();
-    Cell& c=cells_[l];
-    MlaArgs a; a.heads=H; a.nope=g_.qk_dim-g_.rope_dim; a.rope=g_.rope_dim; a.rank=K;
-    a.rope_base=swa?g_.rope_base_swa:g_.rope_base; a.scale=1.0f/std::sqrt((float)g_.qk_dim); a.rms_eps=g_.rms_eps;
-    a.cell_rope=cell_rope(); a.sec_h=kMropeH; a.sec_w=kMropeW;
-    gemm(l,"attn_q_a.weight",xn_,qa_,E,Q,R);
-    bk::rms_norm_rows(qa_,f(l,"attn_q_a_norm.weight"),R,Q,g_.rms_eps,qan_,st_);
-    gemm(l,"attn_q_b.weight",qan_,q_,Q,H*g_.qk_dim,R);
-    gemm(l,"attn_kv_a_mqa.weight",xn_,kv_,E,W,R);
+int Session::attention_meta(int l,int R,int pos) {
+    const bool swa=g_.swa[l];
     std::array<int32_t, AttentionRows*6> meta{};
     const int P=g_.idx_pool, keep=g_.idx_top_k/P-(g_.idx_select_tail?1:0);
     int selected0=R;
@@ -38,6 +29,22 @@ void Session::attention(int l,int R,int pos,const float* xn_,float* att_) {
         }
     }
     mx(meta_,meta.data(),sizeof(meta),cudaMemcpyHostToDevice);
+    return selected0;
+}
+
+void Session::attention(int l,int R,int pos,const float* xn_,float* att_,bool staged) {
+    const int H=g_.heads[l], E=g_.n_embd, V=H*g_.v_dim, Q=g_.q_lora, K=g_.kv_lora, W=K+g_.rope_dim;
+    const bool swa=g_.swa[l], fp8=!swa&&m_.fp8();
+    Cell& c=cells_[l];
+    MlaArgs a; a.heads=H; a.nope=g_.qk_dim-g_.rope_dim; a.rope=g_.rope_dim; a.rank=K;
+    a.rope_base=swa?g_.rope_base_swa:g_.rope_base; a.scale=1.0f/std::sqrt((float)g_.qk_dim); a.rms_eps=g_.rms_eps;
+    a.cell_rope=cell_rope(); a.sec_h=kMropeH; a.sec_w=kMropeW;
+    gemm(l,"attn_q_a.weight",xn_,qa_,E,Q,R);
+    bk::rms_norm_rows(qa_,f(l,"attn_q_a_norm.weight"),R,Q,g_.rms_eps,qan_,st_);
+    gemm(l,"attn_q_b.weight",qan_,q_,Q,H*g_.qk_dim,R);
+    gemm(l,"attn_kv_a_mqa.weight",xn_,kv_,E,W,R);
+    const int P=g_.idx_pool, keep=g_.idx_top_k/P-(g_.idx_select_tail?1:0);
+    const int selected0=staged?R:attention_meta(l,R,pos);
     const auto& kb=m_.tensor(l,"attn_k_b.weight");
     if (kb.type!=8) throw std::runtime_error("k_b must be Q8_0");
     const float* kvnorm=f(l,"attn_kv_a_norm.weight");

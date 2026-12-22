@@ -456,7 +456,7 @@ public:
     void mark_loop_end() {}
     void shed_low() { rt_.shed_if_low(); }
     void stamp_loop_end() {}
-    void decode_end() {}
+    void decode_end() { rt_.session().end_request(); }
 
 private:
     Flow prepare_image() override;
@@ -468,6 +468,9 @@ private:
         return r.ok();
     }
     Flow set_sampling() override {
+        rt_.session().begin_request(req_seed_given, !req_seed_given && !req_guard && !gguard &&
+                                    !req_bias_present && req_ppl < 0 && !ppl && guard_pending.empty() &&
+                                    req_score_ids.empty() && req_logprobs < 0 && !req_raw_logit);
         hist_n = req_sp.penalty_last_n;
         const basalt::model::Result r = rt_.session().set_logit_bias(req_bias_present ? req_bias.data() : nullptr);
         if (!r.ok()) {

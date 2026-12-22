@@ -4,6 +4,7 @@
 #include "basalt/model/flags.hpp"
 #include "basalt/program/options.hpp"
 #include "basalt/log.hpp"
+#include "basalt/core/diag.hpp"
 
 namespace basalt::models::hy4flash {
 namespace {
@@ -50,6 +51,14 @@ public:
     }
     bool parse_flag(const std::string& name, model::FlagArgs& args, program::CommonOptions& o, int& code) const override {
         if (name == "--kv") o.kv = args.next("--kv");
+        else if (name == "--exp") {
+            if (!core::parse_experiments(args.next("--exp"))) {
+                log::error("basalt hy4flash", "--exp expects NAME=VALUE pairs");
+                code=2;
+            }
+        }
+        else if (name == "--expert-retention") o.expert_retention = true;
+        else if (name == "--expert-prefetch") o.expert_prefetch = true;
         else if (name == "--prefill-chunk-limit") {
             const std::string value = args.next("--prefill-chunk-limit");
             if (value == "8" || value == "512" || value == "1024" || value == "2048" ||
@@ -60,8 +69,8 @@ public:
             }
         } else if (name == "--spec") {
             std::string value = args.next("--spec");
-            if (value != "0" && value != "1") { log::error("basalt hy4flash", "--spec expects 0 or 1"); code = 2; }
-            else o.spec = value == "1" ? 1 : 0;
+            if (value.size() != 1 || value[0] < '0' || value[0] > '8') { log::error("basalt hy4flash", "--spec expects 0 through 8"); code = 2; }
+            else o.spec = value[0] - '0';
             o.spec_given = true;
         } else return false;
         return true;
@@ -70,8 +79,8 @@ public:
         if (!o.kv.empty() && o.kv != "fp8" && o.kv != "fp16" && o.kv != "f32") {
             log::error("basalt hy4flash", "--kv expects fp16, fp8 or f32"); return 2;
         }
-        if (o.batch > 1 || o.spec > 1) {
-            log::error("basalt hy4flash", "one session; no drafting"); return 2;
+        if (o.batch > 1 || o.spec > 8) {
+            log::error("basalt hy4flash", "one session with a maximum window of eight tokens"); return 2;
         }
         return std::nullopt;
     }

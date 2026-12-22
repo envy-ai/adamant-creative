@@ -1,4 +1,5 @@
 #include "models/hy4flash/session_prompt.hpp"
+#include "models/hy4flash/decode_experts.hpp"
 #include "basalt/core/expert_source.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/log.hpp"
@@ -77,7 +78,7 @@ void Session::Prompt::open(int requested) {
             loan=saved;
         }
         const size_t offset=rows.layout(s.g_,n,arena);
-        experts=std::make_unique<PromptExperts>(m,n,arena+offset,s.st_,first,backup);
+        experts=std::make_unique<PromptExperts>(m,n,arena+offset,s.st_,first,backup,s.decode_.get());
         prefill::mmq::iota(rows.combine_map,(int64_t)n*s.g_.n_used,s.st_);
         capacity=n;
         log::info("basalt hy4flash","prompt %d rows, %.1f MiB workspace, %.1f MiB borrowed",
@@ -112,6 +113,7 @@ Session::Prompt::~Prompt() {
 
 void Session::prefill(const model::PrefillRequest& r,const ImageRows* image) {
     if (!r.n_tokens || (r.stop && r.stop())) return;
+    if (decode_) decode_->finish_pending();
     Prompt prompt(*this,r);
     prompt.open(r.n_tokens);
     for (int at=0;at<r.n_tokens;) {

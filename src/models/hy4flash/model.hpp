@@ -30,8 +30,10 @@ public:
     const uint8_t* expert(int layer, int expert) const;
     void advise(int layer, int expert) const;
     bool resident(int layer,int expert) const;
+    // The caller has completed all copies and reads of the promoted expert before exchanging its RAM slot.
+    void demote_to_ram(int layer, int old_expert, int new_expert, const uint8_t* saved);
     bool ram_pinned() const { return all_pinned_; }
-    bool pinned(int layer,int e) const { return pin_.registered_bytes && resident(layer,e); }
+    bool pinned(int layer,int e) const;
     uint64_t ram_bytes() const { return ram_bytes_; }
     const kernels::cpu::NativeFmt& format(int layer) const { return formats_.at(layer); }
     core::ExpertCache& cache() { return cache_; }

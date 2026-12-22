@@ -190,6 +190,7 @@ add_library(models STATIC src/models/builtin.cpp)
 add_library(model_hy4flash STATIC
   src/models/hy4flash/adapter.cpp src/models/hy4flash/pretok_hy4.cpp
   src/models/hy4flash/pack.cpp src/models/hy4flash/model.cpp src/models/hy4flash/session.cpp
+  src/models/hy4flash/session_decode.cpp src/models/hy4flash/decode_experts.cpp src/models/hy4flash/mtp.cpp
   src/models/hy4flash/session_attention.cpp src/models/hy4flash/session_moe.cpp
   src/models/hy4flash/session_prompt.cpp src/models/hy4flash/prompt_experts.cpp
   src/models/hy4flash/vision.cpp src/models/hy4flash/vision_encoder.cpp
@@ -964,6 +965,7 @@ add_executable(sampler_parity tests/kernels/sampler_parity.cpp)
 target_include_directories(sampler_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(sampler_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME sampler_parity COMMAND sampler_parity --selftest)
+basalt_cpu_test(NAME hy4_spec_sampling COMMAND sampler_parity --spec-cpu)
 basalt_gpu_test(NAME sampler_split_parity COMMAND sampler_parity --split)
 
 add_executable(logprobs_parity tests/kernels/logprobs_parity.cpp)

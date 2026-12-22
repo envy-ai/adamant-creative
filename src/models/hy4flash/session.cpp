@@ -1,4 +1,7 @@
 #include "models/hy4flash/session.hpp"
+#include "models/hy4flash/decode_experts.hpp"
+#include "models/hy4flash/mtp.hpp"
+#include "basalt/core/diag.hpp"
 #include "models/hy4flash/session_prompt.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -25,6 +28,7 @@ model::Result failure(const std::exception& e) { return {model::Status::Error, "
 Session::Session(Hy4Model& m) : m_(m),g_(m.geo()) {}
 Session::~Session() {
     if (st_) cudaStreamSynchronize(st_);
+    graphs_.clear(); decode_.reset(); mtp_.reset();
     for (void* p : alloc_) cudaFree(p);
     if (st_) cudaStreamDestroy(st_);
 }
@@ -53,7 +57,7 @@ void Session::init() {
     auto row = [&](int width) { return take<float>((size_t)R*width); };
     const size_t small_bytes=small_.layout(g_,Rmax,nullptr);
     small_.layout(g_,Rmax,take<uint8_t>(small_bytes));
-    logits_=take<float>(V);
+    logits_=take<float>((size_t)max_window()*V);
     bias_=take<float>(V); mask_=take<float>(V);
     qa_=row(Q); qan_=row(Q); q_=row(H*g_.qk_dim); kv_=row(W); qc_=row(H*W);
     olat_=row(H*g_.kv_lora); vo_=row(H*g_.v_dim); gate_=row(H*g_.v_dim);
@@ -70,7 +74,7 @@ void Session::init() {
     const size_t aw=mla_attend_work_bytes(H,std::max(g_.window,selected_stride_),R);
     attwork_=take<uint8_t>(aw); check(cudaMemsetAsync(attwork_,0,aw,st_));
     meta_=take<int32_t>(6*R); selected_=take<int32_t>((size_t)R*selected_stride_);
-    pick_=take<int32_t>(1); penalty_=take<int32_t>(kPenaltyWindowCap);
+    pick_=take<int32_t>(max_window()); penalty_=take<int32_t>(max_window()*kPenaltyWindowCap);
     grp_ptr_=take<uint64_t>(M); grp_start_=take<int32_t>(M+1); grp_num_=take<int32_t>(1);
     ent_tok_=take<int32_t>(M); ent_dst_=take<int32_t>(M);
     prefill::mmq::iota(small_.combine_map,M,st_);
@@ -102,13 +106,24 @@ void Session::init() {
     const int workers=m_.flags().pool_workers>0 ? m_.flags().pool_workers :
         std::max(1,(int)bk::cpu::physical_cores(false,m_.flags().pool_affinity).size());
     pool_=std::make_unique<bk::cpu::ExpertPool>(workers,m_.flags().pool_affinity);
-    host_lat_.resize((size_t)R*L); host_parts_.resize((size_t)M*L); host_ids_.resize(M);
+    if (m_.flags().draft && max_window()>1) {
+        previous_=take<float>(E);
+        top_ids_=take<int>(max_window()*kSpecListMax);
+        top_probs_=take<double>((size_t)max_window()*std::max(V,kSpecListMax));
+        mtp_=std::make_unique<Mtp>(m_,st_,max_window()-1);
+    }
+    if (core::exp_flag("hy4_graph")) graphs_.resize(g_.n_layers);
+    l2_=core::exp_flag("hy4_l2")!=0;
+    profile_=core::exp_flag("hy4_profile")!=0;
+    stable_decode_=m_.flags().diag_tier_frozen;
     sync();
 }
 model::Result Session::prepare() {
     if (prepared_) return {};
     std::string err;
     if (!m_.prepare_experts(err)) return {model::Status::Error,err};
+    try { decode_=std::make_unique<DecodeExperts>(m_,st_); }
+    catch (const std::exception& e) { return failure(e); }
     prepared_=true;
     return {};
 }
@@ -196,6 +211,7 @@ void Session::run(const int32_t* tokens,int R,int64_t pos,bool head,const ImageR
             if (!m_.embedding_row(tokens[t],emb.data()+(size_t)t*E)) throw std::runtime_error("invalid embedding token");
         input=emb.data();
     }
+    prefill_only_=!head;
     stale_=true; logits_valid_=false;
     place_rope(pos,R,image);
     history_.resize(pos);
@@ -210,54 +226,66 @@ void Session::run(const int32_t* tokens,int R,int64_t pos,bool head,const ImageR
         if (prompt && l>0 && prompt->request.live)
             prompt->request.live(prompt->offset+(int)((int64_t)R*l/g_.n_layers));
         engram(l,R,engram_batch,b.x);
-        if (m_.directions()) remove_directions(b.x,m_.directions()+(size_t)l*8*E,R,E,st_);
-        bk::hc_mixes_plain(b.x,f(l,"hc_attn_fn.weight"),f(l,"hc_attn_scale.weight"),f(l,"hc_attn_base.weight"),R,8,hc,b.hcwork,b.coef,st_);
-        bk::hc_pre_rms_norm(b.x,b.coef,bk::kHcCoef,f(l,"attn_norm.weight"),R,E,g_.rms_eps,nullptr,b.xn,st_);
-        for (int i=0;i<R;i+=AttentionRows)
-            attention(l,std::min(AttentionRows,R-i),(int)pos+i,b.xn+(size_t)i*E,b.out+(size_t)i*E);
-        bk::rms_norm_rows(b.out,f(l,"post_attention_norm.weight"),R,E,g_.rms_eps,b.cur,st_);
-        bk::hc_post(b.cur,b.x,b.coef,bk::kHcCoef,R,E,b.other,st_); std::swap(b.x,b.other);
-        bk::hc_mixes_plain(b.x,f(l,"hc_ffn_fn.weight"),f(l,"hc_ffn_scale.weight"),f(l,"hc_ffn_base.weight"),R,8,hc,b.hcwork,b.coef,st_);
-        bk::hc_pre_rms_norm(b.x,b.coef,bk::kHcCoef,f(l,"ffn_norm.weight"),R,E,g_.rms_eps,nullptr,b.xn,st_);
+        const bool replay=head && R==1 && !graphs_.empty() && g_.swa[l] && !cell_rope();
+        auto block=[&] {
+            if (m_.directions()) remove_directions(b.x,m_.directions()+(size_t)l*8*E,R,E,st_);
+            bk::hc_mixes_plain(b.x,f(l,"hc_attn_fn.weight"),f(l,"hc_attn_scale.weight"),f(l,"hc_attn_base.weight"),R,8,hc,b.hcwork,b.coef,st_);
+            bk::hc_pre_rms_norm(b.x,b.coef,bk::kHcCoef,f(l,"attn_norm.weight"),R,E,g_.rms_eps,nullptr,b.xn,st_);
+            for (int i=0;i<R;i+=AttentionRows)
+                attention(l,std::min(AttentionRows,R-i),(int)pos+i,b.xn+(size_t)i*E,b.out+(size_t)i*E,replay);
+            bk::rms_norm_rows(b.out,f(l,"post_attention_norm.weight"),R,E,g_.rms_eps,b.cur,st_);
+            bk::hc_post(b.cur,b.x,b.coef,bk::kHcCoef,R,E,b.other,st_);
+            bk::hc_mixes_plain(b.other,f(l,"hc_ffn_fn.weight"),f(l,"hc_ffn_scale.weight"),f(l,"hc_ffn_base.weight"),R,8,hc,b.hcwork,b.coef,st_);
+            bk::hc_pre_rms_norm(b.other,b.coef,bk::kHcCoef,f(l,"ffn_norm.weight"),R,E,g_.rms_eps,nullptr,b.xn,st_);
+        };
+        if (replay) {
+            // Only the metadata changes between text rows on sliding-window layers.
+            attention_meta(l,R,(int)pos);
+            auto& graph=graphs_[l];
+            std::string err;
+            if (!graph.valid()) {
+                if (!graph.begin(st_,err)) throw std::runtime_error(err);
+                try { block(); }
+                catch (...) {
+                    cudaGraph_t abandoned=nullptr;
+                    cudaStreamEndCapture(st_,&abandoned);
+                    if (abandoned) cudaGraphDestroy(abandoned);
+                    throw;
+                }
+                if (!graph.end(st_,err)) throw std::runtime_error(err);
+            }
+            if (!graph.launch(st_,err)) throw std::runtime_error(err);
+        } else block();
+        std::swap(b.x,b.other);
         ffn(l,R,b,prompt);
         bk::rms_norm_rows(b.out,f(l,"post_ffw_norm.weight"),R,E,g_.rms_eps,b.cur,st_);
         bk::hc_post(b.cur,b.x,b.coef,bk::kHcCoef,R,E,b.other,st_); std::swap(b.x,b.other);
     }
-    if (head) {
-        if (m_.directions()) remove_directions(b.x,m_.directions()+(size_t)g_.n_layers*8*E,R,E,st_);
-        const float* last=b.x+(size_t)(R-1)*4*E;
-        bk::hc_mixes_plain(last,f("output_hc_fn.weight"),f("output_hc_scale.weight"),f("output_hc_base.weight"),1,4,hc,b.hcwork,b.coef,st_);
-        bk::hc_pre_rms_norm(last,b.coef,4,f("output_norm.weight"),1,E,g_.rms_eps,nullptr,b.xn,st_);
-        gemm(m_.tensor("output.weight"),b.xn,logits_,E,g_.n_vocab,1);
-        logits_valid_=true;
+    decode_->finish_pending();
+    if (mtp_ && image) {
+        mtp_->reset();
+        next_observation_=-1;
+    }
+    if (head || (mtp_ && !image)) {
+        const int rows=std::min(R,AttentionRows);
+        float* last=b.x+(size_t)(R-rows)*4*E;
+        if (m_.directions()) remove_directions(last,m_.directions()+(size_t)g_.n_layers*8*E,rows,E,st_);
+        bk::hc_mixes_plain(last,f("output_hc_fn.weight"),f("output_hc_scale.weight"),f("output_hc_base.weight"),rows,4,hc,b.hcwork,b.coef,st_);
+        bk::hc_pre_rms_norm(last,b.coef,4,f("output_norm.weight"),rows,E,g_.rms_eps,nullptr,b.xn,st_);
+        if (mtp_ && next_observation_==pos && rows==R) mtp_->observe(previous_,tokens,pos,1);
+        next_observation_=-1;
+        if (head) {
+            gemm(m_.tensor("output.weight"),b.xn,logits_,E,g_.n_vocab,R);
+            last_pos_=pos;
+            last_rows_=R;
+            logits_valid_=true;
+        } else {
+            mtp_->observe(b.xn,tokens+R-rows+1,pos+R-rows+1,rows-1);
+            mx(previous_,b.xn+(size_t)(rows-1)*E,E*sizeof(float),cudaMemcpyDeviceToDevice);
+            next_observation_=pos+R;
+        }
     }
     check(cudaGetLastError()); sync(); stale_=false;
-}
-void Session::draw(const kernels::SamplerParams& sp,int32_t* out) {
-    if (bk::sampler_list_len(sp.top_k,g_.n_vocab)>bk::kSamplerNarrowMax && !sp.greedy && sp.temperature>0 &&
-        !bk::sampler_wide_reserve(g_.n_vocab,st_)) throw std::runtime_error("sampler allocation failed");
-    bk::sample_tokens(logits_,1,g_.n_vocab,penalty_len_?penalty_:nullptr,penalty_len_,sp,pick_,st_);
-    mx(out,pick_,4,cudaMemcpyDeviceToHost); sync();
-}
-model::Result Session::decode_window(const model::DecodeRequest& r) {
-    try {
-        if (r.n_tokens!=1 || !r.tokens) throw std::runtime_error("decode expects one token");
-        if (r.history_len<0 || r.history_len>kPenaltyWindowCap || (r.history_len && !r.history))
-            throw std::runtime_error("invalid penalty history");
-        run(r.tokens,1,r.pos,true);
-        sampling_=r.sampling?*r.sampling:kernels::SamplerParams{};
-        if (!r.sampling) sampling_.greedy=true;
-        sampling_.logit_bias=bias_on_?bias_:nullptr;
-        penalty_len_=r.history_len;
-        if (penalty_len_) mx(penalty_,r.history,(size_t)penalty_len_*4,cudaMemcpyHostToDevice);
-        if (r.next_token || r.row_tokens) {
-            int32_t id; draw(sampling_,&id);
-            if (r.next_token) *r.next_token=id;
-            if (r.row_tokens) *r.row_tokens=id;
-        }
-        if (r.logits) return copy_logits(r.logits);
-        return {};
-    } catch (const std::exception& e) { return failure(e); }
 }
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     try {
@@ -301,19 +329,22 @@ model::Result Session::set_logit_bias(const float* bias) {
 }
 model::Result Session::resample_row(int row,const float* bias,int32_t& token) {
     try {
-        if (row!=0 || !logits_valid_) throw std::runtime_error("invalid logits row");
+        if (row<0 || row>=last_rows_ || !logits_valid_) throw std::runtime_error("invalid logits row");
         auto sp=sampling_;
         if (bias) { mx(mask_,bias,(size_t)g_.n_vocab*4,cudaMemcpyHostToDevice); sp.logit_bias=mask_; }
-        draw(sp,&token); return {};
+        draw(sp,&token,row,1,false); return {};
     } catch (const std::exception& e) { return failure(e); }
 }
 model::Result Session::copy_logits(float* out) {
-    try { if (!out || !logits_valid_) throw std::runtime_error("no logits"); mx(out,logits_,(size_t)g_.n_vocab*4,cudaMemcpyDeviceToHost); sync(); return {}; }
+    try { if (!out || !logits_valid_) throw std::runtime_error("no logits"); mx(out,logits_+(size_t)(last_rows_-1)*g_.n_vocab,(size_t)g_.n_vocab*4,cudaMemcpyDeviceToHost); sync(); return {}; }
     catch (const std::exception& e) { return failure(e); }
 }
 model::Result Session::set_history(const int32_t* tokens,int64_t n) {
     if (n<0 || n>m_.context() || (n && !tokens)) return {model::Status::Error,"invalid history"};
     if (m_.flags().vision && rope_.size()!=n) return {model::Status::Error,"invalid rotary history"};
+    proposal_count_=0;
+    next_observation_=-1;
+    if (mtp_) mtp_->reset();
     if (n) history_.assign(tokens,tokens+n); else history_.clear();
     if (m_.flags().vision)
         for (int64_t i=0;i<n;++i) if (rope_.image_at(i)) history_[(size_t)i]=-1;
@@ -329,6 +360,9 @@ model::Result Session::restore_running(const uint8_t* host,int64_t pos) {
     if (host) memcpy(&saved,host,sizeof(saved));
     if (saved!=pos || pos<0 || pos>(int64_t)history_.size() || (m_.flags().vision && pos>rope_.size()))
         return {model::Status::Error,"invalid checkpoint"};
+    if (mtp_) mtp_->reset();
+    proposal_count_=0;
+    next_observation_=-1;
     rewind_rope(pos);
     history_.resize(pos); stale_=false; logits_valid_=false; return {};
 }
@@ -385,6 +419,9 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
         if (positions<0 || positions>m_.context() || kv.size()!=entries)
             throw std::runtime_error("invalid positional checkpoint");
         stale_=true;
+        proposal_count_=0;
+        next_observation_=-1;
+        if (mtp_) mtp_->reset();
         if (m_.flags().vision) {
             const auto& k=kv.back();
             const size_t bytes=(size_t)positions*sizeof(RopePos);
@@ -422,7 +459,7 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
         return {};
     } catch (const std::exception& e) { return failure(e); }
 }
-std::string Session::info_words() const { return "expert_slots="+std::to_string(m_.cache().slots()); }
+std::string Session::info_words() const { return "expert_slots="+std::to_string(m_.cache().slots())+(decode_?" "+decode_->info_words():""); }
 std::unique_ptr<model::ModelSession> make_session(Hy4Model& m) {
     auto s=std::make_unique<Session>(m); s->init(); return s;
 }

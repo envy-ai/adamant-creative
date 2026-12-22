@@ -9,6 +9,7 @@
 #include "basalt/kernels/native_mmvq.hpp"
 #include <cuda_runtime.h>
 #include <algorithm>
+#include <cstring>
 #include <stdexcept>
 
 namespace basalt::models::hy4flash {
@@ -100,10 +101,10 @@ const DevTensor& Hy4Model::tensor(int layer, const char* suffix) const {
 model::Result Hy4Model::open(const model::LoadRequest& req) {
     try {
         std::string err;
-        require(req.paths.size() == 1 && req.sessions <= 1 && req.peer_devices.empty() && req.spec >= 0 && req.spec <= 1 && !req.draft,
-                "one card and one session without drafting required");
+        require(req.paths.size() == 1 && req.sessions <= 1 && req.peer_devices.empty() && req.spec >= 0 && req.spec <= 8,
+                "one card, one session and a maximum window of eight tokens required");
         if (!open_pack(req.paths[0], pack_, err)) throw std::runtime_error(err);
-        require(req.expert_spill_cache.empty() && !req.expert_retention && !req.expert_prefetch &&
+        require(req.expert_spill_cache.empty() &&
                 req.diag_tier_ram < 0 && req.diag_tier_vram < 0 && req.drafter_device < 0 && req.diag_dump.empty(),
                 "unsupported expert migration, diagnostic or drafting option");
         require(!req.vision || !pack_.vision.empty(), "--vision needs a vision/mmproj section");
@@ -189,6 +190,20 @@ const uint8_t* Hy4Model::expert(int layer, int e) const {
 bool Hy4Model::resident(int layer,int e) const {
     return ram_ && ram_offsets_[(size_t)layer*geo().n_expert+e] != UINT64_MAX;
 }
+bool Hy4Model::pinned(int layer, int e) const {
+    if (!resident(layer,e)) return false;
+    const auto offset = ram_offsets_[(size_t)layer*geo().n_expert+e];
+    return offset < pin_.registered_bytes && pack_.experts[layer].blob_bytes <= pin_.registered_bytes-offset;
+}
+void Hy4Model::demote_to_ram(int layer, int old_expert, int new_expert, const uint8_t* saved) {
+    auto& old = ram_offsets_[(size_t)layer*geo().n_expert+old_expert];
+    auto& promoted = ram_offsets_[(size_t)layer*geo().n_expert+new_expert];
+    if (old != UINT64_MAX || promoted == UINT64_MAX || !saved)
+        throw std::runtime_error("invalid Hy4 expert RAM exchange");
+    std::memcpy(ram_+promoted,saved,pack_.experts[layer].blob_bytes);
+    old=promoted;
+    promoted=UINT64_MAX;
+}
 void Hy4Model::advise(int layer, int e) const {
     if (resident(layer,e)) return;
     const auto& x = pack_.experts[layer];
@@ -201,12 +216,13 @@ bool Hy4Model::prepare_experts(std::string& err) {
     for (int l = g.n_dense; l < g.n_layers; ++l) stride = std::max(stride, (size_t)pack_.experts[l].blob_bytes);
     stride = (stride + 255) & ~size_t(255);
     size_t reserve = (size_t)std::max(1024, flags_.vram_reserve_mib) << 20;
-    if (flags_.prefill_chunk_limit!=8) {
+    if (flags_.prefill_chunk_limit!=8 || flags_.expert_retention || flags_.expert_prefetch) {
         // Leave room for GPU page tables for registered host memory and MMQ stream-k scratch.
         size_t expert_bytes=0;
         for (int l=g.n_dense;l<g.n_layers;++l) expert_bytes+=pack_.experts[l].blob_bytes*g.n_expert;
         reserve+=expert_bytes/512+(64ull<<20);
     }
+    if (flags_.expert_prefetch) reserve+=2*stride;
     size_t room = free > reserve ? free-reserve : 0;
     const int capacity = (g.n_layers-g.n_dense)*g.n_expert;
     const int limit = flags_.expert_cache > 0 ? std::min(flags_.expert_cache, capacity) : capacity;
@@ -298,7 +314,8 @@ bool Hy4Model::prepare_ram(const std::vector<std::pair<int32_t,int32_t>>& ranked
         platform::close_fd(fd);
         if (!ok) return false;
         // Registration is optional. Never displace resident experts to pay for driver bookkeeping.
-        if (flags_.prefill_chunk_limit != 8 && core::detail::host_available_memory(mem) &&
+        if ((flags_.prefill_chunk_limit != 8 || flags_.expert_retention || flags_.expert_prefetch) &&
+            core::detail::host_available_memory(mem) &&
             mem.available > reserve + core::pin_tracking_bytes(ram_bytes_)) {
             pin_=core::pin_ram(ram_,ram_bytes_,0,{},false);
             all_pinned_=wanted==ram_bytes_ && pin_.registered_bytes==ram_bytes_;

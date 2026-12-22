@@ -5,13 +5,22 @@
 #include "basalt/prefill/moe_mmq.hpp"
 #include <cuda_runtime.h>
 #include <array>
+#include "basalt/core/graph.hpp"
+#include "models/hy4flash/spec_sampling.hpp"
 
 namespace basalt::models::hy4flash {
+class Mtp;
+class DecodeExperts;
 class Session final : public model::ModelSession {
 public:
     explicit Session(Hy4Model& m);
     ~Session() override;
     void init();
+    int max_window() const override { return m_.flags().spec>1?m_.flags().spec:1; }
+    void begin_request(bool seeded,bool allow_spec_sampling) override;
+    void end_request() override;
+    model::Result draft_begin(int32_t anchor,int64_t pos) override;
+    model::Result draft_end(int32_t* ids,float* conf,int max_n,int& n) override;
     model::Result prepare() override;
     model::Result decode_window(const model::DecodeRequest& r) override;
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
@@ -60,7 +69,7 @@ private:
     void place_rope(int64_t pos,int rows,const ImageRows* image);
     void upload_rope();
     const int32_t* cell_rope() const { return rope_.has_image() ? rope_dev_ : nullptr; }
-    void attention(int l, int rows, int pos, const float* input, float* output);
+    void attention(int l, int rows, int pos, const float* input, float* output,bool staged=false);
     void ffn(int l, int rows, Rows& b, Prompt* prompt);
     struct EngramBatch {
         struct Read {
@@ -90,7 +99,9 @@ private:
     const float* f(const char* key);
     void mx(void* dst, const void* src, size_t bytes, cudaMemcpyKind kind);
     void sync();
-    void draw(const kernels::SamplerParams& sp, int32_t* out);
+    void draw(kernels::SamplerParams sp,int32_t* out,int row,int rows,bool metadata);
+    void read_distribution(SpecDistribution& dist,int row);
+    int attention_meta(int l,int rows,int pos);
     template <typename T> T* take(size_t count) {
         void* p = nullptr;
         const auto rc = cudaMalloc(&p, count*sizeof(T));
@@ -127,7 +138,17 @@ private:
     uint64_t* grp_ptr_;
     int32_t *grp_start_, *grp_num_, *ent_tok_, *ent_dst_;
     int selected_stride_ = 0;
-    std::vector<float> host_lat_, host_parts_;
-    std::vector<int32_t> host_ids_;
+    std::unique_ptr<DecodeExperts> decode_;
+    std::unique_ptr<Mtp> mtp_;
+    std::vector<core::CapturedGraph> graphs_;
+    bool stable_decode_=false, prefill_only_=false, sampled_=false, l2_=false, profile_=false;
+    int last_rows_=0, proposal_count_=0;
+    int64_t last_pos_=0, anchor_pos_=0, next_observation_=-1;
+    int32_t anchor_=0, proposals_[Rmax]{};
+    float* previous_=nullptr;
+    int* top_ids_=nullptr;
+    double* top_probs_=nullptr;
+    SpecDistribution proposed_[Rmax];
+    std::vector<double> dense_target_;
 };
 } // namespace basalt::models::hy4flash

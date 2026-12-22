@@ -144,6 +144,9 @@ public:
     virtual Result set_logit_bias(const float* bias) { (void) bias; return {Status::NotImplemented, "this model takes no logit bias"}; }
     /// Draws the token of row `row` of the last decoded window again under `bias` (n_vocab floats): the grammar's mask.
     virtual Result resample_row(int row, const float* bias, int32_t& token) { (void) row; (void) bias; (void) token; return {Status::NotImplemented, "this model cannot draw again"}; }
+    /// Request scope for adapters with an optional sampled verifier or adaptive placement.
+    virtual void begin_request(bool /*seeded*/, bool /*allow_spec_sampling*/) {}
+    virtual void end_request() {}
     /// The rows a decode window may hold; 1 when the session drafts nothing.
     virtual int max_window() const { return 1; }
     /// Starts the drafts after `anchor`, the token at position `pos`. The rows of the last window before `pos` were accepted.

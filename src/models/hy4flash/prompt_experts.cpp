@@ -1,4 +1,5 @@
 #include "models/hy4flash/prompt_experts.hpp"
+#include "models/hy4flash/decode_experts.hpp"
 
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/iq_kernels.hpp"
@@ -99,6 +100,7 @@ struct PromptExperts::Impl {
     const Layout p;
     const int max_rows, first_loan;
     const uint8_t* backup;
+    DecodeExperts* decode;
     cudaStream_t stream, copy = nullptr;
     mmq::Context ctx;
     bool relay = true;
@@ -109,8 +111,8 @@ struct PromptExperts::Impl {
     std::vector<Source> sources;
     unsigned next = 0;
 
-    Impl(Hy4Model& model, int cap, uint8_t* workspace, cudaStream_t st, int loan, const uint8_t* saved)
-        : m(model), g(m.geo()), p(layout(m, cap)), max_rows(cap), first_loan(loan), backup(saved), stream(st) {
+    Impl(Hy4Model& model, int cap, uint8_t* workspace, cudaStream_t st, int loan, const uint8_t* saved, DecodeExperts* predictor)
+        : m(model), g(m.geo()), p(layout(m, cap)), max_rows(cap), first_loan(loan), backup(saved), decode(predictor), stream(st) {
         if (!p.total || !workspace || (uintptr_t)workspace % 256)
             throw std::runtime_error("invalid Hy4 prompt expert workspace");
         if (first_loan >= 0 && first_loan < m.cache().full_slots() && !backup)
@@ -202,6 +204,7 @@ struct PromptExperts::Impl {
             if (e < 0 || e >= g.n_expert) throw std::runtime_error("invalid Hy4 router selection");
             ++offsets[e + 1];
         }
+        if (decode) decode->observe_prompt(layer,host_ids.data(),rows);
         std::partial_sum(offsets.begin(), offsets.end(), offsets.begin());
         auto cursor = offsets;
         for (int i = 0; i < routes; ++i) pairs[cursor[host_ids[i]]++] = i;
@@ -301,8 +304,8 @@ struct PromptExperts::Impl {
 size_t PromptExperts::bytes(const Hy4Model& m, int max_rows) { return layout(m, max_rows).total; }
 
 PromptExperts::PromptExperts(Hy4Model& m, int max_rows, uint8_t* workspace, cudaStream_t stream,
-                             int first_loan, const uint8_t* backup)
-    : impl_(std::make_unique<Impl>(m, max_rows, workspace, stream, first_loan, backup)) {}
+                             int first_loan, const uint8_t* backup, DecodeExperts* decode)
+    : impl_(std::make_unique<Impl>(m, max_rows, workspace, stream, first_loan, backup, decode)) {}
 PromptExperts::~PromptExperts() = default;
 void PromptExperts::run(int layer, int rows, const float* lat, const int32_t* ids, float* parts) {
     impl_->run(layer, rows, lat, ids, parts);

@@ -4,7 +4,7 @@
 
 Adamant accepts text and images in one session on a single GPU. The 42 transformer blocks include one dense block and
 41 routed blocks. Each routed block selects 16 of 512 experts. The pack retains the next-token prediction
-block and optional projector. Speculative decoding is unavailable.
+block and optional projector. Speculative decoding is opt-in.
 
 ## Build a pack
 
@@ -35,7 +35,7 @@ basalt serve --model Hy4-flash-Uncensored-Q3_K.basalt --gpu 0 --spec 0 \
 The engine places the highest-ranked experts in available VRAM after allocating the context.
 It loads the remaining experts into RAM as capacity allows and reads overflow from the pack.
 Keep `data/profiles/hy_v4_flash-43x512.prof` beside the installed engine under its installation root.
-The filename counts all GGUF blocks, including the unused prediction block. Engram lookups read
+The filename counts all GGUF blocks, including the prediction block. Engram lookups read
 individual rows from disk. Use a fast SSD. Increasing context trades GPU expert capacity for KV and indexer storage.
 
 Use `"chat_template_kwargs": {"enable_thinking": false}` for direct answers. The template supports
@@ -70,3 +70,19 @@ Automatic sizing starts at up to 16,384 rows and reduces the chunk to fit. Short
 and requests without enough workspace use the small eight-row path. To cap the chunk, set
 `--prefill-chunk-limit` to `512`, `1024`, `2048`, `4096`, `8192` or `16384`. Use `8` for a small-path control.
 See the [comparison plan](../benchmarks/hy4-prefill.md) and [precision notes](../precision/hy4-flash.md).
+
+## Generation speed
+
+The CPU starts work on misses while the GPU processes resident experts. Three optional controls
+change placement or verification. Measure them separately on your prompts.
+
+- `--expert-retention` tracks recent routes and exchanges hot pinned RAM experts for less used
+  GPU experts of the same layer. The RAM budget stays fixed.
+- `--expert-prefetch` sends up to two extra pinned misses per layer over PCIe when the measured
+  CPU wait warrants it. Both options keep every selected expert. Explicit seeds and multi-row
+  verification disable exchanges and extra staging for those rows.
+- `--spec 2` uses the embedded prediction block to propose one token. Windows of 2–8 include
+  the anchor. `0` and `1` use ordinary generation. Extra GPU memory for prediction reduces automatic
+  expert capacity. For reproducibility, use the same explicit `--expert-cache` on both runs, start
+  with identical placement, and specify a seed. See [verification](../precision/hy4-flash.md)
+  and the [measurements](../benchmarks/hy4-decode.md).
