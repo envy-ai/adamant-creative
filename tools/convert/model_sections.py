@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import pathlib
 import re
 import struct
 import sys
 from collections import deque
+from contextlib import ExitStack
 
 import numpy as np
 import os
@@ -204,7 +206,7 @@ class Dense:
     """The `dense` section: `plan` validates every tensor first, `chunks` streams the pool and fills `rows` and `records`,
         `index_text` is the `dense.index`."""
 
-    def __init__(self, model: SourceModel, compat_bf16: bool = False, arch=QWEN):
+    def __init__(self, model: SourceModel, compat_bf16: bool = False, arch=QWEN, only=None):
         self.model = model
         self.arch = arch
         self.compat_bf16 = compat_bf16
@@ -214,9 +216,9 @@ class Dense:
         self.pool_bytes = 0
         problems = []
         for name, (g, t, p) in model.where.items():
-            if is_expert(name) or name in arch.not_in_dense:
+            if is_expert(name) or name in arch.not_in_dense or (only is not None and not only(name)):
                 continue
-            if len(t.shape) > 2:
+            if len(t.shape) > 2 and not arch.flatten_dense:
                 raise ConvertError(f"tensor {name} has {len(t.shape)} dimensions; the index holds two")
             form = arch.form_of(name)
             # quantized tensors are served from the source unless the pool needs them dequantized (--compat-bf16)
@@ -232,9 +234,27 @@ class Dense:
         at = 0
         for name, t, p, native in self.todo:
             ne0 = int(t.shape[0])
-            ne1 = int(t.shape[1]) if len(t.shape) > 1 else 0
+            ne1 = math.prod(int(d) for d in t.shape[1:]) if len(t.shape) > 1 else 0
             if native:
                 self.rows.append([name, "0", "0", "0", "0", "0", "0", str(ne0), str(ne1), "8", "0", "32"] + ["0"] * 7)
+                continue
+            if self.arch.flatten_dense and self.arch.form_of(name) is None:
+                src, off, size = self.model.abs_range(name)
+                self.rows.append([name, "0", KIND[t.type_name], str(at), str(size), "0", str(size), str(ne0), str(ne1),
+                                  "0", "0", "1"] + ["0"] * 7)
+                with src.open("rb") as f:
+                    f.seek(off)
+                    left = size
+                    while left:
+                        data = f.read(min(left, 64 << 20))
+                        if not data:
+                            raise ConvertError(f"{src}: short read of {name}")
+                        yield data
+                        left -= len(data)
+                pad = (-size) % ALIGN
+                if pad:
+                    yield b"\0" * pad
+                at += size + pad
                 continue
             raw = self.model.bytes(name)
             try:
@@ -270,20 +290,26 @@ class Dense:
 class Experts:
     """The `experts` section and its `experts.layout`; each role is resolved by name in the shard that holds it."""
 
-    def __init__(self, model: SourceModel):
+    def __init__(self, model: SourceModel, layers=None):
         T = {n: w[1] for n, w in model.where.items()}
         exps = [n for n in T if n.startswith("blk.") and n.endswith("_exps.weight")]
         if not exps:
             raise ConvertError("the model has no expert tensors (blk.N.ffn_{gate,up,down}_exps.weight)")
         self.model = model
-        self.n_layers = 1 + max(int(n.split(".")[1]) for n in exps)
+        self.layers = list(layers) if layers is not None else list(range(1 + max(int(n.split(".")[1]) for n in exps)))
+        self.n_layers = len(self.layers)
+        if not self.layers:
+            raise ConvertError("no layer holds routed experts")
         # router rows = experts kept (a pruned model has fewer)
-        self.n_expert = int(T["blk.0.ffn_gate_inp.weight"].shape[1])
-        if any(int(T["blk.%d.ffn_gate_inp.weight" % l].shape[1]) != self.n_expert for l in range(self.n_layers)):
+        routers = [T.get("blk.%d.ffn_gate_inp.weight" % l) for l in self.layers]
+        if any(t is None or len(t.shape) != 2 for t in routers):
+            raise ConvertError("missing or invalid expert router")
+        self.n_expert = int(routers[0].shape[1])
+        if self.n_expert <= 0 or any(int(t.shape[1]) != self.n_expert for t in routers):
             raise ConvertError("the routers disagree on the expert count; a per-layer pruned model cannot be converted")
         self.layout = []
         offset = 0
-        for l in range(self.n_layers):
+        for l in self.layers:
             names = ["blk.%d.ffn_%s_exps.weight" % (l, r) for r in ROLES]
             if any(n not in T for n in names):
                 raise ConvertError("layer %d: missing %s" % (l, ", ".join(n for n in names if n not in T)))
@@ -316,6 +342,24 @@ class Experts:
             arrays = [self.model.bytes(n).reshape(self.n_expert, -1) for n in names]
             for s in range(0, self.n_expert, group):
                 yield np.concatenate([a[s:s + group] for a in arrays], axis=1).tobytes()
+
+    def stream_chunks(self, group: int = 8):
+        """Interleave expert slices from open files in bounded groups."""
+        for l, _, _, _, _, names, _ in self.layout:
+            ranges = [self.model.abs_range(n) for n in names]
+            with ExitStack() as stack:
+                files = [stack.enter_context(p.open("rb")) for p, _, _ in ranges]
+                per = [size // self.n_expert for _, _, size in ranges]
+                for start in range(0, self.n_expert, group):
+                    count = min(group, self.n_expert - start)
+                    arrays = []
+                    for f, (_, off, _), stride in zip(files, ranges, per):
+                        f.seek(off + start * stride)
+                        data = f.read(count * stride)
+                        if len(data) != count * stride:
+                            raise ConvertError(f"layer {l}: short expert read")
+                        arrays.append(np.frombuffer(data, dtype=np.uint8).reshape(count, stride))
+                    yield np.concatenate(arrays, axis=1).tobytes()
 
 
 NVFP4 = 40

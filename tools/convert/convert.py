@@ -45,6 +45,8 @@ Options
   --compat-bf16      convert small projections stored in another form to BF16 (round-to-nearest-even, recorded in
                      meta.conversions)
   --no-vision        leave out the vision projector
+  --hf-dir DIR      Hy4-flash: directory with the original config.json and LICENSE
+  --ablation FILE   Hy4-flash: embed a raw refusal-direction vector (optional)
   --force            overwrite --out
 
 Every mode writes a version 2 file; its `hc8` section is computed from the file's own hyper-connection matrices
@@ -309,6 +311,20 @@ def convert(a) -> None:
         gguf_mistral5.build(a, Job, DryWriter, source_record, json_safe, die)
         return
     arch = A.for_architecture(source_arch)
+    hy4 = arch.name == "hy4flash"
+    hf_dir = Path(a.hf_dir) if getattr(a, "hf_dir", None) else None
+    ablation = Path(a.ablation) if getattr(a, "ablation", None) else None
+    if hy4:
+        if hf_dir is None:
+            die("hy4flash packs need --hf-dir (config.json and LICENSE)")
+        if a.sections_from or a.compat_bf16:
+            die("hy4flash GGUFs are packed as stored; drop --sections-from and --compat-bf16")
+        if ablation is not None and not ablation.is_file():
+            die(f"missing input: {ablation}")
+        if a.mmproj and a.no_vision:
+            die("--mmproj and --no-vision are mutually exclusive")
+    elif hf_dir is not None or ablation is not None:
+        die("--hf-dir and --ablation are for Hy4-flash GGUFs")
     if arch.verbatim_gguf:
         convert_verbatim(a, paths, arch)
         return
@@ -321,10 +337,22 @@ def convert(a) -> None:
     vision = arch.side_sections and not a.no_vision
     if arch.mmproj_only and a.mmproj and not a.no_vision:
         vision = True
-        with open(a.mmproj, "rb") as f:
-            head = f.read(1 << 20)
-        if head[:4] != b"GGUF" or arch.projector_type.encode() not in head:
-            die(f"{a.mmproj} is not a {arch.projector_type} projector GGUF")
+        if hy4:
+            from gguf_reader import GGUFFile
+            try:
+                projector_kv = GGUFFile(Path(a.mmproj)).metadata
+            except (OSError, ValueError, struct.error, KeyError) as e:
+                die(f"{a.mmproj}: invalid projector GGUF ({e})")
+            if (projector_kv.get("general.architecture") != "clip" or
+                    projector_kv.get("clip.projector_type") != arch.projector_type or
+                    projector_kv.get("clip.vision.projection_dim") !=
+                    GGUFFile(paths[0]).metadata.get("hy_v4_flash.embedding_length")):
+                die(f"{a.mmproj} is not a {arch.projector_type} projector GGUF")
+        else:
+            with open(a.mmproj, "rb") as f:
+                head = f.read(1 << 20)
+            if head[:4] != b"GGUF" or arch.projector_type.encode() not in head:
+                die(f"{a.mmproj} is not a {arch.projector_type} projector GGUF")
     if a.sections_from:
         base = ModelFile(a.sections_from) if Path(a.sections_from).is_file() else die(f"missing input: {a.sections_from}")
         if a.mtp_source or a.mtp_dense or a.draft_vocab or a.mmproj or a.no_vision:
@@ -356,8 +384,25 @@ def convert(a) -> None:
             arch.check(kv, own)
         for k, v in arch.sampling_kv.items():
             kv.setdefault(k, v)
-        dense = S.Dense(model, a.compat_bf16, arch)
-        experts = S.Experts(model)
+        hf_meta = arch.hf_meta(hf_dir) if hy4 else {}
+        ablation_meta = arch.ablation_info(ablation, kv) if ablation is not None else None
+        mtp_ids = arch.mtp_layers(kv) if hy4 else []
+        def in_mtp(name):
+            match = re.match(r"blk\.(\d+)\.", name)
+            return match is not None and int(match[1]) in mtp_ids
+        mtp_gguf = None
+        if mtp_ids:
+            tensors = [x for x in tensors if not in_mtp(x[0]) or x[4].type_name not in S.FLOAT]
+            dense = S.Dense(model, a.compat_bf16, arch, only=lambda n: not in_mtp(n))
+            main_ids = [l for l in range(min(mtp_ids)) if f"blk.{l}.ffn_gate_exps.weight" in model.where]
+            if "hy_v4_flash.leading_dense_block_count" in kv and main_ids != list(range(
+                    int(kv["hy_v4_flash.leading_dense_block_count"]), min(mtp_ids))):
+                raise S.ConvertError("routed expert layers disagree with leading_dense_block_count")
+            experts = S.Experts(model, main_ids)
+            mtp_gguf = (S.Dense(model, a.compat_bf16, arch, only=in_mtp), S.Experts(model, mtp_ids))
+        else:
+            dense = S.Dense(model, a.compat_bf16, arch)
+            experts = S.Experts(model)
         mtp = S.Mtp(a.mtp_source, a.mtp_dense) if a.mtp_source else None
         n_vocab = len(kv.get("tokenizer.ggml.tokens") or []) or None
         draft_vocab = S.draft_vocab_bytes(a.draft_vocab, n_vocab) if a.draft_vocab else None
@@ -394,7 +439,7 @@ def convert(a) -> None:
                 job.file(f"tokenizer/{p.name}", p)
             job.chunks("dense", dense.chunks())
             job.bytes("dense.index", dense.index_text())
-            job.chunks("experts", experts.chunks(), experts.total)
+            job.chunks("experts", experts.stream_chunks() if hy4 else experts.chunks(), experts.total)
             job.bytes("experts.layout", experts.layout_text())
             t = time.time()
             offs = w.add_parts("gguf", [(src, off, size) for _, src, off, size, _ in tensors], TENSOR_ALIGN)
@@ -437,6 +482,12 @@ def convert(a) -> None:
                             break
                     else:
                         die("none of the source GGUF files carries the tokenizer metadata the vision sidecar needs")
+            if mtp_gguf is not None:
+                m_dense, m_experts = mtp_gguf
+                job.chunks("mtp/dense", m_dense.chunks())
+                job.bytes("mtp/dense.index", m_dense.index_text())
+                job.chunks("mtp/experts", m_experts.stream_chunks(), m_experts.total)
+                job.bytes("mtp/experts.layout", m_experts.layout_text())
             if mtp is not None:
                 job.chunks("mtp/dense", mtp.dense_chunks())
                 job.bytes("mtp/dense.index", mtp.dense_index())
@@ -456,7 +507,11 @@ def convert(a) -> None:
                         job.bytes(name, data)
                     else:
                         job.file(name, src, off, size)
+            if ablation is not None:
+                job.file("ablation", ablation)
             sources = [source_record(p) for p in model.paths + ([mmproj] if vision and base is None else [])]
+            if ablation is not None:
+                sources.append(source_record(ablation))
             meta = {
                 "format": "basalt", "version": 2, "name": a.name,
                 "converter": {"tool": "tools/convert/convert.py"},
@@ -475,6 +530,21 @@ def convert(a) -> None:
                                                     "extra": [v[0] for v in vision_extra]},
                 **arch.meta_extra(kv, {n: t for n, _, _, _, t in tensors}, own),
             }
+            if mtp_gguf is not None:
+                meta["mtp"] = {"source": "gguf", "layers": mtp_ids, "format": "as stored in the GGUF",
+                               "sections": ["mtp/dense", "mtp/dense.index", "mtp/experts", "mtp/experts.layout"],
+                               "dense_shapes": {n: [int(d) for d in model.where[n][1].shape]
+                                                for n in model.where if in_mtp(n) and not S.is_expert(n)},
+                               "experts": {"layers": m_experts.layers, "gate_type_id": m_experts.layout[0][1],
+                                           "down_type_id": m_experts.layout[0][2], "bytes": m_experts.total}}
+                lic = meta["license"]
+                meta.update(hf_meta)
+                meta["license"] = {**lic, **hf_meta["license"]}
+                meta["sources"] += [{"path": f"hf/{n}", "size": (hf_dir / n).stat().st_size,
+                                     "sha256": hashlib.sha256((hf_dir / n).read_bytes()).hexdigest()}
+                                    for n in ("LICENSE", "config.json")]
+            if ablation_meta is not None:
+                meta["ablation"] = ablation_meta
             if base is not None:
                 meta["sections_from"] = {"path": Path(a.sections_from).name, "size": Path(a.sections_from).stat().st_size,
                                          "fingerprint_sha256_first_last_64mib_and_size": fingerprint(Path(a.sections_from)),
@@ -857,6 +927,8 @@ def main():
     ap.add_argument("--gguf", action="append", metavar="FILE",
                     help="the model's GGUF: shard 1 of a split model (the others are found beside it), or repeat per shard")
     ap.add_argument("--mmproj", help="vision projector GGUF (required unless --no-vision)")
+    ap.add_argument("--hf-dir", metavar="DIR", help="Hy4-flash's original config.json and LICENSE")
+    ap.add_argument("--ablation", metavar="FILE", help="Hy4-flash refusal directions, stored unchanged")
     ap.add_argument("--out", required=True, help="the .basalt file to write")
     ap.add_argument("--mtp-source", metavar="DIR", help="the drafter's BF16 tensors written by tools/convert/mtp_fetch.py fetch")
     ap.add_argument("--mtp-dense", metavar="FILE", help="a tuned (self-distilled) mtp/dense section to embed (needs --mtp-source)")
@@ -879,6 +951,8 @@ def main():
     ap.add_argument("--dry-run", action="store_true",
                     help="with --gguf: print every section's offset and size and write nothing")
     a = ap.parse_args()
+    if (a.hf_dir or a.ablation) and (not a.gguf or a.checkpoint or a.requant_dense_q6k or a.sections_from):
+        ap.error("--hf-dir and --ablation need a Hy4-flash GGUF")
     if a.checkpoint and (Path(a.checkpoint) / "tekken.json").is_file() and not a.sections_from:
         if a.gguf or a.mmproj or a.mtp_source or a.draft_vocab or a.dry_run or a.requant_dense_q6k or a.dense_q8_0:
             ap.error("Mistral 5 checkpoint conversion takes --checkpoint, --out, --name, --no-vision, --workers and --force")

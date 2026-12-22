@@ -23,6 +23,7 @@ class Arch:
     mmproj_only = False
     projector_type = ""
     verbatim_gguf = False
+    flatten_dense = False
     # the model's sampling defaults, for a GGUF that does not carry them (llama.cpp's general.sampling.* keys)
     sampling_kv: dict = {}
 
@@ -60,5 +61,5 @@ def register(arch: Arch, *names: str) -> None:
 
 def for_architecture(name) -> Arch:
     """The rules for `general.architecture`; an architecture without its own entry is converted as Flash-Next."""
-    from . import deepseek41, qwen35moe, qwen4exp  # noqa: F401  (register themselves)
+    from . import deepseek41, hy4flash, qwen35moe, qwen4exp  # noqa: F401  (register themselves)
     return REGISTRY.get(name) or REGISTRY["qwen4exp"]

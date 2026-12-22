@@ -61,7 +61,8 @@ JOYAI_PATTERNS = [
     r"[!\"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+"
     r"| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
 ]
-PRE_PATTERNS: dict[str, list[str]] = {"mistral5": [MISTRAL5_PATTERN], "joyai-llm": JOYAI_PATTERNS}
+PRE_PATTERNS: dict[str, list[str]] = {"mistral5": [MISTRAL5_PATTERN], "joyai-llm": JOYAI_PATTERNS,
+                                      "hy_v4": JOYAI_PATTERNS}
 
 
 class Tokenizer:
