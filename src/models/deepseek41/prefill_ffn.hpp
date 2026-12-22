@@ -11,9 +11,6 @@ namespace basalt::models::deepseek41 {
 class DsModel;
 class LayerOps;
 
-/// h[r][k] = silu(min(gate, limit)) * clamp(up, -limit, limit) over gu[r][2 n_ff] (gate rows, then up rows).
-void swiglu_split_clamped(const float* gu, float* h, int64_t rows, int n_ff, float limit, void* stream);
-
 /// out[t][i] = sum_k w[t][k] * rows[map[t][k]][i], summed in k order.
 void weighted_sum_tokens(const float* rows, const int32_t* map, const float* w, int n_tokens, int n_rows, int n, float* out,
                          void* stream);

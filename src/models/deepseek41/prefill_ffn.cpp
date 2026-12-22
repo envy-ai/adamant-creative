@@ -15,6 +15,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
+#include "basalt/prefill/swiglu.hpp"
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/layer_ops.hpp"
 #include "models/deepseek41/ops.hpp"
@@ -255,7 +256,7 @@ public:
             p.dst = gu_;
             p.ld_dst = p.w_rows;
             ctx_.run(p, stream);
-            swiglu_split_clamped(gu_, h_, rows, g_.n_ff_exp, g_.clamp_exp[(size_t) il], stream);
+            prefill::swiglu_split_clamped(gu_, h_, rows, g_.n_ff_exp, g_.clamp_exp[(size_t) il], stream);
             mmq::quantize(h_, nullptr, xq2_, el.d_type, g_.n_ff_exp, g_.n_ff_exp, rows, stream);
             mmq::Product d;
             d.w = B.blobs + L.down_off;
@@ -342,7 +343,7 @@ private:
         const int n_ff = g_.n_ff_exp;
         const float limit = g_.clamp_exp[(size_t) il];
         sl.act = [n_ff, limit](const float* gu, float* h, const prefill::PeerShare::Launch& l, void* stream) {
-            swiglu_split_clamped(gu, h, l.rows, n_ff, limit, stream);
+            prefill::swiglu_split_clamped(gu, h, l.rows, n_ff, limit, stream);
         };
         return sl;
     }
@@ -775,7 +776,7 @@ private:
                     p.dst = gu_;
                     p.ld_dst = p.w_rows;
                     ctx_.run(p, st);
-                    swiglu_split_clamped(gu_, h_, rows, g_.n_ff_exp, g_.clamp_exp[(size_t) il], st);
+                    prefill::swiglu_split_clamped(gu_, h_, rows, g_.n_ff_exp, g_.clamp_exp[(size_t) il], st);
                     mmq::quantize(h_, nullptr, xq2_, el.d_type, g_.n_ff_exp, g_.n_ff_exp, rows, st);
                     mmq::Product d;
                     d.w = blobs + L.down_off;
