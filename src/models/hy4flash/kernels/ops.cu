@@ -8,6 +8,17 @@
 
 namespace basalt::models::hy4flash {
 namespace {
+__global__ void prefetch_lines(const uint8_t* weights,size_t bytes) {
+    for (size_t at=128*(blockIdx.x*blockDim.x+threadIdx.x);at<bytes;at+=128*blockDim.x*gridDim.x)
+        asm volatile("prefetch.global.L2 [%0];" :: "l"(weights+at) : "memory");
+}
+}
+
+void prefetch_q(const void* weights,size_t bytes,void* stream) {
+    prefetch_lines<<<32,128,0,(cudaStream_t)stream>>>((const uint8_t*)weights,bytes);
+}
+
+namespace {
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll

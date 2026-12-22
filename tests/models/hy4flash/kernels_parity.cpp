@@ -255,13 +255,35 @@ void test_hc_pre_fusion() {
     }
 }
 
+void test_prefetch() {
+    constexpr size_t bytes = 3072 * 1024 / 32 * 34;
+    const auto source = randn(bytes / sizeof(float));
+    auto* weights = dev(source);
+    cudaEvent_t start, end;
+    cudaEventCreate(&start);
+    cudaEventCreate(&end);
+    prefetch_q(weights, bytes, nullptr);
+    cudaEventRecord(start);
+    for (int i=0; i<100; ++i) prefetch_q(weights, bytes, nullptr);
+    cudaEventRecord(end);
+    const bool completed = cudaEventSynchronize(end) == cudaSuccess;
+    float ms = 0;
+    cudaEventElapsedTime(&ms, start, end);
+    const bool ok = completed && host(weights, source.size()) == source;
+    std::printf("Q8_0 L2 prefetch %zu bytes %.3f us %s\n", bytes, ms * 10, ok ? "unchanged" : "FAIL");
+    failures += !ok;
+    cudaEventDestroy(start);
+    cudaEventDestroy(end);
+    cudaFree(weights);
+}
+
 int main() {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) return 77;
     test_engram(); test_projection(); test_hc(); test_remove_directions(); test_hot_paths(); test_hc_pre_fusion();
     test_mla(); test_mla_prompt_batch(); test_fp8(); test_query(); test_mla_long(); test_fp8_chunk();
     test_indexer(); test_select_long();
-    bench_mla(); bench_indexer_batch();
+    test_prefetch(); bench_mla(); bench_indexer_batch();
     std::printf(failures ? "FAILED\n" : "all ok\n");
     return failures ? 1 : 0;
 }

@@ -9,6 +9,7 @@
 #include <cstdint>
 
 namespace basalt::models::hy4flash {
+void prefetch_q(const void* weights, size_t bytes, void* stream);
 
 // ---- attention ----------------------------------------------------------------------------------------------------
 
