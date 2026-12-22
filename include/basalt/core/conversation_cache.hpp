@@ -116,6 +116,17 @@ struct ConversationImageKey {
     bool operator==(const ConversationImageKey&) const = default;
 };
 
+/// The last prompt token supplies the next logits. Equal pad IDs alone do not identify a picture.
+inline int64_t conversation_live_prefix(const std::vector<int32_t>& live, const std::vector<ConversationImageKey>& live_imgs,
+                                        const std::vector<int32_t>& prompt, const std::vector<ConversationImageKey>& prompt_imgs) {
+    if (prompt.empty()) return 0;
+    size_t end = std::min(live.size(), prompt.size() - 1);
+    const auto [old_image, new_image] = std::mismatch(live_imgs.begin(), live_imgs.end(), prompt_imgs.begin(), prompt_imgs.end());
+    if (old_image != live_imgs.end()) end = std::min(end, (size_t) old_image->start);
+    if (new_image != prompt_imgs.end()) end = std::min(end, (size_t) new_image->start);
+    return std::mismatch(live.begin(), live.begin() + end, prompt.begin()).first - live.begin();
+}
+
 struct ConversationCheckpoint {
     /// What took the checkpoint: the end of a prompt, a fixed stride inside a long one, or the end of the system prompt.
     enum Source : uint8_t { kTurnEnd = 0, kPeriodic = 1, kRoot = 2 };

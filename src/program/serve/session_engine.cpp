@@ -244,7 +244,9 @@ public:
         int64_t deepest = 0;
         for (const ConvCheckpoint& c : checks) deepest = std::max<int64_t>(deepest, (int64_t) c.ids.size());
         const bool disk_wants = disk.enabled() && !(kept > 0 && kept >= deepest) && !disk_has(live, live_imgs, checks, cvec_cached);
-        bool to_disk = !conversations->enabled() || kept > 0;
+        // A shared prefix can end before the turn that is about to be overwritten.
+        const bool keep_in_place = kept > 0 && (!session().can_rewind_live() || kept >= deepest);
+        bool to_disk = !conversations->enabled() || keep_in_place;
         if (to_disk && !disk_wants) return true;
         const int64_t positions = (int64_t) live.size();
         const size_t estimate = session().running_bytes() + session().cells_bytes(positions);
@@ -500,6 +502,7 @@ private:
         return Flow::proceed;
     }
     bool turn_checkpoint_at_last_token() const override { return true; }
+    bool can_rewind_live() const override { return rt_.session().can_rewind_live(); }
     DoneCounts done_counts() override {
         const basalt::model::ModelSession::ExpertCounts c = rt_.session().expert_counts();
         DoneCounts dc;

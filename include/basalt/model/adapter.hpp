@@ -159,6 +159,8 @@ public:
     virtual Result set_vram_reserve(int64_t mib, int64_t& expert_slots) { (void) mib; (void) expert_slots; return {Status::NotImplemented, "this model cannot give VRAM back"}; }
     /// The running state at position `pos`: what cannot be rewound. Positional state stays valid below it.
     virtual size_t running_bytes() const { return 0; }
+    /// A shorter prefix can be resumed by writing the next row at its position, without a running-state checkpoint.
+    virtual bool can_rewind_live() const { return false; }
     virtual Result save_running(uint8_t* host, int64_t pos) { (void) host; (void) pos; return {Status::NotImplemented, "this model keeps no checkpoint"}; }
     virtual Result restore_running(const uint8_t* host, int64_t pos) { (void) host; (void) pos; return {Status::NotImplemented, "this model keeps no checkpoint"}; }
     /// The positional state below `positions`, one entry per layer that holds any, in the store's K/V form: a layer's

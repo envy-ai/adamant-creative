@@ -107,8 +107,17 @@ Flow Request::restore() {
     }
     resume = 0;
     from_live = false;
+    int64_t live_cut = 0;
     if (runtime_.o.prompt_cache > 0 && want_cvec == runtime_.cvec_cached) {
-        if (runtime_.live_ok && starts_with(runtime_.live, runtime_.live_imgs)) { resume = (int64_t) runtime_.live.size(); from_live = true; }
+        if (runtime_.live_ok && can_rewind_live()) {
+            resume = basalt::core::conversation_live_prefix(runtime_.live, runtime_.live_imgs, ids32, runtime_.req_imgs);
+            from_live = resume > 0 && resume == (int64_t) runtime_.live.size();
+            // A divergent suffix still has to go through outgoing-branch parking before we overwrite its cells.
+            if (!from_live) live_cut = resume;
+        } else if (runtime_.live_ok && starts_with(runtime_.live, runtime_.live_imgs)) {
+            resume = (int64_t) runtime_.live.size();
+            from_live = true;
+        }
         for (const ConvCheckpoint& c : runtime_.checks)
             if ((int64_t) c.ids.size() > resume && starts_with(c.ids, c.imgs)) {
                 resume = (int64_t) c.ids.size();
@@ -347,7 +356,7 @@ Flow Request::restore() {
     if (resume == 0) {
         if (!session_reset()) return Flow::error;
         runtime_.checks.clear();
-    } else if (!from_live) {
+    } else if (!from_live && resume != live_cut) {
         ConvCheckpoint* c = nullptr;
         for (ConvCheckpoint& k : runtime_.checks) if ((int64_t) k.ids.size() == resume) c = &k;
         if (c != nullptr) c->used = ++runtime_.check_clock;   // mounting through it is the use LRU counts
