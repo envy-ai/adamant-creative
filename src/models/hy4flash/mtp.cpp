@@ -1,7 +1,9 @@
 #include "models/hy4flash/mtp.hpp"
 #include "models/hy4flash/model.hpp"
 
+#include "basalt/core/diag.hpp"
 #include "basalt/core/direct_upload.hpp"
+#include "basalt/core/expert_source.hpp"
 #include "basalt/core/weights.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/elementwise.hpp"
@@ -11,11 +13,14 @@
 #include "basalt/kernels/router.hpp"
 #include "basalt/kernels/row_norm.hpp"
 #include "basalt/kernels/sampler.hpp"
+#include "basalt/log.hpp"
 #include "basalt/models/hy4flash/kernels.hpp"
+#include "basalt/platform/memory.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <set>
 #include <sstream>
@@ -39,7 +44,9 @@ struct Mtp::Impl {
         : m(model), g(model.geo()), st(stream), max_drafts(drafts),
           prefix("blk." + std::to_string(g.n_layers) + ".") {}
     ~Impl() {
+        if (host_experts) cudaStreamSynchronize(st);
         for (auto* p : alloc) cudaFree(p);
+        if (host_experts) cudaFreeHost(host_experts);
     }
 
     Hy4Model& m;
@@ -68,6 +75,12 @@ struct Mtp::Impl {
     std::vector<float> host_emb;
     std::vector<int32_t> host_ids;
     std::vector<unsigned long long> host_ptr;
+    uint8_t* host_experts = nullptr;
+    size_t host_expert_bytes = 0;
+    std::vector<int> expert_slots, slot_experts;
+    std::vector<uint64_t> slot_seen;
+    std::vector<uint8_t> routed;
+    uint64_t expert_hits = 0, expert_loads = 0, expert_clock = 0;
 
     template<class T> T* take(size_t n) {
         void* p = nullptr;
@@ -127,9 +140,85 @@ struct Mtp::Impl {
         experts_layout=bk::native_expert_layout(gu_type,down_type,g.n_latent,g.n_ff_exp,clamp,up_type);
         require(bytes==experts_layout.bytes && bytes && offset<=range.bytes && bytes<=(range.bytes-offset)/g.n_expert,
                 "expert layout exceeds section");
+        require(bytes<=std::numeric_limits<size_t>::max()/(size_t)g.n_expert,"expert byte count too large");
         const size_t total=(size_t)bytes*g.n_expert;
-        experts=take<uint8_t>(total);
-        if (!uploader.upload(range.path,range.offset+offset,total,experts,err)) throw std::runtime_error(err);
+        const double setting=core::exp_flag("hy4_mtp_slots",g.n_expert);
+        require(std::isfinite(setting) && setting>=0 && setting<=g.n_expert && setting==std::floor(setting),
+                "hy4_mtp_slots must be an integer from 0 to "+std::to_string(g.n_expert));
+        const int requested=(int)setting;
+        if (requested==g.n_expert) {
+            experts=take<uint8_t>(total);
+            if (!uploader.upload(range.path,range.offset+offset,total,experts,err)) throw std::runtime_error(err);
+            return;
+        }
+
+        // Keep each expert available for DMA; the working slots hold every route of a draft at once.
+        core::detail::HostMemory mem;
+        const uint64_t reserve=std::max<uint64_t>(8ull<<30,platform::ram_reserve());
+        require(core::detail::host_available_memory(mem),"cannot size host expert copy");
+        require(total<=core::ram_tier_room(mem.available,reserve,true),"insufficient RAM for pinned prediction experts");
+        require(!m.flags().resident_budget || total<=m.flags().resident_budget,
+                "pinned prediction experts exceed --resident-budget-gib");
+        check(cudaHostAlloc(reinterpret_cast<void**>(&host_experts),total,cudaHostAllocDefault));
+        host_expert_bytes=total;
+        for (size_t at=0;at<total;) {
+            const size_t count=std::min(total-at,core::DirectUploader::kChunk);
+            const auto* src=uploader.staged(range.path,range.offset+offset+at,count,err);
+            if (!src) throw std::runtime_error(err);
+            std::memcpy(host_experts+at,src,count);
+            at+=count;
+        }
+        const int slots=std::max(requested,g.n_used);
+        const size_t device_bytes=(size_t)bytes*slots;
+        experts=take<uint8_t>(device_bytes);
+        expert_slots.assign(g.n_expert,-1);
+        slot_experts.assign(slots,-1);
+        slot_seen.assign(slots,0);
+        routed.resize(g.n_expert);
+        log::info("basalt hy4flash","MTP expert slots %d (requested %d), device %llu bytes, pinned RAM %llu bytes",
+                  slots,requested,(unsigned long long)device_bytes,(unsigned long long)host_expert_bytes);
+    }
+
+    void expert_pointers() {
+        for (int e:host_ids) require(e>=0 && e<g.n_expert,"invalid route");
+        if (!host_experts) {
+            for (size_t j=0;j<host_ids.size();++j)
+                host_ptr[j]=(unsigned long long)(experts+(size_t)host_ids[j]*experts_layout.bytes);
+            return;
+        }
+
+        // Protect all experts selected for the current grouped kernel, including later hits.
+        std::fill(routed.begin(),routed.end(),0);
+        for (int e:host_ids) routed[e]=1;
+        const size_t bytes=experts_layout.bytes;
+        for (size_t j=0;j<host_ids.size();++j) {
+            const int e=host_ids[j];
+            int slot=expert_slots[e];
+            if (slot>=0) {
+                ++expert_hits;
+            } else {
+                for (int i=0;i<(int)slot_experts.size();++i) {
+                    const int old=slot_experts[i];
+                    if (old<0) { slot=i; break; }
+                    if (!routed[old] && (slot<0 || slot_seen[i]<slot_seen[slot])) slot=i;
+                }
+                require(slot>=0,"no prediction expert working slot");
+                const int old=slot_experts[slot];
+                // Transfer and consumption share the session stream; a slot cannot be overwritten while in use.
+                copy(experts+(size_t)slot*bytes,host_experts+(size_t)e*bytes,bytes,cudaMemcpyHostToDevice);
+                if (old>=0) expert_slots[old]=-1;
+                slot_experts[slot]=e;
+                expert_slots[e]=slot;
+                ++expert_loads;
+            }
+            slot_seen[slot]=++expert_clock;
+            host_ptr[j]=(unsigned long long)(experts+(size_t)slot*bytes);
+        }
+    }
+
+    void invalidate_experts() {
+        std::fill(expert_slots.begin(),expert_slots.end(),-1);
+        std::fill(slot_experts.begin(),slot_experts.end(),-1);
     }
     void init() {
         const auto& pack=m.pack();
@@ -302,10 +391,7 @@ struct Mtp::Impl {
         gemm("ffn_routed_down.weight",xn,lat,E,L);
         copy(host_ids.data(),route_ids,(size_t)K*sizeof(int32_t),cudaMemcpyDeviceToHost);
         sync();
-        for (int j=0;j<K;++j) {
-            require(host_ids[j]>=0 && host_ids[j]<g.n_expert,"invalid route");
-            host_ptr[j]=(unsigned long long)(experts+(size_t)host_ids[j]*experts_layout.bytes);
-        }
+        expert_pointers();
         copy(group_ptr,host_ptr.data(),(size_t)K*sizeof(unsigned long long),cudaMemcpyHostToDevice);
         bk::native_quantize_q8_1(lat,q8,L,1,st);
         bk::native_expert_grouped(experts_layout,group_ptr,group_starts,group_count,entry_dst,entry_tok,
@@ -352,6 +438,15 @@ Mtp::Mtp(Hy4Model& model,cudaStream_t stream,int max_drafts)
     impl_->init();
 }
 Mtp::~Mtp() = default;
+uint64_t Mtp::host_expert_bytes() const { return impl_->host_expert_bytes; }
+std::string Mtp::info_words() const {
+    const auto& d=*impl_;
+    if (!d.host_experts) return {};
+    return "hy4_mtp_slots="+std::to_string(d.slot_experts.size())+" hy4_mtp_hits="+std::to_string(d.expert_hits)+
+           " hy4_mtp_loads="+std::to_string(d.expert_loads)+
+           " hy4_mtp_bytes="+std::to_string(d.expert_loads*d.experts_layout.bytes);
+}
+
 void Mtp::reset() {
     impl_->base=impl_->end=-1;
 }
@@ -381,18 +476,23 @@ void Mtp::propose(const float* hidden,int32_t anchor,int64_t pos,int32_t* ids,fl
     max_n=std::min({max_n,d.max_drafts,(int)(d.context-pos-1)});
     if (max_n<=0) return;
     d.position(pos);
-    for (int i=0;i<max_n;++i) {
-        const int at=(int)(pos+i-d.base);
-        d.inputs(hidden,&anchor,at,1,false);
-        d.attend(at);
-        d.ffn();
-        float p=0.f;
-        anchor=d.predict(choose,i,p);
-        ids[n]=anchor;
-        if (confidence) confidence[n]=p;
-        ++n;
-        if (i==0) d.end=pos+1;
-        hidden=d.draft_hidden;
+    try {
+        for (int i=0;i<max_n;++i) {
+            const int at=(int)(pos+i-d.base);
+            d.inputs(hidden,&anchor,at,1,false);
+            d.attend(at);
+            d.ffn();
+            float p=0.f;
+            anchor=d.predict(choose,i,p);
+            ids[n]=anchor;
+            if (confidence) confidence[n]=p;
+            ++n;
+            if (i==0) d.end=pos+1;
+            hidden=d.draft_hidden;
+        }
+    } catch (...) {
+        d.invalidate_experts();
+        throw;
     }
 }
 

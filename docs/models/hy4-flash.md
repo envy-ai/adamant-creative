@@ -73,16 +73,36 @@ See the [comparison plan](../benchmarks/hy4-prefill.md) and [precision notes](..
 
 ## Generation speed
 
-The CPU starts work on misses while the GPU processes resident experts. Three optional controls
-change placement or verification. Measure them separately on your prompts.
+The CPU processes misses while the GPU runs resident experts. These options keep every route
+and the original packed weights.
 
-- `--expert-retention` tracks recent routes and exchanges hot pinned RAM experts for less used
-  GPU experts of the same layer. The RAM budget stays fixed.
-- `--expert-prefetch` sends up to two extra pinned misses per layer over PCIe when the measured
-  CPU wait warrants it. Both options keep every selected expert. Explicit seeds and multi-row
-  verification disable exchanges and extra staging for those rows.
+- `--expert-retention` tracks recent prompt and decode routes. It exchanges hot pinned RAM experts
+  for less used GPU experts of the same layer when the estimated savings cover the wait. Placement
+  persists across requests in one process. Verification teaches it only the committed anchor.
+- `--expert-prefetch` stages up to two pinned misses per layer on single-row decode. It uses measured
+  PCIe copy time and CPU wait. Both options apply to seeded requests when explicitly enabled.
+  For fixed placement use `--exp hy4_fixed=1` from startup with a ranked pack.
 - `--spec 2` uses the embedded prediction block to propose one token. Windows of 2–8 include
-  the anchor. `0` and `1` use ordinary generation. Extra GPU memory for prediction reduces automatic
-  expert capacity. For reproducibility, use the same explicit `--expert-cache` on both runs, start
-  with identical placement, and specify a seed. See [verification](../precision/hy4-flash.md)
-  and the [measurements](../benchmarks/hy4-decode.md).
+  the anchor. `0` and `1` use ordinary generation. To trade draft residency for trunk slots,
+  `--exp hy4_mtp_slots=128` keeps a complete pinned draft copy and stages missing experts on demand.
+  The range is 0–512. Zero uses 16 reusable working slots. The default keeps all 512 on the GPU.
+  The pinned copy counts toward `--resident-budget-gib`.
+- `--exp hy4_cpu=1` enables AVX2 gate/up and multi-row down optimizations on compatible CPUs.
+  Add `hy4_profile=1` to the comma-separated experiment list for cumulative timing and transfer counters.
+
+### Long context
+
+For the text-only Q3_K pack, start with automatic expert sizing and budget for pinned RAM.
+This example uses one GPU context. Use the path to your own pack.
+
+```sh
+basalt serve --model Hy4-flash-Uncensored-Q3_K.basalt --gpu 0 --spec 0 --vision off \
+  --max-context 131072 --kv fp16 --vram-reserve-mib 2048 --ram-reserve-mib 10240 \
+  --conversation-cache-mib 8192 --expert-retention \
+  --exp hy4_compact=1,hy4_cpu=1,hy4_graph=1,hy4_l2=1
+```
+
+`hy4_compact=1` uses 5.72 GiB of pinned history at this length, separate from the conversation
+cache. Indexed attention accepts `--kv fp8` to save more VRAM with reduced precision. The other
+choices are `fp16` and `f32`. Compare fixed slot counts and matching prompt chunks to isolate changes
+in [precision](../precision/hy4-flash.md). See the [measurements](../benchmarks/hy4-decode.md).

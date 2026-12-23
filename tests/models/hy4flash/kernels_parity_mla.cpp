@@ -62,8 +62,59 @@ std::vector<double> ref_attend(const std::vector<float>& qcur, const std::vector
 
 namespace hy4flash_kernels_parity_detail {
 
+// The ring retains a full window throughout a prompt tile, even after wrapping.
+void test_mla_rolling() {
+    constexpr int window = 512, tile = 128, ring = window + tile, pos0 = 2 * ring, cap = pos0 + tile;
+    MlaArgs a;
+    a.heads = 64;
+    const int W = a.rank + a.rope;
+    const size_t nout = (size_t) tile * a.heads * a.rank;
+    auto q = randn((size_t) tile * a.heads * W, 0.3f);
+    auto sinks = randn(a.heads);
+    auto full = randn((size_t) cap * W, 0.3f);
+    std::vector<float> compact((size_t) ring * W);
+    for (int p = 0; p < cap; ++p)
+        std::copy_n(full.data() + (size_t) p * W, W, compact.data() + (size_t) (p % ring) * W);
+    std::vector<uint16_t> full16(full.size()), compact16(compact.size());
+    for (size_t i = 0; i < full.size(); ++i) full16[i] = to_f16(full[i]);
+    for (size_t i = 0; i < compact.size(); ++i) compact16[i] = to_f16(compact[i]);
+    std::vector<int32_t> first(tile), count(tile, window);
+    for (int t = 0; t < tile; ++t) first[t] = pos0 + t + 1 - window;
+    float *dq = dev(q), *ds = dev(sinks), *dfull = dev(full), *dring = dev(compact);
+    uint16_t *dfull16 = dev(full16), *dring16 = dev(compact16);
+    int32_t *dfirst = dev(first), *dcount = dev(count);
+    float *contiguous = devf(nout), *rolling = devf(nout), *one_full = devf(nout), *one_ring = devf(nout);
+    void* work = nullptr;
+    cudaMalloc(&work, mla_attend_work_bytes(a.heads, window, tile));
+    cudaMemset(work, 0, mla_attend_work_bytes(a.heads, window, tile));
+    RowSpans rs; rs.firsts = dfirst; rs.counts = dcount;
+    for (int fp16 = 0; fp16 < 2; ++fp16) {
+        auto launch = [&](const float* query, const RowSpans& spans, int n, bool use_ring, float* out) {
+            if (fp16) mla_attend(query, use_ring ? dring16 : dfull16, spans, n, ds, a, use_ring ? ring : 0, window, work, out, nullptr);
+            else mla_attend(query, use_ring ? dring : dfull, spans, n, ds, a, use_ring ? ring : 0, window, work, out, nullptr);
+        };
+        launch(dq, rs, tile, false, contiguous);
+        launch(dq, rs, tile, true, rolling);
+        for (int t = 0; t < tile; ++t) {
+            RowSpans one = rs; one.firsts += t; one.counts += t;
+            const size_t qi = (size_t) t * a.heads * W, oi = (size_t) t * a.heads * a.rank;
+            launch(dq + qi, one, 1, false, one_full + oi);
+            launch(dq + qi, one, 1, true, one_ring + oi);
+        }
+        auto base = host(contiguous, nout), got = host(rolling, nout);
+        auto base_one = host(one_full, nout), got_one = host(one_ring, nout);
+        report(fp16 ? "rolling fp16 batch vs contiguous" : "rolling fp32 batch vs contiguous", got,
+               std::vector<double>(base.begin(), base.end()), fp16 ? 1e-3 : 1e-5);
+        report(fp16 ? "rolling fp16 rows vs contiguous" : "rolling fp32 rows vs contiguous", got_one,
+               std::vector<double>(base_one.begin(), base_one.end()), 1e-5);
+    }
+    cudaFree(dq); cudaFree(ds); cudaFree(dfull); cudaFree(dring); cudaFree(dfull16); cudaFree(dring16);
+    cudaFree(dfirst); cudaFree(dcount); cudaFree(contiguous); cudaFree(rolling); cudaFree(one_full); cudaFree(one_ring); cudaFree(work);
+}
+
 // Full prompt-sized batch against individual rows and a CPU reference.
 void test_mla_prompt_batch() {
+    test_mla_rolling();
     constexpr int T = 128, N = 192, stride = N;
     MlaArgs a;
     for (int heads : {32, 64}) {

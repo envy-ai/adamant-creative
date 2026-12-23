@@ -9,6 +9,18 @@
 namespace basalt::models::hy4flash {
 namespace bk = basalt::kernels;
 
+void Session::move_window(const Cell& c,int pos,int rows,bool restore) {
+    while (rows>0) {
+        const int slot=pos%c.ring;
+        const int count=std::min(rows,c.ring-slot);
+        auto* device=c.latent+slot*c.row_bytes;
+        auto* host=c.archive+pos*c.row_bytes;
+        if (restore) mx(device,host,count*c.row_bytes,cudaMemcpyHostToDevice);
+        else mx(host,device,count*c.row_bytes,cudaMemcpyDeviceToHost);
+        pos+=count; rows-=count;
+    }
+}
+
 int Session::attention_meta(int l,int R,int pos) {
     const bool swa=g_.swa[l];
     std::array<int32_t, AttentionRows*6> meta{};
@@ -48,9 +60,10 @@ void Session::attention(int l,int R,int pos,const float* xn_,float* att_,bool st
     const auto& kb=m_.tensor(l,"attn_k_b.weight");
     if (kb.type!=8) throw std::runtime_error("k_b must be Q8_0");
     const float* kvnorm=f(l,"attn_kv_a_norm.weight");
-    if (fp8) mla_query(kb.ptr,q_,kv_,kvnorm,a,meta_+2*AttentionRows,R,0,qc_,c.latent,st_);
-    else if (m_.fp32()) mla_query(kb.ptr,q_,kv_,kvnorm,a,meta_+2*AttentionRows,R,0,qc_,(float*)c.latent,st_);
-    else mla_query(kb.ptr,q_,kv_,kvnorm,a,meta_+2*AttentionRows,R,0,qc_,(uint16_t*)c.latent,st_);
+    if (fp8) mla_query(kb.ptr,q_,kv_,kvnorm,a,meta_+2*AttentionRows,R,c.ring,qc_,c.latent,st_);
+    else if (m_.fp32()) mla_query(kb.ptr,q_,kv_,kvnorm,a,meta_+2*AttentionRows,R,c.ring,qc_,(float*)c.latent,st_);
+    else mla_query(kb.ptr,q_,kv_,kvnorm,a,meta_+2*AttentionRows,R,c.ring,qc_,(uint16_t*)c.latent,st_);
+    if (c.ring && !staged) move_window(c,pos,R,false);
     if (!swa) {
         const int D=g_.idx_dim, N=g_.idx_heads, ring=((int)m_.context()+P-1)/P*P;
         IndexerArgs ia; ia.heads=N; ia.dim=D; ia.pool=P; ia.rope_base=g_.rope_base; ia.eps=g_.rms_eps;
@@ -59,11 +72,11 @@ void Session::attention(int l,int R,int pos,const float* xn_,float* att_,bool st
         bk::rms_norm_rows(ik_,f(l,"indexer.k_norm.weight"),R,D,g_.rms_eps,ikn_,st_);
         gemm(l,"indexer_compressor_value.weight",ikn_,iv_,D,D,R);
         gemm(l,"indexer_compressor_gate.weight",ikn_,ig_,D,D,R);
-        mx(c.iv+(size_t)pos*D,iv_,(size_t)R*D*4,cudaMemcpyDeviceToDevice);
-        mx(c.ig+(size_t)pos*D,ig_,(size_t)R*D*4,cudaMemcpyDeviceToDevice);
+        mx(c.iv+(size_t)pos*D,iv_,(size_t)R*D*4,host_cells_?cudaMemcpyDeviceToHost:cudaMemcpyDeviceToDevice);
+        mx(c.ig+(size_t)pos*D,ig_,(size_t)R*D*4,host_cells_?cudaMemcpyDeviceToHost:cudaMemcpyDeviceToDevice);
         // A group is complete when its last row is among the new rows.
         const int g0=pos/P, g1=(pos+R)/P;
-        if (g1>g0) idx_pool(c.iv,c.ig,f(l,"indexer_compressor_ape.weight"),f(l,"indexer_compressor_norm.weight"),
+        if (g1>g0) idx_pool(c.mapped_iv?c.mapped_iv:c.iv,c.mapped_ig?c.mapped_ig:c.ig,f(l,"indexer_compressor_ape.weight"),f(l,"indexer_compressor_norm.weight"),
                             ia,ring,g0*P,g1-g0,c.pool,st_);
         if (selected0<R) {
             gemm(l,"indexer.attn_q_b.weight",qan_,iq_,Q,N*D,R);
@@ -93,9 +106,9 @@ void Session::attention(int l,int R,int pos,const float* xn_,float* att_,bool st
         const float* q=qc_+(size_t)first*H*W;
         float* o=olat_+(size_t)first*H*K;
         const int max_cells=swa?g_.window:selected_stride_;
-        if (fp8) mla_attend(q,c.latent,rs,n,sinks,a,0,max_cells,attwork_,o,st_);
-        else if (m_.fp32()) mla_attend(q,(const float*)c.latent,rs,n,sinks,a,0,max_cells,attwork_,o,st_);
-        else mla_attend(q,(const uint16_t*)c.latent,rs,n,sinks,a,0,max_cells,attwork_,o,st_);
+        if (fp8) mla_attend(q,c.latent,rs,n,sinks,a,c.ring,max_cells,attwork_,o,st_);
+        else if (m_.fp32()) mla_attend(q,(const float*)c.latent,rs,n,sinks,a,c.ring,max_cells,attwork_,o,st_);
+        else mla_attend(q,(const uint16_t*)c.latent,rs,n,sinks,a,c.ring,max_cells,attwork_,o,st_);
     };
     attend(0,selected0,false);
     attend(selected0,R-selected0,true);

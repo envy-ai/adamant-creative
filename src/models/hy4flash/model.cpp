@@ -209,7 +209,7 @@ void Hy4Model::advise(int layer, int e) const {
     const auto& x = pack_.experts[layer];
     map_.prefetch(pack_.experts_range.offset + x.offset + (uint64_t)e*x.blob_bytes, x.blob_bytes);
 }
-bool Hy4Model::prepare_experts(std::string& err) {
+bool Hy4Model::prepare_experts(std::string& err, uint64_t draft_bytes) {
     const Geometry& g = geo();
     size_t free = 0, total = 0, stride = 0;
     if (cudaMemGetInfo(&free,&total) != cudaSuccess) { err = "cannot size expert cache"; return false; }
@@ -267,9 +267,9 @@ bool Hy4Model::prepare_experts(std::string& err) {
             log::info("basalt hy4flash","%zu expert slots, %llu bytes", sizes.size(), (unsigned long long)upload_bytes);
         }
     }
-    return prepare_ram(rank,err);
+    return prepare_ram(rank,err,draft_bytes);
 }
-bool Hy4Model::prepare_ram(const std::vector<std::pair<int32_t,int32_t>>& ranked,std::string& err) {
+bool Hy4Model::prepare_ram(const std::vector<std::pair<int32_t,int32_t>>& ranked, std::string& err, uint64_t draft_bytes) {
     const auto& g=geo();
     core::detail::HostMemory mem;
     if (!core::detail::host_available_memory(mem)) { err="cannot size RAM experts"; return false; }
@@ -285,7 +285,14 @@ bool Hy4Model::prepare_ram(const std::vector<std::pair<int32_t,int32_t>>& ranked
     }
     const uint64_t reserve=std::max<uint64_t>(8ull<<30,platform::ram_reserve());
     uint64_t budget=core::ram_tier_room(mem.available,reserve+core::file_cache_keep(mem.available,reserve,false,wanted,{largest,0}),false);
-    if (flags_.resident_budget) budget=std::min(budget,flags_.resident_budget);
+    if (flags_.resident_budget) {
+        if (draft_bytes>flags_.resident_budget) { err="draft experts exceed resident budget"; return false; }
+        budget=std::min(budget,flags_.resident_budget-draft_bytes);
+        if (budget<wanted) {
+            const auto floor=core::file_cache_floor(wanted-budget,wanted,{largest,0});
+            budget=std::min(budget,core::ram_tier_room(mem.available,reserve+floor,false));
+        }
+    }
     ram_offsets_.assign((size_t)g.n_layers*g.n_expert,UINT64_MAX);
     auto place=[&](int l,int e) {
         if (l<g.n_dense || l>=g.n_layers || e<0 || e>=g.n_expert || cache_.slot_of(l,e)>=0) return;
@@ -316,7 +323,8 @@ bool Hy4Model::prepare_ram(const std::vector<std::pair<int32_t,int32_t>>& ranked
         // Registration is optional. Never displace resident experts to pay for driver bookkeeping.
         if ((flags_.prefill_chunk_limit != 8 || flags_.expert_retention || flags_.expert_prefetch) &&
             core::detail::host_available_memory(mem) &&
-            mem.available > reserve + core::pin_tracking_bytes(ram_bytes_)) {
+            mem.available > reserve + core::file_cache_floor(wanted-ram_bytes_,wanted,{largest,0}) +
+                            core::pin_tracking_bytes(ram_bytes_)) {
             pin_=core::pin_ram(ram_,ram_bytes_,0,{},false);
             all_pinned_=wanted==ram_bytes_ && pin_.registered_bytes==ram_bytes_;
             if (!pin_.registered_bytes) log::warn("basalt hy4flash","expert staging via host buffer: %s",pin_.refused.c_str());

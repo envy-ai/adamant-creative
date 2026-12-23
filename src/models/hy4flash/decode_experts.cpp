@@ -17,7 +17,7 @@ namespace bk = kernels;
 using Clock = std::chrono::steady_clock;
 constexpr int kMaxRows = 8;
 constexpr int kStageCount = 2;
-constexpr int kHeatInterval = 16;
+constexpr int kHeatInterval = 8;
 constexpr int kPromptTail = 128;
 constexpr float kDecay = .98f;
 
@@ -48,8 +48,8 @@ struct DecodeExperts::Impl {
     Hy4Model& m;
     const Geometry& g;
     cudaStream_t stream, copy = nullptr;
-    cudaEvent_t copied = nullptr, consumed = nullptr, swapped = nullptr;
-    const bool adaptive, prefetch;
+    cudaEvent_t started = nullptr, copied = nullptr, consumed = nullptr, swapped = nullptr;
+    const bool frozen, adaptive, prefetch;
     size_t blob_stride = 0, act_stride = 0;
     uint8_t* staged = nullptr;
     Pinned<uint8_t> victim;
@@ -63,6 +63,8 @@ struct DecodeExperts::Impl {
     std::vector<float> heat;
     std::vector<int> age;
     std::vector<double> cpu_cost, cpu_tail;
+    double copy_ms=0, bytes_per_ms=0, exchange_ms=0;
+    size_t previous_bytes=0;
     struct Exchange {
         int layer = -1, old_expert = -1, promoted = -1;
         bool save_old = false;
@@ -73,7 +75,8 @@ struct DecodeExperts::Impl {
 
     Impl(Hy4Model& model, cudaStream_t st)
         : m(model), g(model.geo()), stream(st),
-          adaptive(m.flags().expert_retention), prefetch(m.flags().expert_prefetch) {
+          frozen(m.flags().diag_tier_frozen || core::exp_flag("hy4_fixed")),
+          adaptive(!frozen && m.flags().expert_retention), prefetch(!frozen && m.flags().expert_prefetch) {
         const int cap = kMaxRows*g.n_used;
         try {
             ids.allocate(cap);
@@ -96,12 +99,15 @@ struct DecodeExperts::Impl {
             acts.resize(kMaxRows*act_stride);
             if (adaptive || prefetch) {
                 check(cudaStreamCreateWithFlags(&copy, cudaStreamNonBlocking));
-                check(cudaEventCreateWithFlags(&copied, cudaEventDisableTiming));
                 check(cudaEventCreateWithFlags(&consumed, cudaEventDisableTiming));
                 check(cudaEventCreateWithFlags(&swapped, cudaEventDisableTiming));
             }
             if (prefetch) {
+                check(cudaEventCreate(&started));
+                check(cudaEventCreate(&copied));
                 check(cudaMalloc(reinterpret_cast<void**>(&staged), kStageCount*blob_stride));
+            }
+            if (adaptive || prefetch) {
                 cpu_cost.assign(g.n_layers, 0.0);
                 cpu_tail.assign(g.n_layers, 0.0);
             }
@@ -109,6 +115,7 @@ struct DecodeExperts::Impl {
                 victim.allocate(blob_stride);
                 heat.assign((size_t)g.n_layers*g.n_expert, 0.f);
                 age.resize(g.n_layers);
+                for (int l=g.n_dense;l<g.n_layers;++l) age[l]=l%kHeatInterval;
                 for (int l=g.n_dense; l<g.n_layers; ++l)
                     for (int e=0; e<g.n_expert; ++e)
                         if (m.cache().slot_of(l,e)>=0) score(l,e)=1.5f;
@@ -126,6 +133,7 @@ struct DecodeExperts::Impl {
         if (staged) cudaFree(staged);
         if (swapped) cudaEventDestroy(swapped);
         if (consumed) cudaEventDestroy(consumed);
+        if (started) cudaEventDestroy(started);
         if (copied) cudaEventDestroy(copied);
         if (copy) cudaStreamDestroy(copy);
     }
@@ -183,7 +191,9 @@ struct DecodeExperts::Impl {
         }
         pending={};
         ++swap_count;
-        swap_wait_ms+=elapsed_ms(start);
+        const double wait=elapsed_ms(start);
+        swap_wait_ms+=wait;
+        exchange_ms=swap_count>1?.95*exchange_ms+.05*wait:wait;
     }
 
     void maybe_swap(int layer) {
@@ -192,15 +202,14 @@ struct DecodeExperts::Impl {
         age[layer]=0;
         auto& cache=m.cache();
         int promoted=-1, old=-1;
-        for (int e:order)
-            if (cache.slot_of(layer,e)<0 && m.pinned(layer,e) &&
-                (promoted<0 || score(layer,e)>score(layer,promoted))) promoted=e;
-        if (promoted<0) return;
         for (int e=0; e<g.n_expert; ++e) {
-            if (routes[e].count || cache.slot_of(layer,e)<0) continue;
-            if (old<0 || score(layer,e)<score(layer,old)) old=e;
+            if (cache.slot_of(layer,e)<0) {
+                if ((promoted<0 || score(layer,e)>score(layer,promoted)) && m.pinned(layer,e)) promoted=e;
+            } else if (!(routes[e].count && routes[e].token[0]==0) && (old<0 || score(layer,e)<score(layer,old))) old=e;
         }
-        if (old<0 || score(layer,promoted)<score(layer,old)*1.25f+2.f) return;
+        if (old<0 || promoted<0) return;
+        const float gain=score(layer,promoted)-1.25f*score(layer,old);
+        if (gain<2.f || (cpu_cost[layer]>0 && gain*cpu_cost[layer]<exchange_ms)) return;
         const size_t bytes=m.pack().experts[layer].blob_bytes;
         auto* slot=cache.device_slot(cache.slot_of(layer,old));
         const bool save_old=!m.resident(layer,old);
@@ -227,7 +236,7 @@ struct DecodeExperts::Impl {
             throw std::runtime_error("invalid Hy4 decode expert geometry");
         const int n=rows*g.n_used, L=g.n_latent, F=g.n_ff_exp;
         const size_t part_bytes=(size_t)n*L*sizeof(float);
-        const bool experiment=!stable && !m.flags().diag_tier_frozen && rows==1;
+        const bool experiment=!stable && !frozen;
         static const bool profile=core::exp_flag("hy4_profile")!=0;
         const bool timing=profile || adaptive || prefetch || m.flags().diag_tier_frozen;
         auto start=timing?Clock::now():Clock::time_point{};
@@ -237,7 +246,19 @@ struct DecodeExperts::Impl {
         if (timing) route_ms+=elapsed_ms(start);
         finish_pending();
         group(rows);
-        if (experiment && adaptive) observe(layer,ids.data,rows);
+        // Only the anchor is guaranteed to survive verification.
+        if (experiment && adaptive) observe(layer,ids.data,1);
+        // The route synchronization above also completed the previous stage's stream wait.
+        if (previous_bytes) {
+            float ms=0;
+            check(cudaEventElapsedTime(&ms,started,copied));
+            if (ms>0) {
+                copy_ms+=ms;
+                const double rate=previous_bytes/ms;
+                bytes_per_ms=bytes_per_ms?.9*bytes_per_ms+.1*rate:rate;
+            }
+            previous_bytes=0;
+        }
 
         const auto& fmt=m.format(layer);
         const auto& el=m.pack().experts[layer];
@@ -247,7 +268,7 @@ struct DecodeExperts::Impl {
         // experts, so stage only when enough other misses remain to cover the transfer.
         candidates.clear();
         int misses=0;
-        if (experiment && prefetch && gpu_ok) {
+        if (experiment && rows==1 && prefetch && gpu_ok) {
             for (int e:order) if (cache.slot_of(layer,e)<0) {
                 ++misses;
                 if (m.pinned(layer,e)) candidates.push_back(e);
@@ -255,10 +276,9 @@ struct DecodeExperts::Impl {
         }
         int stage_n=std::min({kStageCount,(int)candidates.size(),misses/4});
         if (stage_n && cpu_cost[layer]>0) {
-            const double transfer_ms=(double)el.blob_bytes/12e6;
-            if (cpu_cost[layer]*misses<transfer_ms*2*stage_n || cpu_tail[layer]<transfer_ms*.15)
-                stage_n=0;
-            else if (cpu_tail[layer]<transfer_ms) stage_n=std::min(stage_n,1);
+            const double transfer_ms=el.blob_bytes/(bytes_per_ms>0?bytes_per_ms:12e6);
+            const double slack=std::min(cpu_tail[layer],cpu_cost[layer]*misses*.75);
+            while (stage_n && transfer_ms*stage_n>slack) --stage_n;
         }
         jobs.clear();
         int ng=0, ne=0, ns=0;
@@ -307,10 +327,12 @@ struct DecodeExperts::Impl {
         if (!jobs.empty()) pool.start_split_multi_native(fmt,jobs.data(),(int)jobs.size());
         try {
             if (stage_n) {
+                check(cudaEventRecord(started,copy));
                 for (int j=0; j<stage_n; ++j)
                     check(cudaMemcpyAsync(staged+(size_t)j*blob_stride,m.expert(layer,candidates[j]),
                                           el.blob_bytes,cudaMemcpyHostToDevice,copy));
                 check(cudaEventRecord(copied,copy));
+                previous_bytes=stage_n*el.blob_bytes;
             }
             check(cudaMemsetAsync(parts,0,part_bytes,stream));
             if (stage_n) shared();
@@ -340,7 +362,7 @@ struct DecodeExperts::Impl {
                 const double joined=elapsed_ms(join_start);
                 cpu_ms+=took;
                 join_ms+=joined;
-                if (prefetch) {
+                if (experiment && rows==1 && (prefetch || adaptive)) {
                     const double per_expert=took/jobs.size();
                     auto& state=cpu_cost[layer];
                     auto& tail=cpu_tail[layer];
@@ -352,7 +374,7 @@ struct DecodeExperts::Impl {
         check(cudaMemcpyAsync(dev.cpu_parts,cpu_parts.data,part_bytes,cudaMemcpyHostToDevice,stream));
         bk::add_inplace(parts,dev.cpu_parts,(size_t)n*L,stream);
         // Preserve first-use admission on unprofiled packs. Never admit tentative draft rows.
-        if (gpu_ok && cache.valid() && cache.per_layer_admission() && !m.flags().diag_tier_frozen &&
+        if (gpu_ok && cache.valid() && cache.per_layer_admission() && !frozen &&
             (rows==1 || m.flags().spec<2)) {
             bool filling=false;
             std::string err;
@@ -378,7 +400,7 @@ struct DecodeExperts::Impl {
                " hy4_stage_bytes="+std::to_string(staged_bytes)+" hy4_swaps="+std::to_string(swap_count)+
                " hy4_swap_bytes="+std::to_string(swap_bytes)+" hy4_cpu_ms="+std::to_string(cpu_ms)+
                " hy4_join_ms="+std::to_string(join_ms)+" hy4_route_ms="+std::to_string(route_ms)+
-               " hy4_swap_wait_ms="+std::to_string(swap_wait_ms);
+               " hy4_copy_ms="+std::to_string(copy_ms)+" hy4_swap_wait_ms="+std::to_string(swap_wait_ms);
     }
 };
 

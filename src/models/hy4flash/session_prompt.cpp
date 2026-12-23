@@ -78,7 +78,7 @@ void Session::Prompt::open(int requested) {
             loan=saved;
         }
         const size_t offset=rows.layout(s.g_,n,arena);
-        experts=std::make_unique<PromptExperts>(m,n,arena+offset,s.st_,first,backup,s.decode_.get());
+        experts=std::make_unique<PromptExperts>(m,n,arena+offset,s.st_,first,backup,s.stable_decode_?nullptr:s.decode_.get());
         prefill::mmq::iota(rows.combine_map,(int64_t)n*s.g_.n_used,s.st_);
         capacity=n;
         log::info("basalt hy4flash","prompt %d rows, %.1f MiB workspace, %.1f MiB borrowed",

@@ -55,7 +55,14 @@ private:
         float* ig = nullptr;
         uint16_t* pool = nullptr;
         size_t row_bytes = 0;
+        uint8_t* archive = nullptr;
+        int ring = 0;
+        float* mapped_iv = nullptr;
+        float* mapped_ig = nullptr;
     };
+    void move_window(const Cell& c,int pos,int rows,bool restore);
+    uint8_t* host_cells_ = nullptr;
+    int window_floor_ = 0;
     struct ImageRows {
         const float* rows;
         int32_t rope_start;

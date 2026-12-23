@@ -65,9 +65,21 @@ On a Ryzen 9 5950X (CPU only), `hy4_kq_test` matched the AVX2 dots and clamped r
 for groups of 1, 2, 3, 4, 8 and 9. With four rows the Q3_K gate/up time fell from 637 to 398 µs
 and Q4_K from 508 to 428 µs. These are isolated kernel measurements.
 
-Staging or swapping a routed expert can
-change activation rounding. A seed freezes these decisions for that request. It preserves the
-placement left by earlier requests. Compare fresh starts with the same slot count and cache history.
+Staging and exchanges can change activation rounding. A supplied seed still selects ordinary
+target draws. Explicit retention or prefetch allows placement to change even for seeded requests.
+Use `--exp hy4_fixed=1` with identical slot counts, cache history and prompt chunks to compare
+fixed placement. Workspace loans retain the original device ordering for MMQ groups. Neither a seed
+nor fixed placement guarantees identical answers across different kernel paths.
+
+`--exp hy4_compact=1` moves older local cells and raw FP32 index projections to pinned RAM.
+Sliding layers use a 512-row window plus a 128-row tile on the GPU. Writes preserve the exact
+cell bytes. A rewind beyond the resident range reloads the needed rows. The full pooled index
+and indexed KV remain on the GPU. Checkpoint formats and their RAM sizes are unchanged.
+Changing `--kv fp16` to `--kv fp8` separately changes indexed cell precision. Either choice can
+change automatic expert placement.
+
+`--exp hy4_mtp_slots=N` uses the same grouped prediction kernel on the same selected experts.
+Only residency changes. The pinned source is byte-identical to the packed expert section.
 
 For `--spec 2` through `8` the prediction block has separate KV and shares the vocabulary projection.
 It observes up to the last 128 text rows of a prompt chunk. Images, restored prefixes and gaps can

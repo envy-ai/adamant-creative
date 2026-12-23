@@ -9,6 +9,9 @@
 #include "basalt/kernels/row_norm.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/progress.hpp"
+#include "basalt/core/expert_source.hpp"
+#include "basalt/platform/memory.hpp"
+#include "basalt/log.hpp"
 #include "basalt/core/conversation_cache.hpp"
 #include <algorithm>
 #include <cmath>
@@ -29,6 +32,7 @@ Session::Session(Hy4Model& m) : m_(m),g_(m.geo()) {}
 Session::~Session() {
     if (st_) cudaStreamSynchronize(st_);
     graphs_.clear(); decode_.reset(); mtp_.reset();
+    if (host_cells_) cudaFreeHost(host_cells_);
     for (void* p : alloc_) cudaFree(p);
     if (st_) cudaStreamDestroy(st_);
 }
@@ -92,14 +96,43 @@ void Session::init() {
         cell_bytes+=(size_t)C*3*sizeof(int32_t);
     }
     cells_.resize(g_.n_layers);
+    // Keep the full rewind history, but expose only the active local window and pooled keys in VRAM.
+    const int window_rows=g_.window+AttentionRows;
+    uint8_t *host=nullptr, *mapped=nullptr;
+    if (core::exp_flag("hy4_compact") && C>window_rows) {
+        size_t bytes=0;
+        for (int l=0;l<g_.n_layers;++l)
+            bytes+=g_.swa[l]?(size_t)C*W*(m_.fp32()?4:2):(size_t)raw_ring*D*8;
+        core::detail::HostMemory mem;
+        const uint64_t reserve=std::max<uint64_t>(8ull<<30,platform::ram_reserve());
+        if (!core::detail::host_available_memory(mem) || bytes>core::ram_tier_room(mem.available,reserve,true))
+            throw std::runtime_error("insufficient RAM for compact KV history");
+        check(cudaHostAlloc(reinterpret_cast<void**>(&host_cells_),bytes,cudaHostAllocMapped));
+        check(cudaHostGetDevicePointer(reinterpret_cast<void**>(&mapped),host_cells_,0));
+        host=host_cells_;
+        log::info("basalt hy4flash","compact KV: %zu pinned bytes, %d local rows",bytes,window_rows);
+    }
     for (int l=0;l<g_.n_layers;++l) {
         Cell& c=cells_[l]; c.row_bytes=(!g_.swa[l] && m_.fp8()) ? kFp8RowBytes : (size_t)W*(m_.fp32()?4:2);
-        c.latent=take<uint8_t>(c.row_bytes*C); cell_bytes+=c.row_bytes*C;
+        if (host && g_.swa[l]) {
+            c.ring=window_rows;
+            c.archive=host;
+            host+=c.row_bytes*C;
+        }
+        const size_t bytes=c.row_bytes*(c.ring?c.ring:C);
+        c.latent=take<uint8_t>(bytes); cell_bytes+=bytes;
         if (!g_.swa[l]) {
-            c.iv=take<float>((size_t)raw_ring*D);
-            c.ig=take<float>((size_t)raw_ring*D);
+            const size_t count=(size_t)raw_ring*D;
+            if (host) {
+                c.iv=reinterpret_cast<float*>(host); c.ig=c.iv+count;
+                c.mapped_iv=reinterpret_cast<float*>(mapped+(host-host_cells_)); c.mapped_ig=c.mapped_iv+count;
+                host+=count*8;
+            } else {
+                c.iv=take<float>(count); c.ig=take<float>(count);
+                cell_bytes+=count*8;
+            }
             c.pool=take<uint16_t>((size_t)(C/P+1)*D);
-            cell_bytes+=(size_t)raw_ring*D*8+(size_t)(C/P+1)*D*2;
+            cell_bytes+=(size_t)(C/P+1)*D*2;
         }
     }
     int dev=0; check(cudaGetDevice(&dev)); core::LoadProgress::kv(core::LoadProgress::cuda(dev),cell_bytes,C);
@@ -115,13 +148,13 @@ void Session::init() {
     if (core::exp_flag("hy4_graph")) graphs_.resize(g_.n_layers);
     l2_=core::exp_flag("hy4_l2")!=0;
     profile_=core::exp_flag("hy4_profile")!=0;
-    stable_decode_=m_.flags().diag_tier_frozen;
+    stable_decode_=m_.flags().diag_tier_frozen || core::exp_flag("hy4_fixed");
     sync();
 }
 model::Result Session::prepare() {
     if (prepared_) return {};
     std::string err;
-    if (!m_.prepare_experts(err)) return {model::Status::Error,err};
+    if (!m_.prepare_experts(err,mtp_?mtp_->host_expert_bytes():0)) return {model::Status::Error,err};
     try { decode_=std::make_unique<DecodeExperts>(m_,st_); }
     catch (const std::exception& e) { return failure(e); }
     prepared_=true;
@@ -213,6 +246,14 @@ void Session::run(const int32_t* tokens,int R,int64_t pos,bool head,const ImageR
     }
     prefill_only_=!head;
     stale_=true; logits_valid_=false;
+    if (host_cells_) {
+        const int first=std::max(0,(int)pos-g_.window);
+        if (first<window_floor_) {
+            for (const auto& c:cells_) if (c.ring) move_window(c,first,(int)pos-first,true);
+            window_floor_=first;
+        }
+        window_floor_=std::max(window_floor_,(int)pos+R-g_.window-AttentionRows);
+    }
     place_rope(pos,R,image);
     history_.resize(pos);
     if (image) history_.insert(history_.end(),R,-1);
@@ -255,6 +296,7 @@ void Session::run(const int32_t* tokens,int R,int64_t pos,bool head,const ImageR
                 if (!graph.end(st_,err)) throw std::runtime_error(err);
             }
             if (!graph.launch(st_,err)) throw std::runtime_error(err);
+            if (cells_[l].ring) move_window(cells_[l],(int)pos,R,false);
         } else block();
         std::swap(b.x,b.other);
         ffn(l,R,b,prompt);
@@ -380,9 +422,10 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv,int64_t 
             throw std::runtime_error("invalid cell checkpoint");
         sync();
         kv.clear();
-        auto down=[&](core::ConversationBuffer& to,const void* src,size_t bytes) {
+        auto down=[&](core::ConversationBuffer& to,const void* src,size_t bytes,bool host) {
             to.resize_for_overwrite(bytes);
             if (!to.visit(0,bytes,[&](uint8_t* p,size_t n,size_t at) {
+                if (host) { std::memcpy(p,(const uint8_t*)src+at,n); return true; }
                 return cudaMemcpy(p,(const uint8_t*)src+at,n,cudaMemcpyDeviceToHost)==cudaSuccess;
             })) throw std::runtime_error("saving positional cache failed");
         };
@@ -390,11 +433,11 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv,int64_t 
             core::ConversationKv k;
             k.cells=positions; k.page_size=1; k.heads=1; k.head_dim=g_.kv_lora+g_.rope_dim;
             k.format=c.row_bytes==kFp8RowBytes?1:(m_.fp32()?2:3);
-            down(k.k,c.latent,(size_t)positions*c.row_bytes);
+            down(k.k,c.archive?c.archive:c.latent,(size_t)positions*c.row_bytes,c.archive!=nullptr);
             if (c.iv) {
                 // Both indexer projections are positional. Their pooled keys can be recomputed after a cut.
                 const size_t raw=(size_t)positions*g_.idx_dim*4;
-                down(k.v,c.iv,raw); down(k.k_scale,c.ig,raw);
+                down(k.v,c.iv,raw,host_cells_!=nullptr); down(k.k_scale,c.ig,raw,host_cells_!=nullptr);
             }
             kv.push_back(std::move(k));
         }
@@ -434,8 +477,10 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
             rope_uploaded_=0;
             upload_rope();
         }
-        auto up=[&](void* dst,const core::ConversationBuffer& from,size_t bytes) {
+        sync();
+        auto up=[&](void* dst,const core::ConversationBuffer& from,size_t bytes,bool host) {
             if (from.size()!=bytes || !from.visit(0,bytes,[&](const uint8_t* p,size_t n,size_t at) {
+                if (host) { std::memcpy((uint8_t*)dst+at,p,n); return true; }
                 return cudaMemcpy((uint8_t*)dst+at,p,n,cudaMemcpyHostToDevice)==cudaSuccess;
             })) throw std::runtime_error("restoring positional cache failed");
         };
@@ -445,21 +490,30 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
             const int format=c.row_bytes==kFp8RowBytes?1:(m_.fp32()?2:3);
             if (k.format!=format || k.cells!=positions || k.page_size!=1)
                 throw std::runtime_error("positional checkpoint format mismatch");
-            up(c.latent,k.k,(size_t)positions*c.row_bytes);
+            up(c.archive?c.archive:c.latent,k.k,(size_t)positions*c.row_bytes,c.archive!=nullptr);
             if (c.iv) {
                 const size_t raw=(size_t)positions*D*4;
-                up(c.iv,k.v,raw); up(c.ig,k.k_scale,raw);
+                up(c.iv,k.v,raw,host_cells_!=nullptr); up(c.ig,k.k_scale,raw,host_cells_!=nullptr);
                 IndexerArgs ia; ia.heads=g_.idx_heads; ia.dim=D; ia.pool=P; ia.rope_base=g_.rope_base; ia.eps=g_.rms_eps;
                 ia.cell_rope=cell_rope(); ia.sec_h=kMropeH; ia.sec_w=kMropeW;
-                idx_pool(c.iv,c.ig,f((int)l,"indexer_compressor_ape.weight"),f((int)l,"indexer_compressor_norm.weight"),
+                idx_pool(c.mapped_iv?c.mapped_iv:c.iv,c.mapped_ig?c.mapped_ig:c.ig,f((int)l,"indexer_compressor_ape.weight"),f((int)l,"indexer_compressor_norm.weight"),
                          ia,ring,0,(int)(positions/P),c.pool,st_);
             }
         }
+        window_floor_=(int)positions;
         sync(); history_.resize(positions); stale_=false; logits_valid_=false;
         return {};
     } catch (const std::exception& e) { return failure(e); }
 }
-std::string Session::info_words() const { return "expert_slots="+std::to_string(m_.cache().slots())+(decode_?" "+decode_->info_words():""); }
+std::string Session::info_words() const {
+    std::string info="expert_slots="+std::to_string(m_.cache().slots());
+    if (decode_) info+=" "+decode_->info_words();
+    if (mtp_) {
+        const auto draft=mtp_->info_words();
+        if (!draft.empty()) info+=" "+draft;
+    }
+    return info;
+}
 std::unique_ptr<model::ModelSession> make_session(Hy4Model& m) {
     auto s=std::make_unique<Session>(m); s->init(); return s;
 }

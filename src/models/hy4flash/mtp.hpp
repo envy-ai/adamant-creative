@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <string>
 
 namespace basalt::models::hy4flash {
 
@@ -16,6 +17,8 @@ public:
     ~Mtp();
     Mtp(const Mtp&) = delete;
     Mtp& operator=(const Mtp&) = delete;
+    uint64_t host_expert_bytes() const;
+    std::string info_words() const;
 
     // Device rows of normalized trunk hidden states at positions first_pos-1...;
     // next_tokens is host memory, with the token at first_pos corresponding to row 0.

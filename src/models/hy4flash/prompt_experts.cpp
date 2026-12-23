@@ -84,6 +84,7 @@ struct Source {
     int expert;
     const uint8_t* ptr;
     Tier tier;
+    bool borrowed = false;
 };
 struct Stage {
     uint8_t *dev = nullptr, *host = nullptr;
@@ -185,7 +186,7 @@ struct PromptExperts::Impl {
             const uint8_t* dev = cache.device_slot(slot);
             if (first_loan < 0 || slot < first_loan) return {e, dev, Tier::Device};
             const auto offset = dev - cache.device_slot(first_loan);
-            return {e, backup + offset, Tier::Pinned};
+            return {e, backup + offset, Tier::Pinned, true};
         }
         const bool file = !m.resident(layer, e);
         if (file) m.advise(layer, e);
@@ -213,7 +214,8 @@ struct PromptExperts::Impl {
             if (offsets[e + 1] > offsets[e]) sources.push_back(source(layer, e));
         // Put VRAM first while file reads advised above become available.
         std::stable_sort(sources.begin(), sources.end(), [](const Source& a, const Source& b) {
-            return a.tier < b.tier;
+            // A temporary workspace loan must not change expert grouping or stream-K reductions.
+            return (a.borrowed?Tier::Device:a.tier) < (b.borrowed?Tier::Device:b.tier);
         });
     }
 

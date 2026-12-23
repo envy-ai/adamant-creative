@@ -38,13 +38,13 @@ public:
     const kernels::cpu::NativeFmt& format(int layer) const { return formats_.at(layer); }
     core::ExpertCache& cache() { return cache_; }
     ngram::PleReader& engram_reader() { return engram_; }
-    bool prepare_experts(std::string& err);
+    bool prepare_experts(std::string& err, uint64_t draft_bytes);
     bool fp8() const { return flags_.kv == "fp8"; }
     bool fp32() const { return flags_.kv == "f32"; }
     const float* directions() const { return directions_; }
     ImageEncoder& encoder() { return encoder_; }
 private:
-    bool prepare_ram(const std::vector<std::pair<int32_t,int32_t>>& rank, std::string& err);
+    bool prepare_ram(const std::vector<std::pair<int32_t,int32_t>>& rank, std::string& err, uint64_t draft_bytes);
     Pack pack_;
     ImageEncoder encoder_;
     model::ModelDesc desc_;

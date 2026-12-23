@@ -2,6 +2,7 @@
 #include "models/hy4flash/decode_experts.hpp"
 #include "models/hy4flash/mtp.hpp"
 #include "basalt/log.hpp"
+#include "basalt/core/diag.hpp"
 #include <algorithm>
 #include <stdexcept>
 
@@ -16,7 +17,8 @@ void Session::end_request() {
 }
 
 void Session::begin_request(bool seeded,bool allow_spec_sampling) {
-    stable_decode_=seeded || m_.flags().diag_tier_frozen;
+    stable_decode_=m_.flags().diag_tier_frozen || core::exp_flag("hy4_fixed") ||
+                   (seeded && !m_.flags().expert_retention && !m_.flags().expert_prefetch);
     sampled_=allow_spec_sampling && !seeded && mtp_;
     proposal_count_=0;
     next_observation_=-1;

@@ -375,6 +375,7 @@ __device__ __forceinline__ int block_excl_scan(int val, int* warp_sums, int t) {
     }
     __syncthreads();
     const int base = warp > 0 ? warp_sums[warp - 1] : 0;
+    __syncthreads();  // Subsequent scans reuse the same shared workspace.
     return base + x - val;
 }
 
