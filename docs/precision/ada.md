@@ -231,3 +231,37 @@ products run on the CPU and GPU. `--prefill-chunk-limit` can change placement, b
 order of floating-point operations. Both can change rounding and generated tokens. `--expert-prefetch`
 only hints at mapped file reads during single-session, single-token decode. It has no arithmetic
 effect at fixed placement. Greedy parity, performance and BF16 comparisons are pending.
+
+## Qwen3.8 Flash IQ3_S 8-bit cache comparison
+
+Development comparison on one RTX 4090 at **360 W**, Ryzen 9 5950X, GSQ-RCO IQ3_S, revision `4d93f3762`.
+The control used `--kv int8`. Two isolated builds replaced that path with scaled E4M3FN or rotated INT8.
+Both experiments were confined to the benchmark binaries. All three store one FP16 scale per 64 codes, using the group's absolute
+maximum divided by 127 for INT8 or 448 for FP8. ConvRot applies four tensor factors of
+`(J − 2I)/2` to each 256-wide Q, K and V, then inverse-rotates the attention output before gating. It also splits the fused decode operations.
+
+Each process started with the stock expert profile, `--spec 0 --expert-cache 5750 --max-context 131072`,
+six prompt checkpoints and no conversation parking. A short warmup preceded the ascending sweep.
+Read rates count fresh tokens on the first pass. Decode rates divide total generated tokens by total
+decode time across seeds 428–430 (512 tokens each). The longest prompt reused 2,675 tokens on entry.
+
+| RTX 4090 · 360 W | INT8 | FP8 | INT8 ConvRot |
+| --- | ---: | ---: | ---: |
+| 4,096 · read / decode (t/s) | 2781 / 98.21 | 2802 / 99.70 | 2782 / 97.56 |
+| 81,530 · read / decode (t/s) | 6593 / 96.58 | 6590 / 96.36 | 6538 / 93.78 |
+| 130,552 · read / decode (t/s) | 6812 / 93.20 | 6804 / 92.69 | 6741 / 90.74 |
+| 130,552 · mean repeat read (ms) | 85.1 | 83.8 | 86.2 |
+| Minimum sampled free VRAM (MiB) | 2246 | 2246 | 2250 |
+| Gaussian inputs · relative RMS | 0.00830 | 0.03657 | 0.00852 |
+| Channel outliers · relative RMS | 0.05146 | 0.02452 | 0.01114 |
+
+All three kept 7,492 expert slots and reused 130,545 tokens on repeat. K/V codes and scales alone cost
+1,584 MiB at capacity. Sampling and adaptive placement vary, so small differences are inconclusive.
+The last two rows measure CPU attention output error relative to FP32 over eight trials of eight queries and
+512 keys. The stress case multiplies one K and V channel per group by 16. These synthetic errors cannot rank
+prose quality. A matching BF16 base was unavailable for the [quality gate](quality.md).
+
+At **360 W**, step append and gather matched the CPU reference for scales, codes and gathered values.
+The rotation differed by at most 4.77e-7 from its CPU reference. Over 1,000 launches with two 256-wide heads,
+CUDA events averaged 2.08 / 2.78 µs for INT8 append / gather, 2.11 / 2.77 µs for FP8 and 2.35 µs for rotation.
+The full runs give no speed or capacity reason to switch from native INT8 for long prompts.
