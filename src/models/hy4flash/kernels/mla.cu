@@ -54,6 +54,9 @@ constexpr int kFp8Codes = 512, kFp8ScaleOff = 512, kFp8RopeOff = 528;
 __device__ __forceinline__ uint16_t bf16_bits(float v) { return __bfloat16_as_ushort(__float2bfloat16_rn(v)); }
 __device__ __forceinline__ uint16_t f16_bits(float v) { return __half_as_ushort(__float2half_rn(v)); }
 
+struct Rot8 {};
+struct Rot4 {};
+
 // The cell's row from the normed latent lat[rank] and the rotated rope values rp[rope] (shared memory); every thread of the
 // block takes part.
 __device__ __forceinline__ void store_cell(float* cache, size_t cell, const float* lat, const float* rp, const MlaArgs& a, float* red) {
@@ -82,6 +85,66 @@ __device__ __forceinline__ void store_cell(uint8_t* cache, size_t cell, const fl
     if ((c & 127) == 0 && c < kFp8Codes) reinterpret_cast<float*>(row + kFp8ScaleOff)[g] = scale;
     for (int i = threadIdx.x; i < a.rope; i += blockDim.x) reinterpret_cast<uint16_t*>(row + kFp8RopeOff)[i] = bf16_bits(rp[i]);
     __syncthreads();
+}
+
+// Two independent 256-point regular Hadamard transforms, each a tensor product of four (J - 2I)/2 factors.
+__device__ __forceinline__ float rotate_latent(float v, float* scratch) {
+    const int c = threadIdx.x;
+#pragma unroll
+    for (int shift = 0; shift < 4; shift += 2) {
+        const float p = __shfl_xor_sync(0xffffffffu, v, 1 << shift);
+        const float s = __shfl_xor_sync(0xffffffffu, v + p, 2 << shift);
+        v = ((p - v) + s) * 0.5f;
+    }
+#pragma unroll
+    for (int shift = 4; shift < 8; shift += 2) {
+        scratch[c] = v;
+        __syncthreads();
+        const float p = scratch[c ^ (1 << shift)];
+        const float s = scratch[c ^ (2 << shift)] + scratch[c ^ (3 << shift)];
+        v = ((p - v) + s) * 0.5f;
+        __syncthreads();
+    }
+    return v;
+}
+
+__device__ __forceinline__ int rotated_code(float v, float scale, float qmax) {
+    return scale > 0.f ? __float2int_rn(fminf(qmax, fmaxf(-qmax, v / scale))) : 0;
+}
+
+__device__ __forceinline__ void store_cell(Rot8* cache, size_t cell, float* lat, const float* rp, const MlaArgs& a, float* red) {
+    uint8_t* row = reinterpret_cast<uint8_t*>(cache) + cell * kRot8RowBytes;
+    const int c = threadIdx.x, g = c >> 7;
+    const float v = rotate_latent(lat[c], lat);
+    const float amax = warp_max(fabsf(v));
+    if ((c & 31) == 0) red[c >> 5] = amax;
+    __syncthreads();
+    const float m = fmaxf(fmaxf(red[g * 4], red[g * 4 + 1]), fmaxf(red[g * 4 + 2], red[g * 4 + 3]));
+    const float scale = m / 127.f;
+    reinterpret_cast<int8_t*>(row)[c] = (int8_t) rotated_code(v, scale, 127.f);
+    if ((c & 127) == 0) reinterpret_cast<float*>(row + 512)[g] = scale;
+    if (c < a.rope) reinterpret_cast<uint16_t*>(row + 528)[c] = bf16_bits(rp[c]);
+}
+
+__device__ __forceinline__ void store_cell(Rot4* cache, size_t cell, float* lat, const float* rp, const MlaArgs& a, float* red) {
+    uint8_t* row = reinterpret_cast<uint8_t*>(cache) + cell * kRot4RowBytes;
+    const int c = threadIdx.x;
+    const float v = rotate_latent(lat[c], lat);
+    const float amax = warp_max(fabsf(v));
+    const __half d = __float2half_rn(fminf(amax / 7.f, 65504.f));
+    const float scale = __half2float(d);
+    const int q = rotated_code(v, scale, 7.f) + 8;
+    const int p = __shfl_xor_sync(0xffffffffu, q, 1);
+    if ((c & 1) == 0) row[c >> 1] = (uint8_t) (q | (p << 4));
+    if ((c & 31) == 0) reinterpret_cast<uint16_t*>(row + 256)[c >> 5] = __half_as_ushort(d);
+    if (c < a.rope) reinterpret_cast<uint16_t*>(row + 288)[c] = bf16_bits(rp[c]);
+}
+
+__global__ void rotate_kernel(float* rows, int stride) {
+    __shared__ float scratch[kThreads];
+    float* row = rows + (size_t) blockIdx.x * stride;
+    const int c = threadIdx.x;
+    row[c] = rotate_latent(row[c], scratch);
 }
 
 // One tile of a per-head product: rows r0..r0 + tr of head h for n_tok tokens, y[t][h][r] (at y + t * y_tok + h * y_head + r)
@@ -376,6 +439,58 @@ struct RowFp8 {
     static __device__ __forceinline__ void cvtr(const RawR& v, float k[2]) { bf16x2(v, k); }
 };
 
+__device__ __forceinline__ float int8_value(uint32_t code, float scale) {
+    return (int((code & 0xffu) ^ 0x80u) - 128) * scale;
+}
+__device__ __forceinline__ float int4_value(uint32_t code, float scale) {
+    return (int(code & 0xfu) - 8) * scale;
+}
+
+// INT8 shares the FP8 row's code, scale and rope layout.
+struct RowRot8 : RowFp8 {
+    static constexpr int kRowBytes = kRot8RowBytes;
+    static_assert(kRowBytes == RowFp8::kRowBytes);
+    static __device__ __forceinline__ void cvt4(const Raw4& v, const Scales& s, int j, float k[4]) {
+        const float sc = j == 0 ? s.x : j == 1 ? s.y : j == 2 ? s.z : s.w;
+#pragma unroll
+        for (int e = 0; e < 4; ++e) k[e] = int8_value(v >> (8 * e), sc);
+    }
+    static __device__ __forceinline__ void cvt2(const Raw2& v, float k[2]) {
+        const float sc = __uint_as_float(v.y);
+        k[0] = int8_value(v.x, sc);
+        k[1] = int8_value(v.x >> 8, sc);
+    }
+};
+
+struct RowRot4 {
+    using Raw4 = uint32_t;   // four codes, then the scale's FP16 bits
+    using Raw2 = uint32_t;
+    using RawR = uint32_t;
+    using Scales = mqa::NoScales;
+    static constexpr int kRowBytes = kRot4RowBytes, kScaleOff = 256, kRopeOff = 288;
+    static __device__ __forceinline__ Scales scales(const uint8_t*) { return {}; }
+    static __device__ __forceinline__ Raw4 load4(const uint8_t* r, int i) {
+        const uint32_t sc = reinterpret_cast<const uint16_t*>(r + kScaleOff)[i >> 3];
+        return reinterpret_cast<const uint16_t*>(r)[i] | (sc << 16);
+    }
+    static __device__ __forceinline__ Raw2 load2(const uint8_t* r, int i) {
+        const uint32_t sc = reinterpret_cast<const uint16_t*>(r + kScaleOff)[i >> 4];
+        return r[i] | (sc << 16);
+    }
+    static __device__ __forceinline__ RawR loadr(const uint8_t* r, int i) { return reinterpret_cast<const uint32_t*>(r + kRopeOff)[i]; }
+    static __device__ __forceinline__ void cvt4(const Raw4& v, const Scales&, int, float k[4]) {
+        const float sc = __half2float(__ushort_as_half(uint16_t(v >> 16)));
+#pragma unroll
+        for (int e = 0; e < 4; ++e) k[e] = int4_value(v >> (4 * e), sc);
+    }
+    static __device__ __forceinline__ void cvt2(const Raw2& v, float k[2]) {
+        const float sc = __half2float(__ushort_as_half(uint16_t(v >> 16)));
+        k[0] = int4_value(v, sc);
+        k[1] = int4_value(v >> 4, sc);
+    }
+    static __device__ __forceinline__ void cvtr(const RawR& v, float k[2]) { bf16x2(v, k); }
+};
+
 // The rows a window row attends (RowSpans): row t's j-th cell.
 __device__ __forceinline__ int span_cell(const RowSpans& r, int ring, int t, int j) {
     if (r.cells && !(r.fill && r.fill[t] > 0)) return r.cells[(size_t) t * r.cells_stride + j];
@@ -473,11 +588,41 @@ __device__ __forceinline__ uint4 fetch8(const uint8_t* cache, size_t cell, int c
     }
     return *reinterpret_cast<const uint4*>(row + kFp8RopeOff + (ch - kFp8Codes / 8) * 16);
 }
+__device__ __forceinline__ uint4 fetch8(const Rot8* cache, size_t cell, int ch) {
+    return fetch8(reinterpret_cast<const uint8_t*>(cache), cell, ch);
+}
+__device__ __forceinline__ uint4 fetch8(const Rot4* cache, size_t cell, int ch) {
+    const uint8_t* row = reinterpret_cast<const uint8_t*>(cache) + cell * RowRot4::kRowBytes;
+    if (ch < 64) {
+        const uint32_t codes = reinterpret_cast<const uint32_t*>(row)[ch];
+        const uint32_t scale = reinterpret_cast<const uint16_t*>(row + RowRot4::kScaleOff)[ch >> 2];
+        return make_uint4(codes, scale, 0, 0);
+    }
+    return *reinterpret_cast<const uint4*>(row + RowRot4::kRopeOff + (ch - 64) * 16);
+}
 __device__ __forceinline__ uint4 half8(const uint16_t*, uint4 v, int) { return v; }
 __device__ __forceinline__ uint4 half8(const uint8_t*, uint4 v, int ch) {
     if (ch >= kFp8Codes / 8) return make_uint4(bf2_to_h2(v.x), bf2_to_h2(v.y), bf2_to_h2(v.z), bf2_to_h2(v.w));
     const __half2 s = __float2half2_rn(__uint_as_float(v.z));
     return make_uint4(e4m3x2_to_h2(v.x & 0xffffu, s), e4m3x2_to_h2(v.x >> 16, s), e4m3x2_to_h2(v.y & 0xffffu, s), e4m3x2_to_h2(v.y >> 16, s));
+}
+__device__ __forceinline__ uint32_t int8x2_to_h2(uint32_t codes, float scale) {
+    const __half2 h = __floats2half2_rn(int8_value(codes, scale), int8_value(codes >> 8, scale));
+    return *reinterpret_cast<const uint32_t*>(&h);
+}
+__device__ __forceinline__ uint32_t int4x2_to_h2(uint32_t codes, float scale) {
+    const __half2 h = __floats2half2_rn(int4_value(codes, scale), int4_value(codes >> 4, scale));
+    return *reinterpret_cast<const uint32_t*>(&h);
+}
+__device__ __forceinline__ uint4 half8(const Rot8*, uint4 v, int ch) {
+    if (ch >= 64) return make_uint4(bf2_to_h2(v.x), bf2_to_h2(v.y), bf2_to_h2(v.z), bf2_to_h2(v.w));
+    const float sc = __uint_as_float(v.z);
+    return make_uint4(int8x2_to_h2(v.x, sc), int8x2_to_h2(v.x >> 16, sc), int8x2_to_h2(v.y, sc), int8x2_to_h2(v.y >> 16, sc));
+}
+__device__ __forceinline__ uint4 half8(const Rot4*, uint4 v, int ch) {
+    if (ch >= 64) return make_uint4(bf2_to_h2(v.x), bf2_to_h2(v.y), bf2_to_h2(v.z), bf2_to_h2(v.w));
+    const float sc = __half2float(__ushort_as_half(uint16_t(v.y)));
+    return make_uint4(int4x2_to_h2(v.x, sc), int4x2_to_h2(v.x >> 8, sc), int4x2_to_h2(v.x >> 16, sc), int4x2_to_h2(v.x >> 24, sc));
 }
 
 // G groups of 16 heads a block share each tile of cells (the cells are the row's for every head: one load, one conversion);
@@ -825,6 +970,8 @@ template <typename C> struct RowOf;
 template <> struct RowOf<float> { using T = RowF32; };
 template <> struct RowOf<uint16_t> { using T = RowF16; };
 template <> struct RowOf<uint8_t> { using T = RowFp8; };
+template <> struct RowOf<Rot8> { using T = RowRot8; };
+template <> struct RowOf<Rot4> { using T = RowRot4; };
 
 // 16-head groups a block of the tensor-core kernel takes: 2 when the heads come in 32s
 int mma_groups(int heads) { return heads % 32 == 0 ? 2 : 1; }
@@ -955,6 +1102,13 @@ size_t mla_attend_work_bytes(int heads, int max_cells, int max_rows) {
     return counters_bytes(heads) + (size_t) std::min(max_rows, kAttTok) * heads * chunks_of(max_cells) * (mqa::kLatent + 2) * sizeof(float);
 }
 
+void mla_rotate(float* rows, int count, int stride, void* stream) {
+    if (!rows || count <= 0) return;
+    if (stride < 512) throw std::invalid_argument("mla_rotate: a row of at least 512 floats");
+    rotate_kernel<<<count, kThreads, 0, (cudaStream_t) stream>>>(rows, stride);
+    if (!stream) cudaStreamSynchronize(nullptr);
+}
+
 void mla_prepare(const float* q, const float* q_abs, const float* kv_raw, const float* kv_norm, const MlaArgs& a, int pos0,
                  int n_tok, int ring, float* qcur, float* cache, void* stream) {
     prepare_impl(q, q_abs, kv_raw, kv_norm, a, pos0, n_tok, ring, qcur, cache, stream);
@@ -982,15 +1136,45 @@ void mla_query(const void* w_kb, const float* q, const float* kv_raw, const floa
 
 void mla_prepare(const float* q, const float* q_abs, const float* kv_raw, const float* kv_norm, const MlaArgs& a, int pos0,
                  int n_tok, int ring, float* qcur, uint8_t* cache, void* stream) {
-    prepare_impl(q, q_abs, kv_raw, kv_norm, a, pos0, n_tok, ring, qcur, cache, stream);
+    if (a.rot_bits == 0) {
+        prepare_impl(q, q_abs, kv_raw, kv_norm, a, pos0, n_tok, ring, qcur, cache, stream);
+        return;
+    }
+    if (a.rank != 512 || a.rope != 64) throw std::invalid_argument("mla_prepare: rotated rows of 512 + 64");
+    if (a.rot_bits == 8)
+        prepare_impl(q, q_abs, kv_raw, kv_norm, a, pos0, n_tok, ring, qcur, reinterpret_cast<Rot8*>(cache), stream);
+    else if (a.rot_bits == 4)
+        prepare_impl(q, q_abs, kv_raw, kv_norm, a, pos0, n_tok, ring, qcur, reinterpret_cast<Rot4*>(cache), stream);
+    else
+        throw std::invalid_argument("mla_prepare: rotated cache requires 8 or 4 bits");
+    if (qcur) mla_rotate(qcur, a.heads * n_tok, a.rank + a.rope, stream);
 }
 void mla_attend(const float* qcur, const uint8_t* cache, const RowSpans& r, int n_tok, const float* sinks, const MlaArgs& a, int ring,
                 int max_cells, void* work, float* o_lat, void* stream) {
-    attend_impl(qcur, cache, r, n_tok, sinks, a, ring, max_cells, work, o_lat, stream);
+    if (a.rot_bits == 8)
+        attend_impl(qcur, reinterpret_cast<const Rot8*>(cache), r, n_tok, sinks, a, ring, max_cells, work, o_lat, stream);
+    else if (a.rot_bits == 4)
+        attend_impl(qcur, reinterpret_cast<const Rot4*>(cache), r, n_tok, sinks, a, ring, max_cells, work, o_lat, stream);
+    else {
+        attend_impl(qcur, cache, r, n_tok, sinks, a, ring, max_cells, work, o_lat, stream);
+        return;
+    }
+    if (n_tok > 0) mla_rotate(o_lat, n_tok * a.heads, a.rank, stream);
 }
 void mla_query(const void* w_kb, const float* q, const float* kv_raw, const float* kv_norm, const MlaArgs& a, const int32_t* pos, int n_tok,
                int ring, float* qcur, uint8_t* cache, void* stream) {
-    query_impl(w_kb, q, kv_raw, kv_norm, a, pos, n_tok, ring, qcur, cache, stream);
+    if (a.rot_bits == 0) {
+        query_impl(w_kb, q, kv_raw, kv_norm, a, pos, n_tok, ring, qcur, cache, stream);
+        return;
+    }
+    if (a.rank != 512 || a.rope != 64) throw std::invalid_argument("mla_query: rotated rows of 512 + 64");
+    if (a.rot_bits == 8)
+        query_impl(w_kb, q, kv_raw, kv_norm, a, pos, n_tok, ring, qcur, reinterpret_cast<Rot8*>(cache), stream);
+    else if (a.rot_bits == 4)
+        query_impl(w_kb, q, kv_raw, kv_norm, a, pos, n_tok, ring, qcur, reinterpret_cast<Rot4*>(cache), stream);
+    else
+        throw std::invalid_argument("mla_query: rotated cache requires 8 or 4 bits");
+    if (qcur) mla_rotate(qcur, a.heads * n_tok, a.rank + a.rope, stream);
 }
 
 }  // namespace basalt::models::hy4flash

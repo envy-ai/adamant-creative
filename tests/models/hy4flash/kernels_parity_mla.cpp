@@ -326,7 +326,201 @@ void test_mla() {
     }
 }
 
+// Apply the two independent normalized transforms to one latent row.
+void ref_rotate(float* row) {
+    for (int half = 0; half < 2; ++half) {
+        float* p = row + half * 256;
+        for (int step = 1; step < 256; step *= 4)
+            for (int base = 0; base < 256; base += 4 * step)
+                for (int i = 0; i < step; ++i) {
+                    float x[4], sum = 0;
+                    for (int j = 0; j < 4; ++j) { x[j] = p[base + j * step + i]; sum += x[j]; }
+                    for (int j = 0; j < 4; ++j) p[base + j * step + i] = sum * 0.5f - x[j];
+                }
+    }
+}
+
+void test_rotated_kv() {
+    MlaArgs a;
+    a.heads = 32;
+    const int W = a.rank + a.rope, Q = a.nope + a.rope, N = 16, T = 12;
+    auto q = randn((size_t) N * a.heads * Q), qa = randn((size_t) N * a.heads * a.rank, 0.3f);
+    auto kv = randn((size_t) N * W), norm = randn(a.rank, 0.2f), sinks = randn(a.heads);
+    for (auto& x : norm) x += 1.f;
+    std::fill_n(kv.data(), a.rank, 0.f);
+    kv[W + 17] = 100.f;
+    float *dq = dev(q), *dqa = dev(qa), *dkv = dev(kv), *dn = dev(norm), *ds = dev(sinks);
+    float *qplain = devf((size_t) N * a.heads * W), *qrot = devf((size_t) N * a.heads * W);
+    float *plain = devf((size_t) N * W), *batch = devf((size_t) T * a.heads * a.rank), *single = devf((size_t) T * a.heads * a.rank);
+    mla_prepare(dq, dqa, dkv, dn, a, 0, N, 0, qplain, plain, nullptr);
+    auto p = host(plain, (size_t) N * W), qp = host(qplain, (size_t) N * a.heads * W);
+    auto rotated = p, qr = qp;
+    for (int n = 0; n < N; ++n) ref_rotate(rotated.data() + (size_t) n * W);
+    for (int n = 0; n < N * a.heads; ++n) ref_rotate(qr.data() + (size_t) n * W);
+    float* drot = dev(p);
+    mla_rotate(drot, N, W, nullptr);
+    report("mla_rotate vs CPU", host(drot, p.size()), std::vector<double>(rotated.begin(), rotated.end()), 1e-5);
+    mla_rotate(drot, N, W, nullptr);
+    report("mla_rotate inverse", host(drot, p.size()), std::vector<double>(p.begin(), p.end()), 1e-5);
+    cudaFree(drot);
+    std::vector<int32_t> first(T, 0), count(T), cells((size_t) T * N);
+    for (int t = 0; t < T; ++t) {
+        count[t] = 1 + t;
+        for (int j = 0; j < count[t]; ++j) cells[(size_t) t * N + j] = (j * 7 + t) % N;
+    }
+    int32_t *df = dev(first), *dcnt = dev(count), *dcell = dev(cells);
+    RowSpans spans; spans.firsts = df; spans.counts = dcnt; spans.cells = dcell; spans.cells_stride = N;
+    void* work = nullptr;
+    cudaMalloc(&work, mla_attend_work_bytes(a.heads, N, T));
+    cudaMemset(work, 0, mla_attend_work_bytes(a.heads, N, T));
+    mla_attend(qplain, plain, spans, T, ds, a, 0, N, work, batch, nullptr);
+    const auto baseline = host(batch, (size_t) T * a.heads * a.rank);
+    auto relative_rms = [&](const char* format, const std::vector<float>& values) {
+        double error = 0, energy = 0;
+        bool finite = true;
+        for (size_t i = 0; i < values.size(); ++i) {
+            finite = finite && std::isfinite(values[i]) && std::isfinite(baseline[i]);
+            const double d = (double)values[i] - baseline[i];
+            error += d * d;
+            energy += (double)baseline[i] * baseline[i];
+        }
+        const double rms = std::sqrt(error / energy);
+        finite = finite && energy > 0 && std::isfinite(rms);
+        std::printf("attention relative RMS %s: %.9g %s\n", format, rms, finite ? "ok" : "FAIL");
+        failures += !finite;
+    };
+    uint16_t* fp16 = nullptr;
+    uint8_t* fp8 = nullptr;
+    cudaMalloc(&fp16, (size_t)N * W * sizeof(uint16_t));
+    cudaMalloc(&fp8, (size_t)N * kFp8RowBytes);
+    mla_prepare(dq, dqa, dkv, dn, a, 0, N, 0, qrot, fp16, nullptr);
+    mla_attend(qrot, fp16, spans, T, ds, a, 0, N, work, batch, nullptr);
+    relative_rms("fp16", host(batch, baseline.size()));
+    mla_prepare(dq, dqa, dkv, dn, a, 0, N, 0, qrot, fp8, nullptr);
+    mla_attend(qrot, fp8, spans, T, ds, a, 0, N, work, batch, nullptr);
+    relative_rms("fp8", host(batch, baseline.size()));
+    cudaFree(fp16); cudaFree(fp8);
+    for (int bits : {8, 4}) {
+        a.rot_bits = bits;
+        const size_t rb = bits == 8 ? kRot8RowBytes : kRot4RowBytes;
+        uint8_t* cache = nullptr;
+        cudaMalloc(&cache, N * rb);
+        mla_prepare(dq, dqa, dkv, dn, a, 0, N, 0, qrot, cache, nullptr);
+        auto actual_q = host(qrot, qr.size());
+        report(bits == 8 ? "rot8 query vs CPU" : "rot4 query vs CPU", actual_q, std::vector<double>(qr.begin(), qr.end()), 1e-5);
+        auto bytes = host(cache, N * rb);
+        std::vector<float> decoded((size_t) N * W);
+        bool layout_ok = true;
+        for (int n = 0; n < N; ++n) {
+            const uint8_t* row = bytes.data() + n * rb;
+            const int group = bits == 8 ? 128 : 32;
+            for (int g = 0; g < a.rank / group; ++g) {
+                float amax = 0.f;
+                for (int c = 0; c < group; ++c) amax = std::max(amax, std::fabs(rotated[(size_t)n * W + g * group + c]));
+                const float expected = bits == 8 ? amax / 127.f : from_f16(to_f16(amax / 7.f));
+                float stored;
+                if (bits == 8) std::memcpy(&stored, row + 512 + 4 * g, 4);
+                else { uint16_t h; std::memcpy(&h, row + 256 + 2 * g, 2); stored = from_f16(h); }
+                layout_ok = layout_ok && std::fabs(stored - expected) <= 2e-6f * std::max(1.f, expected);
+            }
+            for (int c = 0; c < a.rank; ++c) {
+                float scale;
+                int code;
+                if (bits == 8) {
+                    std::memcpy(&scale, row + 512 + 4 * (c / 128), 4);
+                    code = (int)(int8_t)row[c];
+                    layout_ok = layout_ok && code >= -127 && scale >= 0 && std::isfinite(scale);
+                } else {
+                    uint16_t s; std::memcpy(&s, row + 256 + 2 * (c / 32), 2);
+                    scale = from_f16(s);
+                    code = ((row[c / 2] >> (4 * (c % 2))) & 15) - 8;
+                    layout_ok = layout_ok && code >= -7 && scale >= 0 && std::isfinite(scale);
+                }
+                const float value = code * scale;
+                decoded[(size_t)n * W + c] = value;
+                // Allow arithmetic differences in the independent transform.
+                layout_ok = layout_ok && std::fabs(value - rotated[(size_t)n * W + c]) <= scale * 0.5f + 2e-5f;
+                if (n == 0) layout_ok = layout_ok && scale == 0.f && code == 0;
+            }
+            const int rope_off = bits == 8 ? 528 : 288;
+            for (int c = 0; c < a.rope; ++c) {
+                uint16_t b; std::memcpy(&b, row + rope_off + 2 * c, 2);
+                decoded[(size_t)n * W + a.rank + c] = from_bf16(b);
+                layout_ok = layout_ok && b == to_bf16(p[(size_t)n * W + a.rank + c]);
+            }
+        }
+        std::printf("%-30s %s\n", bits == 8 ? "rot8 packed rows" : "rot4 packed rows", layout_ok ? "ok" : "FAIL");
+        failures += !layout_ok;
+        mla_attend(qrot, cache, spans, T, ds, a, 0, N, work, batch, nullptr);
+        auto got = host(batch, (size_t) T * a.heads * a.rank);
+        relative_rms(bits == 8 ? "rot8" : "rot4", got);
+        std::vector<double> ref, one;
+        for (int t = 0; t < T; ++t) {
+            std::vector<int> selected(cells.begin() + (size_t)t * N, cells.begin() + (size_t)t * N + count[t]);
+            std::vector<float> row(actual_q.begin() + (size_t)t * a.heads * W, actual_q.begin() + (size_t)(t + 1) * a.heads * W);
+            for (int h = 0; h < a.heads; ++h) {
+                auto out = ref_attend(row, decoded, selected, h, a, sinks[h]);
+                std::vector<float> transformed(out.begin(), out.end());
+                ref_rotate(transformed.data());
+                ref.insert(ref.end(), transformed.begin(), transformed.end());
+            }
+            RowSpans s = spans; s.firsts += t; s.counts += t; s.cells += (size_t)t * N;
+            mla_attend(qrot + (size_t)t * a.heads * W, cache, s, 1, ds, a, 0, N, work, single + (size_t)t * a.heads * a.rank, nullptr);
+        }
+        auto one_f = host(single, got.size());
+        one.assign(one_f.begin(), one_f.end());
+        report(bits == 8 ? "rot8 attention vs CPU" : "rot4 attention vs CPU", got, ref, 1e-3);
+        report(bits == 8 ? "rot8 batch vs single" : "rot4 batch vs single", got, one, 1e-3);
+        // Repeat initialized rows to exercise selected reads across multiple attention chunks.
+        constexpr int large_n = 2051;
+        const std::vector<int32_t> large_counts = {1, 2, 3, 63, 64, 65, 127, 128, 129, 511, 1024, 2048};
+        std::vector<uint8_t> large_bytes((size_t)large_n * rb);
+        std::vector<float> large_decoded((size_t)large_n * W);
+        for (int i = 0; i < large_n; ++i) {
+            std::copy_n(bytes.data() + (size_t)(i % N) * rb, rb, large_bytes.data() + (size_t)i * rb);
+            std::copy_n(decoded.data() + (size_t)(i % N) * W, W, large_decoded.data() + (size_t)i * W);
+        }
+        std::vector<int32_t> large_cells((size_t)T * large_n);
+        for (int t = 0; t < T; ++t)
+            for (int j = 0; j < large_counts[t]; ++j) large_cells[(size_t)t * large_n + j] = (j * 7 + t) % large_n;
+        uint8_t* dlarge = dev(large_bytes);
+        int32_t *dlc = dev(large_counts), *dli = dev(large_cells);
+        RowSpans ls; ls.firsts = df; ls.counts = dlc; ls.cells = dli; ls.cells_stride = large_n;
+        void* large_work = nullptr;
+        cudaMalloc(&large_work, mla_attend_work_bytes(a.heads, large_n, T));
+        cudaMemset(large_work, 0, mla_attend_work_bytes(a.heads, large_n, T));
+        mla_attend(qrot, dlarge, ls, T, ds, a, 0, large_n, large_work, batch, nullptr);
+        auto large_got = host(batch, (size_t)T * a.heads * a.rank);
+        std::vector<double> large_ref;
+        for (int t = 0; t < T; ++t) {
+            std::vector<int> selected(large_cells.begin() + (size_t)t * large_n,
+                                      large_cells.begin() + (size_t)t * large_n + large_counts[t]);
+            std::vector<float> row(actual_q.begin() + (size_t)t * a.heads * W, actual_q.begin() + (size_t)(t + 1) * a.heads * W);
+            for (int h = 0; h < a.heads; ++h) {
+                auto out = ref_attend(row, large_decoded, selected, h, a, sinks[h]);
+                std::vector<float> transformed(out.begin(), out.end());
+                ref_rotate(transformed.data());
+                large_ref.insert(large_ref.end(), transformed.begin(), transformed.end());
+            }
+            RowSpans one_span = ls; one_span.firsts += t; one_span.counts += t; one_span.cells += (size_t)t * large_n;
+            mla_attend(qrot + (size_t)t * a.heads * W, dlarge, one_span, 1, ds, a, 0, large_n, large_work,
+                       single + (size_t)t * a.heads * a.rank, nullptr);
+        }
+        auto large_single = host(single, large_got.size());
+        report(bits == 8 ? "rot8 sparse chunks vs CPU" : "rot4 sparse chunks vs CPU", large_got, large_ref, 1e-3);
+        report(bits == 8 ? "rot8 sparse chunks vs single" : "rot4 sparse chunks vs single", large_got,
+               std::vector<double>(large_single.begin(), large_single.end()), 1e-3);
+        cudaFree(dlarge); cudaFree(dlc); cudaFree(dli); cudaFree(large_work);
+        cudaFree(cache);
+    }
+    cudaFree(dq); cudaFree(dqa); cudaFree(dkv); cudaFree(dn); cudaFree(ds); cudaFree(qplain); cudaFree(qrot);
+    cudaFree(plain); cudaFree(batch); cudaFree(single); cudaFree(df); cudaFree(dcnt); cudaFree(dcell); cudaFree(work);
+}
+
 void test_fp8() {
+    const auto saved_rng = rng;
+    test_rotated_kv();
+    rng = saved_rng;
     MlaArgs a;
     a.heads = 32;
     const int W = a.rank + a.rope, Q = a.nope + a.rope, T = 3, pos0 = 100, cap = 400;
@@ -440,8 +634,9 @@ void test_query() {
             float *dq = dev(q), *dkv = dev(kvraw), *dn = dev(norm), *dqa = devf((size_t) T * heads * a.rank);
             float *qc1 = devf((size_t) T * heads * W), *qc2 = devf((size_t) T * heads * W);
             int32_t* dpos = dev(pos);
-            for (int ty = 0; ty < 3; ++ty) {
-                const size_t rb = ty == 0 ? (size_t) W * 4 : ty == 1 ? (size_t) W * 2 : (size_t) kFp8RowBytes;
+            for (int ty = 0; ty < 5; ++ty) {
+                a.rot_bits = ty == 3 ? 8 : ty == 4 ? 4 : 0;
+                const size_t rb = ty == 0 ? (size_t) W * 4 : ty == 1 ? (size_t) W * 2 : ty == 2 ? (size_t) kFp8RowBytes : ty == 3 ? kRot8RowBytes : kRot4RowBytes;
                 uint8_t *c1 = nullptr, *c2 = nullptr;
                 cudaMalloc(&c1, cap * rb);
                 cudaMalloc(&c2, cap * rb);
@@ -452,15 +647,15 @@ void test_query() {
                     const size_t qo = (size_t) t * heads;
                     if (ty == 0) mla_prepare(dq + qo * Q, dqa + qo * a.rank, dkv + (size_t) t * W, dn, a, pos[t], 1, ring, qc1 + qo * W, (float*) c1, nullptr);
                     if (ty == 1) mla_prepare(dq + qo * Q, dqa + qo * a.rank, dkv + (size_t) t * W, dn, a, pos[t], 1, ring, qc1 + qo * W, (uint16_t*) c1, nullptr);
-                    if (ty == 2) mla_prepare(dq + qo * Q, dqa + qo * a.rank, dkv + (size_t) t * W, dn, a, pos[t], 1, ring, qc1 + qo * W, c1, nullptr);
+                    if (ty >= 2) mla_prepare(dq + qo * Q, dqa + qo * a.rank, dkv + (size_t) t * W, dn, a, pos[t], 1, ring, qc1 + qo * W, c1, nullptr);
                 }
                 if (ty == 0) mla_query(dkb, dq, dkv, dn, a, dpos, T, ring, qc2, (float*) c2, nullptr);
                 if (ty == 1) mla_query(dkb, dq, dkv, dn, a, dpos, T, ring, qc2, (uint16_t*) c2, nullptr);
-                if (ty == 2) mla_query(dkb, dq, dkv, dn, a, dpos, T, ring, qc2, c2, nullptr);
+                if (ty >= 2) mla_query(dkb, dq, dkv, dn, a, dpos, T, ring, qc2, c2, nullptr);
                 const bool sq = host(qc1, (size_t) T * heads * W) == host(qc2, (size_t) T * heads * W);
                 const bool sc = host(c1, cap * rb) == host(c2, cap * rb);
                 char name[96];
-                std::snprintf(name, sizeof name, "mla_query %d heads, %d rows, %s", heads, T, ty == 0 ? "fp32" : ty == 1 ? "fp16" : "fp8");
+                std::snprintf(name, sizeof name, "mla_query %d heads, %d rows, %s", heads, T, ty == 0 ? "fp32" : ty == 1 ? "fp16" : ty == 2 ? "fp8" : ty == 3 ? "rot8" : "rot4");
                 std::printf("%-30s query %s, rows %s\n", name, sq ? "bitwise" : "FAIL", sc ? "bitwise" : "FAIL");
                 failures += !sq + !sc;
                 cudaFree(c1);
@@ -568,6 +763,9 @@ void bench_mla() {
         uint16_t* cache = nullptr;
         cudaMalloc(&cache, (size_t) 4096 * W * 2);
         for (int T : {1, 2, 6, 128}) {
+            mla_query(wp, dq, dkv, dn, a, dpos, T, 0, qc, cache, st);
+            const double ur = timed(200, [&](int) { mla_rotate(qc, T * heads, W, st); });
+            std::printf("bench: rotate %d heads, %d rows: %.1f us\n", heads, T, ur);
             const double uq = timed(200, [&](int i) { mla_query(wp + (size_t) (i % nkb) * kb, dq, dkv, dn, a, dpos, T, 0, qc, cache, st); });
             const double uv = timed(200, [&](int i) { q8_0_heads_gemv(wp + (size_t) (i % nvb) * vb, lat, a.rank, heads * a.rank, heads, 256, a.rank, T, vo, st); });
             std::printf("bench: %d heads, %d rows: mla_query %.1f us (%.0f GB/s of k_b), v_b %.1f us (%.0f GB/s)\n", heads, T, uq, kb / uq / 1e3, uv,
@@ -607,6 +805,18 @@ void bench_mla() {
             });
             const double bytes = (double) n * W * 2;   // a row's cells, read once for all heads (the rows of a window overlap)
             std::printf("bench: attend %d heads, %d cells, %d rows: %.1f us (%.0f GB/s of the cells)\n", heads, n, T, u, bytes / u / 1e3);
+        }
+        for (int bits : {8, 4}) {
+            a.rot_bits = bits;
+            const size_t rb = bits == 8 ? kRot8RowBytes : kRot4RowBytes;
+            const int copies = (int)(pool / (cap * rb));
+            for (int T : {1, 2, 6}) {
+                const double u = timed(200, [&](int i) {
+                    mla_attend(qc, wp + (size_t)(i % copies) * cap * rb, rs, T, sk, a, ring, maxc, work, lat, st);
+                });
+                std::printf("bench: attend rot%d %d heads, %d cells, %d rows: %.1f us (%.0f GB/s of the cells)\n",
+                            bits, heads, n, T, u, (double)n * rb / u / 1e3);
+            }
         }
         cudaFree(work);
     }

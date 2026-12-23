@@ -102,7 +102,7 @@ void Session::init() {
     if (core::exp_flag("hy4_compact") && C>window_rows) {
         size_t bytes=0;
         for (int l=0;l<g_.n_layers;++l)
-            bytes+=g_.swa[l]?(size_t)C*W*(m_.fp32()?4:2):(size_t)raw_ring*D*8;
+            bytes+=g_.swa[l]?(size_t)C*m_.kv_row_bytes(true):(size_t)raw_ring*D*8;
         core::detail::HostMemory mem;
         const uint64_t reserve=std::max<uint64_t>(8ull<<30,platform::ram_reserve());
         if (!core::detail::host_available_memory(mem) || bytes>core::ram_tier_room(mem.available,reserve,true))
@@ -113,7 +113,9 @@ void Session::init() {
         log::info("basalt hy4flash","compact KV: %zu pinned bytes, %d local rows",bytes,window_rows);
     }
     for (int l=0;l<g_.n_layers;++l) {
-        Cell& c=cells_[l]; c.row_bytes=(!g_.swa[l] && m_.fp8()) ? kFp8RowBytes : (size_t)W*(m_.fp32()?4:2);
+        Cell& c=cells_[l];
+        c.format=m_.kv_format(g_.swa[l]);
+        c.row_bytes=m_.kv_row_bytes(g_.swa[l]);
         if (host && g_.swa[l]) {
             c.ring=window_rows;
             c.archive=host;
@@ -432,7 +434,7 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv,int64_t 
         for (const auto& c:cells_) {
             core::ConversationKv k;
             k.cells=positions; k.page_size=1; k.heads=1; k.head_dim=g_.kv_lora+g_.rope_dim;
-            k.format=c.row_bytes==kFp8RowBytes?1:(m_.fp32()?2:3);
+            k.format=static_cast<int>(c.format);
             down(k.k,c.archive?c.archive:c.latent,(size_t)positions*c.row_bytes,c.archive!=nullptr);
             if (c.iv) {
                 // Both indexer projections are positional. Their pooled keys can be recomputed after a cut.
@@ -487,8 +489,7 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
         const int P=g_.idx_pool,D=g_.idx_dim,ring=((int)m_.context()+P-1)/P*P;
         for (size_t l=0;l<cells_.size();++l) {
             const auto& c=cells_[l]; const auto& k=kv[l];
-            const int format=c.row_bytes==kFp8RowBytes?1:(m_.fp32()?2:3);
-            if (k.format!=format || k.cells!=positions || k.page_size!=1)
+            if (k.format!=static_cast<int>(c.format) || k.cells!=positions || k.page_size!=1)
                 throw std::runtime_error("positional checkpoint format mismatch");
             up(c.archive?c.archive:c.latent,k.k,(size_t)positions*c.row_bytes,c.archive!=nullptr);
             if (c.iv) {

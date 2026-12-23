@@ -46,10 +46,11 @@ int Session::attention_meta(int l,int R,int pos) {
 
 void Session::attention(int l,int R,int pos,const float* xn_,float* att_,bool staged) {
     const int H=g_.heads[l], E=g_.n_embd, V=H*g_.v_dim, Q=g_.q_lora, K=g_.kv_lora, W=K+g_.rope_dim;
-    const bool swa=g_.swa[l], fp8=!swa&&m_.fp8();
+    const bool swa=g_.swa[l], packed=!swa&&m_.packed_kv();
     Cell& c=cells_[l];
     MlaArgs a; a.heads=H; a.nope=g_.qk_dim-g_.rope_dim; a.rope=g_.rope_dim; a.rank=K;
     a.rope_base=swa?g_.rope_base_swa:g_.rope_base; a.scale=1.0f/std::sqrt((float)g_.qk_dim); a.rms_eps=g_.rms_eps;
+    a.rot_bits=swa?0:m_.rotation_bits();
     a.cell_rope=cell_rope(); a.sec_h=kMropeH; a.sec_w=kMropeW;
     gemm(l,"attn_q_a.weight",xn_,qa_,E,Q,R);
     bk::rms_norm_rows(qa_,f(l,"attn_q_a_norm.weight"),R,Q,g_.rms_eps,qan_,st_);
@@ -60,7 +61,7 @@ void Session::attention(int l,int R,int pos,const float* xn_,float* att_,bool st
     const auto& kb=m_.tensor(l,"attn_k_b.weight");
     if (kb.type!=8) throw std::runtime_error("k_b must be Q8_0");
     const float* kvnorm=f(l,"attn_kv_a_norm.weight");
-    if (fp8) mla_query(kb.ptr,q_,kv_,kvnorm,a,meta_+2*AttentionRows,R,c.ring,qc_,c.latent,st_);
+    if (packed) mla_query(kb.ptr,q_,kv_,kvnorm,a,meta_+2*AttentionRows,R,c.ring,qc_,c.latent,st_);
     else if (m_.fp32()) mla_query(kb.ptr,q_,kv_,kvnorm,a,meta_+2*AttentionRows,R,c.ring,qc_,(float*)c.latent,st_);
     else mla_query(kb.ptr,q_,kv_,kvnorm,a,meta_+2*AttentionRows,R,c.ring,qc_,(uint16_t*)c.latent,st_);
     if (c.ring && !staged) move_window(c,pos,R,false);
@@ -106,7 +107,7 @@ void Session::attention(int l,int R,int pos,const float* xn_,float* att_,bool st
         const float* q=qc_+(size_t)first*H*W;
         float* o=olat_+(size_t)first*H*K;
         const int max_cells=swa?g_.window:selected_stride_;
-        if (fp8) mla_attend(q,c.latent,rs,n,sinks,a,c.ring,max_cells,attwork_,o,st_);
+        if (packed) mla_attend(q,c.latent,rs,n,sinks,a,c.ring,max_cells,attwork_,o,st_);
         else if (m_.fp32()) mla_attend(q,(const float*)c.latent,rs,n,sinks,a,c.ring,max_cells,attwork_,o,st_);
         else mla_attend(q,(const uint16_t*)c.latent,rs,n,sinks,a,c.ring,max_cells,attwork_,o,st_);
     };

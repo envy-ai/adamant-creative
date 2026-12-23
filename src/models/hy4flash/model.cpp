@@ -1,4 +1,5 @@
 #include "models/hy4flash/model.hpp"
+#include "basalt/models/hy4flash/kernels.hpp"
 #include "basalt/artifact/dequant.hpp"
 #include "basalt/core/direct_upload.hpp"
 #include "basalt/core/load_progress.hpp"
@@ -84,6 +85,26 @@ void validate_weights(const Pack& pack) {
 }
 
 }
+KvFormat parse_kv(const std::string& name) {
+    if (name.empty() || name=="fp16") return KvFormat::Fp16;
+    if (name=="fp8") return KvFormat::Fp8;
+    if (name=="f32") return KvFormat::F32;
+    if (name=="int8-convrot") return KvFormat::Rot8;
+    if (name=="int4-convrot") return KvFormat::Rot4;
+    return KvFormat::Invalid;
+}
+
+size_t Hy4Model::kv_row_bytes(bool local) const {
+    switch (kv_format(local)) {
+        case KvFormat::Fp8: return kFp8RowBytes;
+        case KvFormat::Rot8: return kRot8RowBytes;
+        case KvFormat::Rot4: return kRot4RowBytes;
+        case KvFormat::Fp16: return (geo().kv_lora+geo().rope_dim)*sizeof(uint16_t);
+        case KvFormat::F32: return (geo().kv_lora+geo().rope_dim)*sizeof(float);
+        default: throw std::invalid_argument("unknown Hy4 KV format");
+    }
+}
+
 Hy4Model::~Hy4Model() {
     for (auto& [name, t] : dev_) cudaFree(t.ptr);
     if (directions_) cudaFree(directions_);
@@ -108,6 +129,8 @@ model::Result Hy4Model::open(const model::LoadRequest& req) {
                 req.diag_tier_ram < 0 && req.diag_tier_vram < 0 && req.drafter_device < 0 && req.diag_dump.empty(),
                 "unsupported expert migration, diagnostic or drafting option");
         require(!req.vision || !pack_.vision.empty(), "--vision needs a vision/mmproj section");
+        kv_=parse_kv(req.kv);
+        require(kv_!=KvFormat::Invalid,"unknown Hy4 KV format");
         flags_ = req;
         const Geometry& g = geo();
         context_ = req.max_context > 0 ? req.max_context : 8192;

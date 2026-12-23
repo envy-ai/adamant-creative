@@ -55,6 +55,7 @@ private:
         float* ig = nullptr;
         uint16_t* pool = nullptr;
         size_t row_bytes = 0;
+        KvFormat format = KvFormat::Invalid;
         uint8_t* archive = nullptr;
         int ring = 0;
         float* mapped_iv = nullptr;

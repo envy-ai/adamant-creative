@@ -17,6 +17,45 @@ The optional `ablation` section contains pairs of FP32 directions for each of fo
 When present, the engine projects out both directions sequentially after each block's Engram step,
 before attention, and once before the output mixing step. This changes the predicted distribution.
 
+## Rotated integer caches
+
+`--kv int8-convrot` and `--kv int4-convrot` change indexed attention in the trunk and the
+prediction block. Local windows retain FP16. These switches work on the KV cache during inference.
+They leave model weights and expert routing logic unchanged.
+
+Split the 512 normalized latent channels into two groups of 256. Each group uses the tensor product
+of four copies of `(J - 2I) / 2`, where J is the 4 × 4 all-ones matrix. This regular Hadamard
+transform is orthogonal and self-inverse. Rotate the absorbed queries in the same basis. The same
+latent codes supply keys and values. Apply the transform once more to the weighted result before
+the value projection. The 64 rotary position channels stay in BF16 as in the FP8 cache.
+
+| Format | Block size | Scale | Signed codes | Bytes per row including positions |
+| --- | ---: | --- | --- | ---: |
+| INT8 | 128 | FP32 peak / 127 | −127 to 127 | 656 |
+| INT4 | 32 | FP16 peak / 7 | −7 to 7 | 416 |
+
+Each block uses its absolute peak. Round with the stored scale to nearest even, clipping to the
+signed range. A zero scale encodes zero throughout. INT4 stores the signed code plus eight with
+the even channel in the low nibble. Prompt attention expands a tile to FP16 and decode expands
+selected codes to FP32. Checkpoint IDs distinguish all formats even when row sizes coincide.
+Quantization is lossy. Switching formats can change outputs and automatic expert placement.
+See the [cache tests](../benchmarks/hy4-decode.md#rotated-integer-cache-comparison).
+
+On an RTX 4090 at 360 W, the synthetic 32-head attention test measured relative RMS error
+against unquantized FP32 attention over the same 12 queries. It includes a zero latent and an outlier.
+
+| Format | Relative RMS error |
+| --- | ---: |
+| FP16 | 0.0305% |
+| FP8 | 2.737% |
+| INT8 ConvRot | 0.653% |
+| INT4 ConvRot | 9.888% |
+
+The test compares the complete attention result, including arithmetic differences between kernels.
+It does not measure text quality. The packed-row CPU reference and single-row GPU comparisons
+passed for selected spans up to 2,048 cells. A 32-head rotation took 1.7 µs for one token.
+The matching BF16 model reference was unavailable for end-to-end PPL and KLD.
+
 ## Vision and positional state
 
 The projector is copied unchanged into the pack. At load time the encoder rearranges the FP32 merge

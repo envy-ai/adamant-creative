@@ -175,3 +175,32 @@ slots. There were 2,418 trunk slots. Two 240-token draws on the same 69-token st
 gave 20.7 and 23.2 t/s. Adaptive placement changed the wording despite seed 428. The red rectangle
 reused 65 of 66 tokens on repeat. A blue replacement reused 18 and changed the answer correctly.
 Across those five calls the engine staged 1,426 trunk rows and exchanged 1,342 experts.
+
+## Rotated integer cache comparison
+
+Development runs on the same RTX 4090 at 360 W and Ryzen 9 5950X. The rotated modes use the
+compact-cache procedure above, changing only `--kv` on a build with rotation support. FP8 and
+FP16 numbers are from the preceding runs. Expert slots vary with available VRAM, so these
+measurements include changes in expert placement. Each prefill has one sample and each decode
+rate combines two seeds. The near-full prompt repeats some text to exercise capacity.
+
+| Metric | FP16 | FP8 | INT8 ConvRot | INT4 ConvRot |
+| --- | ---: | ---: | ---: | ---: |
+| GPU KV at 131,072 | 1.80 GiB | 1.08 GiB | 1.08 GiB | 0.72 GiB |
+| Expert slots | 3,144 | 3,358 | 3,357 | 3,462 |
+| Cold 80,542 prefill | 958 t/s | 1,194 t/s | 1,009 t/s | 1,184 t/s |
+| 80,542 decode | 24.25 t/s | 23.46 t/s | 24.45 t/s | 25.26 t/s |
+| 130,202 decode | 23.82 t/s | 25.52 t/s | 24.65 t/s | 24.65 t/s |
+| Restore 130,201 tokens | 704 ms | 653 ms | 649 ms | 631 ms |
+
+Both rotated formats reused 130,201 tokens on repeat, retrieved the test key after a conversation
+switch and restored the long prompt on return. With adaptive placement the first 136 and 118
+characters respectively matched the first draw after restore. Peak host memory was 74.9 and
+74.4 GiB with no swap or file-backed experts. The near-full rates coincide after rounding.
+INT4 made another 360 MiB available at the cost of higher
+[synthetic attention error](../precision/hy4-flash.md#rotated-integer-caches).
+These samples do not show a consistent decode speed advantage for rotation near capacity.
+
+The same RTX 4090 at 360 W also ran INT4 ConvRot with dynamic vision, window 3, 128 draft
+slots and expert prefetch. Repeating the red rectangle reused 65 of 66 tokens. Changing the
+rectangle to blue reduced reuse to 18 tokens and produced the correct new color.

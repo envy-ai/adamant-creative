@@ -103,6 +103,17 @@ basalt serve --model Hy4-flash-Uncensored-Q3_K.basalt --gpu 0 --spec 0 --vision 
 ```
 
 `hy4_compact=1` uses 5.72 GiB of pinned history at this length, separate from the conversation
-cache. Indexed attention accepts `--kv fp8` to save more VRAM with reduced precision. The other
-choices are `fp16` and `f32`. Compare fixed slot counts and matching prompt chunks to isolate changes
-in [precision](../precision/hy4-flash.md). See the [measurements](../benchmarks/hy4-decode.md).
+cache. Keep `--kv fp16` for the default precision. Use `--kv f32` for full-width cells or replace
+the KV option in the example with one of these reduced-precision choices.
+
+| Option | Indexed cache row | Sliding window | Indexed bytes per row |
+| --- | --- | --- | ---: |
+| `--kv fp8` | Scaled FP8 | FP16 | 656 |
+| `--kv int8-convrot` | Rotated INT8 | FP16 | 656 |
+| `--kv int4-convrot` | Rotated INT4 | FP16 | 416 |
+
+The rotated formats are experimental. They work with or without compact storage. The model file
+stays unchanged. INT8 uses the same space as FP8. INT4 frees another 360 MiB at 131,072 tokens
+for this pack with speculation off. Lower precision can change the generated text. Use fixed
+expert placement, equal slot counts and matching prompt chunks to compare [precision](../precision/hy4-flash.md).
+See the [measurements](../benchmarks/hy4-decode.md).

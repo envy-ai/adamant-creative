@@ -9,6 +9,9 @@
 #include "models/hy4flash/vision_encoder.hpp"
 
 namespace basalt::models::hy4flash {
+// IDs are stored in conversation checkpoints. ID 4 holds the vision position records.
+enum class KvFormat : int { Invalid=0, Fp8=1, F32=2, Fp16=3, Rot8=5, Rot4=6 };
+KvFormat parse_kv(const std::string& name);
 struct DevTensor {
     void* ptr = nullptr;
     int type = 0;
@@ -39,12 +42,16 @@ public:
     core::ExpertCache& cache() { return cache_; }
     ngram::PleReader& engram_reader() { return engram_; }
     bool prepare_experts(std::string& err, uint64_t draft_bytes);
-    bool fp8() const { return flags_.kv == "fp8"; }
-    bool fp32() const { return flags_.kv == "f32"; }
+    bool fp32() const { return kv_==KvFormat::F32; }
+    KvFormat kv_format(bool local) const { return local && !fp32()?KvFormat::Fp16:kv_; }
+    bool packed_kv() const { return kv_==KvFormat::Fp8 || kv_==KvFormat::Rot8 || kv_==KvFormat::Rot4; }
+    int rotation_bits() const { return kv_==KvFormat::Rot8?8:kv_==KvFormat::Rot4?4:0; }
+    size_t kv_row_bytes(bool local) const;
     const float* directions() const { return directions_; }
     ImageEncoder& encoder() { return encoder_; }
 private:
     bool prepare_ram(const std::vector<std::pair<int32_t,int32_t>>& rank, std::string& err, uint64_t draft_bytes);
+    KvFormat kv_ = KvFormat::Fp16;
     Pack pack_;
     ImageEncoder encoder_;
     model::ModelDesc desc_;

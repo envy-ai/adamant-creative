@@ -76,8 +76,8 @@ public:
         return true;
     }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
-        if (!o.kv.empty() && o.kv != "fp8" && o.kv != "fp16" && o.kv != "f32") {
-            log::error("basalt hy4flash", "--kv expects fp16, fp8 or f32"); return 2;
+        if (parse_kv(o.kv)==KvFormat::Invalid) {
+            log::error("basalt hy4flash", "--kv expects fp16, fp8, f32, int8-convrot or int4-convrot"); return 2;
         }
         if (o.batch > 1 || o.spec > 8) {
             log::error("basalt hy4flash", "one session with a maximum window of eight tokens"); return 2;

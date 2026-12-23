@@ -232,6 +232,7 @@ struct Mtp::Impl {
                 (size_t)g.n_layers<window->items.size(),"missing next-token layer geometry");
         const auto& sw=window->items[g.n_layers];
         require(sw.is_number()?sw.num()==0:!sw.b,"prediction block must use indexed attention");
+        a.rot_bits=m.rotation_bits();
         a.heads=(int)heads->items[g.n_layers].num();
         require(a.heads>0 && a.heads%8==0 && g.idx_heads>0 && P>0 && D==128 && K>0 && max_drafts>0,"invalid geometry");
         a.nope=g.qk_dim-g.rope_dim; a.rope=g.rope_dim; a.rank=g.kv_lora;
@@ -291,7 +292,7 @@ struct Mtp::Impl {
         part=take<float>(E); draft_hidden=take<float>(E);
         qa=take<float>(Q); qan=take<float>(Q); q=take<float>(H*g.qk_dim); kv=rows(W);
         qc=take<float>(H*W); olat=take<float>(H*g.kv_lora); vo=take<float>(V); gate=take<float>(V);
-        const size_t kv_bytes=m.fp8()?kFp8RowBytes:(size_t)W*(m.fp32()?4:2);
+        const size_t kv_bytes=m.kv_row_bytes(false);
         kv_cells=take<uint8_t>((size_t)context*kv_bytes);
         ik=rows(D); ikn=rows(D); index_values=take<float>((size_t)raw_ring*D);
         index_gates=take<float>((size_t)raw_ring*D); pooled=take<uint16_t>((size_t)(context/P+1)*D);
@@ -337,7 +338,7 @@ struct Mtp::Impl {
         if (cache_only) {
             MlaArgs keys=a; keys.heads=0;
             const float* kvnorm=f("attn_kv_a_norm.weight",g.kv_lora);
-            if (m.fp8()) mla_prepare(nullptr,nullptr,kv,kvnorm,keys,pos,rows,0,nullptr,kv_cells,st);
+            if (m.packed_kv()) mla_prepare(nullptr,nullptr,kv,kvnorm,keys,pos,rows,0,nullptr,kv_cells,st);
             else if (m.fp32()) mla_prepare(nullptr,nullptr,kv,kvnorm,keys,pos,rows,0,nullptr,(float*)kv_cells,st);
             else mla_prepare(nullptr,nullptr,kv,kvnorm,keys,pos,rows,0,nullptr,(uint16_t*)kv_cells,st);
         }
@@ -360,7 +361,7 @@ struct Mtp::Impl {
         copy(meta,spans,sizeof(spans),cudaMemcpyHostToDevice);
         const auto& kb=qweight("attn_k_b.weight",a.nope,a.rank,H);
         const float* kvnorm=f("attn_kv_a_norm.weight",a.rank);
-        if (m.fp8()) mla_query(kb.ptr,q,kv,kvnorm,a,meta+2,1,0,qc,kv_cells,st);
+        if (m.packed_kv()) mla_query(kb.ptr,q,kv,kvnorm,a,meta+2,1,0,qc,kv_cells,st);
         else if (m.fp32()) mla_query(kb.ptr,q,kv,kvnorm,a,meta+2,1,0,qc,(float*)kv_cells,st);
         else mla_query(kb.ptr,q,kv,kvnorm,a,meta+2,1,0,qc,(uint16_t*)kv_cells,st);
         if (sparse) {
@@ -373,7 +374,7 @@ struct Mtp::Impl {
         }
         RowSpans rs; rs.firsts=meta; rs.counts=meta+1; rs.cells=sparse?selected:nullptr; rs.cells_stride=max_cells;
         const float* sinks=f("attn_sinks.weight",H);
-        if (m.fp8()) mla_attend(qc,kv_cells,rs,1,sinks,a,0,max_cells,attwork,olat,st);
+        if (m.packed_kv()) mla_attend(qc,kv_cells,rs,1,sinks,a,0,max_cells,attwork,olat,st);
         else if (m.fp32()) mla_attend(qc,(float*)kv_cells,rs,1,sinks,a,0,max_cells,attwork,olat,st);
         else mla_attend(qc,(uint16_t*)kv_cells,rs,1,sinks,a,0,max_cells,attwork,olat,st);
         q8_0_heads_gemv(qweight("attn_v_b.weight",a.rank,g.v_dim,H).ptr,olat,a.rank,H*a.rank,H,g.v_dim,a.rank,1,vo,st);
