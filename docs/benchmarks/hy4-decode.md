@@ -78,3 +78,49 @@ then reused 5,916 tokens after the question changed. The combined run borrowed a
 1,670 MiB of expert slots. Immediate seeded repeats matched, but their wording changed after
 intervening unseeded requests moved experts. Use retention for throughput and fixed placement
 for seeded comparisons. These runs do not isolate a consistent benefit from the extra switches.
+
+## Long-context baseline and follow-up plan
+
+Shodan development runs, one RTX 4090 at 360 W, 5950X, 131,072 context, ten seeds (428–437),
+speculation off. The same prose workload tokenized to 81,530 tokens on Qwen and 80,542 on Hy4.
+Local evidence under `/d/adamant-experiments/rose-128k/` is in `ada-overnight-1220/qp-stock`
+and `hy4-1222/{off,on}`. The binaries and model architectures differ. Rates divide total output
+tokens by total decode seconds.
+
+| Metric | Qwen3.8 Flash IQ3 | Hy4 Flash Q3_K |
+| --- | ---: | ---: |
+| Generation | 91.68 t/s | 15.52 t/s |
+| Time per token | 10.91 ms | 64.43 ms |
+| Routed layers × selections | 48 × 10 | 41 × 16 |
+| Mean expert size | 1.95 MiB | 3.48 MiB |
+| GPU slots | 7,492 | 850 |
+| Hits / lookups | 91.1% | 16.5% |
+| CPU routes / token | 41.35 | 547.77 |
+| Estimated CPU weight bytes / token | 85 MB | 2,000 MB |
+
+Hits exclude separately staged routes (13.37 per token for Qwen). Multiplying CPU routes by
+mean expert size gives roughly 24× the weight bytes, an estimate independent of actual DRAM counters.
+Hy4 used 7.5 GiB of FP16 KV. Its 850-slot cap reserved room for the matched prediction run.
+Explicit seeds froze Hy4's adaptive exchanges despite retention being requested. The warm short
+tests above had more slots and learned placement. The 200-token creativity task reached 16.18 t/s.
+Prompt reuse worked on 80,541 tokens. The expert tier had no disk spill.
+
+With window 3, prose reached 16.10 t/s (+3.7%) and creativity 16.82 t/s (+4.0%). Prose accepted
+59.6% of offered drafts but verified 1.34 rows per emitted token. The prediction block and its
+workspace cost about 1.9 GiB. All 20 full seeded answers differed across modes despite earlier short
+matches. Investigate fixed-layout parity separately from changes to placement and KV precision.
+
+1. Let explicitly requested retention learn on seeded calls. Provide a fixed-layout control. Keep
+   ordinary target draws for seeds and exclude rejected draft rows from learning.
+2. Compare FP16 and FP8 with automatic expert capacity. Protect the reserve, prompt loans and
+   restores. Measure pressure from sliding-window cells, indexed KV and indexer history.
+3. Adapt PCIe staging to measured wait cost, promote by demand and cost, and reuse placement across
+   requests. Keep every selected expert and its original weight bytes.
+4. Optimize CPU Q3_K and Q4_K, especially shared weight work across verification rows. Verify against
+   the existing implementation and CPU reference at real geometry before enabling.
+5. Investigate a smaller resident prediction tier. Measure draft cost, memory, acceptance and net
+   decode throughput. Recheck seed and prefix behavior with and without speculation.
+
+Use serial A/Bs with the saved workloads and counters. Check coherent retrieval and generation,
+actual slots, RAM, VRAM, prompt reuse and output parity. Keep uncertain tradeoffs selectable.
+25–35 t/s on long context is an exploratory target and remains unverified.
