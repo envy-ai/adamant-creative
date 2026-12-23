@@ -402,9 +402,9 @@ std::vector<uint8_t> synthetic_blob(const cpu::NativeFmt& f, int seed) {
         }
         ggml_quantize_chunk((ggml_type) type, w.data(), dst, 0, rows, cols);
     };
-    quant(f.gu_type, FF, H, blob.data());
-    quant(f.gu_type, FF, H, blob.data() + f.up_off);
-    quant(f.d_type, H, FF, blob.data() + f.down_off);
+    quant(f.gu_type, f.n_ff, f.n_embd, blob.data());
+    quant(f.gu_type, f.n_ff, f.n_embd, blob.data() + f.up_off);
+    quant(f.d_type, f.n_embd, f.n_ff, blob.data() + f.down_off);
     return blob;
 }
 
@@ -979,10 +979,12 @@ int check_cpu_pair(int gu, int dn, int seed) {
     int failures = 0;
     cpu::NativeFmt f;
     std::string err;
-    if (!cpu::native_fmt(gu, dn, H, FF, f, err)) {
+    const bool hy4 = (gu == GGML_TYPE_Q3_K || gu == GGML_TYPE_Q4_K) && dn == GGML_TYPE_Q4_K;
+    if (!cpu::native_fmt(gu, dn, hy4 ? 1536 : H, hy4 ? 1536 : FF, f, err)) {
         std::printf("%s/%s: %s\n", ggml_type_name((ggml_type) gu), ggml_type_name((ggml_type) dn), err.c_str());
         return 1;
     }
+    const int64_t H = f.n_embd, FF = f.n_ff;
     const std::vector<uint8_t> blob = synthetic_blob(f, seed);
     const auto* tg = ggml_get_type_traits((ggml_type) gu);
     const auto* td = ggml_get_type_traits((ggml_type) dn);
