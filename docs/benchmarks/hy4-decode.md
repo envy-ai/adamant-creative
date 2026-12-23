@@ -124,3 +124,54 @@ matches. Investigate fixed-layout parity separately from changes to placement an
 Use serial A/Bs with the saved workloads and counters. Check coherent retrieval and generation,
 actual slots, RAM, VRAM, prompt reuse and output parity. Keep uncertain tradeoffs selectable.
 25–35 t/s on long context is an exploratory target and remains unverified.
+
+## Compact cache at 131,072 tokens
+
+Development A/B on one RTX 4090 at 360 W with a Ryzen 9 5950X. Use the
+[long-context settings](../models/hy4-flash.md#long-context) plus `hy4_profile=1`.
+Each KV format starts with a fresh process, automatic expert capacity, no vision, no speculation
+and the same 8 GiB conversation budget. No expert weights were requantized. The 5.72 GiB of
+pinned local history and raw index projections is separate from the conversation budget.
+
+For each format, draw 512 tokens for seeds 428 and 429 on the 80,542-token prose prompt.
+Then draw 384 tokens per seed after inserting a repeated excerpt before the final 4,096 characters
+of the user turn. The resulting stress prompt has 130,202 tokens. Its first call reuses 79,666.
+Both repeats reuse all but the last prompt token. Rates pool output tokens over decode seconds.
+The original 15.52 t/s control used ten full answers and different placement. These short runs
+measure the combined changes. They cannot isolate each optimization or establish quality parity.
+
+| Metric | FP16 | FP8 |
+| --- | ---: | ---: |
+| GPU KV | 1.8 GiB | 1.1 GiB |
+| Expert slots | 3,144 | 3,358 |
+| Expert RAM | 60.57 GiB | 59.84 GiB |
+| Cold prose prefill | 958 t/s | 1,194 t/s |
+| Prose decode | 24.25 t/s | 23.46 t/s |
+| Near-full decode | 23.82 t/s | 25.52 t/s |
+| Free VRAM after generation | 2,116 MiB | 2,114 MiB |
+| Peak host memory | 76.2 GiB | 74.9 GiB |
+| Restore 130,201 tokens | 704 ms | 653 ms |
+
+Both runs switched to a key retrieval prompt, then returned to the near-full prompt.
+Both recovered the key, restored the long checkpoint and matched their own first 60 characters
+after restore. Neither used swap or file-backed experts. FP8 saved another 744 MiB for the index
+layers. It won near capacity in this sample, while FP16 generated slightly faster on the original
+prose prompt. Cold prefill favored FP8, but adding the last 50,536 tokens took 49.5 s versus
+45.4 s for FP16. One prefill per mode does not establish a general speed advantage. The two formats
+produced different text. No matching BF16 reference was available to score the change.
+
+In a separate fixed-layout check at 850 slots and FP16, the original non-speculative server and
+compact `--spec 3` with `hy4_mtp_slots=128,hy4_fixed=1,hy4_cpu=1` matched on 128 creative
+and 96 story tokens with seed 428. The creative run accepted 55 of 97 draft tokens. It served
+1,290 prediction expert hits and loaded 1,014 experts (3.08 GB). Draft expert VRAM fell
+from 1,557 to 389 MB at a cost of 1,557 MB of pinned RAM. The 1,455 → 657 → 1,455 token
+retrieval sequence returned the key on each turn, with 643 and 1,454 tokens reused after the cut.
+The historical runs borrowed different expert slots during prefill. Their logical MMQ ordering
+can now stay fixed during a loan. The short matches do not establish full seeded identity.
+
+A separate 131,072-capacity smoke check on the same RTX 4090 at 360 W used compact FP16,
+dynamic vision, retention, prefetch, graph replay, L2 prefetch, AVX2 and window 3 with 128 draft
+slots. There were 2,418 trunk slots. Two 240-token draws on the same 69-token story prompt
+gave 20.7 and 23.2 t/s. Adaptive placement changed the wording despite seed 428. The red rectangle
+reused 65 of 66 tokens on repeat. A blue replacement reused 18 and changed the answer correctly.
+Across those five calls the engine staged 1,426 trunk rows and exchanged 1,342 experts.
