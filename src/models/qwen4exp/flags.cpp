@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <charconv>
 #include <cstdlib>
 #include <sstream>
 #include <string>
@@ -38,6 +39,20 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
     else if (a == "--ple-inflight") o.ple_inflight = std::atoi(args.next("--ple-inflight"));
     else if (a == "--ple-delay-us") o.ple_delay_us = std::atof(args.next("--ple-delay-us"));
     else if (a == "--kv") o.kv = args.next("--kv");
+    else if (a == "--kv-noise" || a == "--kv-noise-seed") {
+        const std::string value = args.next(a.c_str());
+        const char* end = value.data() + value.size();
+        const bool seed = a == "--kv-noise-seed";
+        const auto result = seed ? std::from_chars(value.data(), end, o.kv_noise_seed)
+                                 : std::from_chars(value.data(), end, o.kv_noise);
+        if (result.ec != std::errc{} || result.ptr != end ||
+            (!seed && (!std::isfinite(o.kv_noise) || o.kv_noise < 0 || o.kv_noise > 1))) {
+            log::error("basalt", "%s expects %s", a.c_str(), seed ? "a uint32" : "a finite peak from 0 to 1");
+            code = 2;
+        }
+        if (seed) o.kv_noise_seed_given = true;
+        else o.kv_noise_given = true;
+    }
     else if (a == "--kv-resident") o.kv_resident = std::atoll(args.next("--kv-resident"));
     else if (a == "--no-capture") o.no_capture = true;
     else if (a == "--no-pool") o.no_pool = true;

@@ -11,6 +11,7 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "kv_noise.cuh"
 
 #include <cmath>
 #include <cstdio>
@@ -78,20 +79,18 @@ __device__ __forceinline__ void rope_row(float* row, int pos, int d, const RopeA
 // kv_q8.cu's kv_append_q8_kernel for one row of one KV head: thread d holds value d; groups of 64 are warp pairs
 __device__ __forceinline__ void append_q8_row(float x, int d, long long pos, int h, int n_kv_heads, int page_size,
                                               const int32_t* table, int8_t* codes, uint16_t* scales, int8_t* host_codes,
-                                              uint16_t* host_scales, float* wmax) {
+                                              uint16_t* host_scales, float* wmax, KvNoise noise, bool value) {
     const int groups = HD / KV_Q8_GROUP, g = d / KV_Q8_GROUP, t = d % KV_Q8_GROUP;
     float a = abs_ieee(x);
+    float* const warp_sums = wmax + THREADS / 32;
+    kv_q8_warp_abs_sum(a, warp_sums, d, noise);
     for (int o = 16; o > 0; o >>= 1) a = max_ieee(a, __shfl_xor_sync(0xffffffffu, a, o));
     if ((d & 31) == 0) wmax[d >> 5] = a;
     __syncthreads();
     const float amax = max_ieee(wmax[2 * g], wmax[2 * g + 1]);
     const uint16_t sbits = f16_from_f32(div_ieee(amax, 127.0f));
     const float sf = f32_from_f16(sbits);
-    int q = 0;
-    if (sf > 0.0f) {
-        q = __float2int_rn(div_ieee(x, sf));
-        q = q < -127 ? -127 : (q > 127 ? 127 : q);
-    }
+    const int q = sf > 0 ? kv_q8_round(div_ieee(x, sf), sf, warp_sums + 2 * g, noise, pos, h, value, d) : 0;
     const long long page = (long long) table[pos / page_size];
     if (page >= 0) {
         const long long row = (page * n_kv_heads + h) * page_size + (pos % page_size);
@@ -179,9 +178,9 @@ __device__ __forceinline__ void kv_post_dev(const QsaDecKvPost& a, int n, int n_
         rope_row<TAB>(row, a.pos_k[t * (a.pos_stride > 0 ? a.pos_stride : n_kv) + h], d, ra);
         const float y = row[d];
         kp[d] = y;
-        append_q8_row(y, d, pos, h, n_kv, page_size, a.page_table, a.k_q, a.k_scale, a.host.k_q, a.host.k_scale, sums);
+        append_q8_row(y, d, pos, h, n_kv, page_size, a.page_table, a.k_q, a.k_scale, a.host.k_q, a.host.k_scale, sums, a.noise, false);
         const float v = a.vcur[((size_t) t * n_kv + h) * HD + d];
-        append_q8_row(v, d, pos, h, n_kv, page_size, a.page_table, a.v_q, a.v_scale, a.host.v_q, a.host.v_scale, sums);
+        append_q8_row(v, d, pos, h, n_kv, page_size, a.page_table, a.v_q, a.v_scale, a.host.v_q, a.host.v_scale, sums, a.noise, true);
         return;
     }
     if (a.tail_snap != nullptr)

@@ -69,7 +69,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         else
             kv_append(m.Kc, m.Vc, T, p0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
                       st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs,
-                      host_w, staged ? &m.stage : nullptr);
+                      host_w, staged ? &m.stage : nullptr, basalt::kernels::kv_noise_for(v.layer()));
     }
     split_q(m.Qf, m.q, T, m.cs);
     rms_rows(m.q, (const float*) wqn->data, T * NH, 256, 256, EPS, m.cs);

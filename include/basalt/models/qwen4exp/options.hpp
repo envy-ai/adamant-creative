@@ -15,6 +15,11 @@ struct ControlVectorFiles {
 };
 
 struct Options : CommonOptions {
+    float kv_noise = 0;
+    uint32_t kv_noise_seed = 0;
+    bool kv_noise_given = false;
+    bool kv_noise_seed_given = false;
+    bool int8_kv() const { return kv == "int8" || kv == "int8-convrot" || kv == "int8-noisy"; }
     std::string lora;
     float lora_scale = 1;
     bool lora_scale_given = false;

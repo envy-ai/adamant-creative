@@ -16,7 +16,7 @@ PLACEHOLDER = "YOUR_NAME"
 CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 SYSTEMS = ("Linux", "Windows", "WSL2")
 MODELS = ("Qwen3.8-Flash-Next",)   # the engine's model names (model_name of each adapter)
-KV_FORMATS = ("fp16", "int8", "q4_0", "k8v4")            # the --kv values the engine accepts
+KV_FORMATS = ("fp16", "int8", "int8-convrot", "int8-noisy", "q4_0", "k8v4")  # the --kv values the engine accepts
 
 
 def is_num(v):

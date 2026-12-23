@@ -42,6 +42,10 @@ uint64_t conversation_identity(const Options& o, const basalt::core::ModelGeomet
                   o.yarn_beta_fast, o.yarn_beta_slow, o.cvec_first, o.cvec_last, o.cvec_mode, o.cvec_single);
     std::string text = std::string("basalt conversation state kv ") + o.kv + " rope " +
                        o.rope_scaling + num + " mtp " + o.mtp + " vision_in_engine " + (o.vision_in_engine ? "1" : "0");
+    if (o.kv == "int8-noisy") {
+        std::snprintf(num, sizeof num, " noise-v1 %.9g seed %u", o.kv_noise, o.kv_noise_seed);
+        text += num;
+    }
     for (const auto& [path, scale] : o.cvec_files) text += " cvec " + path + " " + std::to_string(scale);
     if (o.cvec_decode_only && !o.cvec_files.empty()) text += " cvec-decode-only";
     uint64_t h = conversation_store_hash(text.data(), text.size(), 1);

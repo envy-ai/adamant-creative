@@ -32,12 +32,12 @@ build. Geometry: 2560 hidden, 4 hyper-connection streams, 48 layers (36 GDN, 12 
 | Token embedding | GGUF type; one row dequantized to fp32 per token | fp32 |
 | Output head | Q8_0 (NVFP4 pack) or Q6_K (IQ3_S pack) | two-stage in verify, see [head](#two-stage-verify-head) |
 | Drafter | Q8_0 and BF16 dense; Q2_0 experts in VRAM | proposes only; verify decides |
-| KV cache | int8-convrot (single-session default), int8 (batch default), fp16, q4_0, k8v4 | K/V dequantized to fp32; scores and softmax fp32 |
+| KV cache | int8-convrot (single-session default), int8 (batch default), int8-noisy, fp16, q4_0, k8v4 | K/V dequantized to fp32; scores and softmax fp32 |
 | GDN state and conv history | fp32 | fp32 |
 
-Both INT8 modes use one FP16 scale per 64 values. ConvRot rotates each 256-wide Q, K and V after
+All INT8 modes use one FP16 scale per 64 values. ConvRot rotates each 256-wide Q, K and V after
 positional encoding and rotates the attention output back before gating. This changes rounding and can
-change generated text. The two formats use distinct snapshot tags. See the [Ada comparison](ada.md#qwen38-flash-iq3_s-8-bit-cache-comparison)
+change generated text. Each format has a distinct snapshot tag. See the [Ada comparison](ada.md#qwen38-flash-iq3_s-8-bit-cache-comparison)
 for synthetic outlier error and throughput. The upstream measurements below do not cover ConvRot.
 
 Decode activations are int8 (q8_1) into every quantized matmul. The hc read stays fp32 (llama.cpp quantizes it to Q8_0).
@@ -46,6 +46,26 @@ The n-gram gather reads the table in the model pack, or the table in the GGUF se
 IQ4_NL, Q4_1, Q5_0, Q8_0 and BF16. Direct and RAM modes use the same dequantizer on the stored row bytes. A Q4_1 row is 100 bytes:
 five blocks of 32 values, each with an fp16 scale and minimum. The gather reconstructs each value in fp32 as
 `scale * code + minimum`. A BF16 row widens to fp32 exactly, preserving the stored values.
+
+### int8-noisy
+
+`--kv int8-noisy` uses plain INT8 storage and scales. Each K or V write adds uniform noise once before
+rounding and clipping. The peak is the mean absolute value of the 64 original values in each group
+times `--kv-noise` (0 to 1, default 0.1). Zero gives plain INT8. The `--kv-noise-seed` (uint32, default 0)
+is independent of sampling. Layer, logical position, head, K/V and channel select each draw.
+Chunking and page moves preserve the draws. Restores reuse the saved bytes. Disk snapshot identity
+includes the amount and seed.
+
+Run `python3 tests/models/qwen4exp/kernels/kv_noise_calibration.py` for the CPU simulation. Relative RMS
+attention output error against unquantized attention on eight Gaussian trials (8 queries, 512 keys,
+width 256) was 0.83% for INT8, 6.51% at the default noise level and 12.25% for rotated Q4_0.
+The endpoint midpoint was 6.54%. Scaling the first channel of each K/V group by 16 gave 5.15%, 8.26%
+and 15.22% respectively. The midpoint depends on the inputs. These numbers do not predict prose
+coherence. BF16 PPL/KLD is unmeasured.
+
+Development run on one RTX 4090 at 360 W, IQ3_S, `--spec 0`, three 512-token generations per length.
+At 4,096, 81,530 and 130,552 prompt tokens the default noise setting decoded at 100.8, 96.2 and 93.8 t/s.
+The earlier plain INT8 control gave 98.2, 96.6 and 93.2 t/s. Sequences differ, so this does not establish a speedup.
 
 ### Expert tiers
 

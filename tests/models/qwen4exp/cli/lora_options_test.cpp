@@ -1,5 +1,7 @@
+#include "basalt/model/flags.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
 #include "basalt/models/qwen4exp/shape.hpp"
+#include "models/qwen4exp/adapter.hpp"
 #include "models/qwen4exp/cli/options.hpp"
 
 using basalt::models::qwen4exp::Options;
@@ -38,6 +40,39 @@ int main() {
         o.kv = kv;
         if (cli::prepare_input_options(o)) return 12;
         if (o.kv != (std::string(kv).empty() ? "int8-convrot" : kv)) return 13;
+    }
+    {
+        Options o;
+        o.serve = true;
+        o.kv = "int8-noisy";
+        if (cli::prepare_input_options(o) || !o.int8_kv() || o.kv_noise != 0.1f) return 17;
+        for (const char* flag : {"--kv-noise", "--kv-noise-seed"}) {
+            for (const char* value : {"0", "1", "0.05", "-1", "nan", "1junk", "4294967295", "4294967296", "1.01"}) {
+                char* argv[] = {const_cast<char*>(flag), const_cast<char*>(value)};
+                int i = 0, code = 0;
+                basalt::model::FlagArgs args(2, argv, i);
+                Options parsed;
+                if (!qw::parse_flag(flag, args, parsed, code) || i != 1) return 18;
+                const bool seed = std::string(flag) == "--kv-noise-seed";
+                const std::string v(value);
+                const bool valid = v == "0" || v == "1" || v == (seed ? "4294967295" : "0.05");
+                if ((code == 0) != valid) return 19;
+                if (seed ? !parsed.kv_noise_seed_given : !parsed.kv_noise_given) return 20;
+                if (!valid) continue;
+                parsed.serve = true;
+                parsed.kv = "int8-noisy";
+                if (cli::prepare_input_options(parsed)) return 22;
+                if (seed ? parsed.kv_noise_seed != std::stoul(v) : parsed.kv_noise != std::stof(v)) return 23;
+            }
+        }
+        for (bool seed : {false, true}) {
+            Options wrong;
+            wrong.serve = true;
+            wrong.kv = "int8";
+            wrong.kv_noise_given = !seed;
+            wrong.kv_noise_seed_given = seed;
+            if (!cli::prepare_input_options(wrong)) return 21;
+        }
     }
     Options options;
     if (options.pipeline_cpu || options.pair_prefill || options.lend_head || options.exclusive_merged) return 7;

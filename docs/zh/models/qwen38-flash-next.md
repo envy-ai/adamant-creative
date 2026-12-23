@@ -21,6 +21,8 @@
 
 - **上下文：** `--max-context`，默认 8,192。KV 缓存随它增长。单会话默认使用 `--kv int8-convrot`，显存占用与普通 `int8` 相同。
   多槽批处理（包括双槽编辑）使用未旋转的 `int8`。单会话也可选择 `int8`、`fp16`、`q4_0` 或 `k8v4`（[精度](../precision/qwen38-flash-next.md#实测成本)）。
+- 可用 `--kv int8-noisy --kv-noise 0.1 --kv-noise-seed 0` 对 K 和 V 加入可复现的随机噪声。
+  幅度为各组绝对值均值的 0 到 1 倍。设为 0 可得到普通 INT8。见[校准结果](../precision/qwen38-flash-next.md#int8-noisy)。
 - **专家：** 主卡的缓存持有被路由最多的那部分，其余在系统 RAM，自适应层随会话变化搬动它们
   （[自适应层](../configuration/adaptive.md)）。
 - **RAM：** 在 RAM 副本之前，每个槽位的 checkpoint 块被分配，页锁定提示词缓冲的 RAM 被留出：最大块上的 PLE 行、

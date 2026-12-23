@@ -134,9 +134,15 @@ std::optional<int> prepare_input_options(Options& o) {
         basalt::log::error("basalt generate", "--batch needs unrotated K/V (--kv int8)");
         return 2;
     }
+    if (o.kv == "int8-noisy") {
+        if (!o.kv_noise_given) o.kv_noise = 0.1f;
+    } else if (o.kv_noise_given || o.kv_noise_seed_given) {
+        basalt::log::error("basalt generate", "--kv-noise and --kv-noise-seed require --kv int8-noisy");
+        return 2;
+    }
     if (o.kv == "q4") o.kv = "q4_0";
-    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "int8-convrot" && o.kv != "q4_0" && o.kv != "k8v4") {
-        basalt::log::error("basalt generate", "--kv must be fp16, int8, int8-convrot, q4_0 or k8v4");
+    if (o.kv != "fp16" && !o.int8_kv() && o.kv != "q4_0" && o.kv != "k8v4") {
+        basalt::log::error("basalt generate", "--kv must be fp16, int8, int8-convrot, int8-noisy, q4_0 or k8v4");
         return 2;
     }
     return std::nullopt;

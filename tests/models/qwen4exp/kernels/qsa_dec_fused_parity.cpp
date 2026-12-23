@@ -99,6 +99,7 @@ int main(int argc, char** argv) {
     rnd(knorm, HD, 0.2f, 1.f); rnd(iknorm, ID, 0.2f, 1.f); rnd(qnorm, HD, 0.2f, 1.f); rnd(iqnorm, ID, 0.2f, 1.f);
     cudaStream_t cs;
     ck(cudaStreamCreate(&cs), "stream");
+    k::KvNoise noise{};
     auto run = [&](int which, int n, bool bench_only) {
         State& x = st[which];
         float* kc = kcur[which];
@@ -113,7 +114,7 @@ int main(int argc, char** argv) {
             k::copy_from_mapped(x.snap, x.tail, TS, cs);
             for (int t = 0; t < n; ++t)
                 k::kv_append_q8_step(x.kq, x.vq, x.ks, x.vs, d_table, steps + t * k::kStepCount, kc + t * NKV * HD,
-                                     vcur + t * NKV * HD, s, cs, &hp);
+                                     vcur + t * NKV * HD, s, cs, &hp, noise);
             const k::QsaIndexerBuffers ib{x.tail, x.dead, x.pooled, x.bpos};
             for (int t = 0; t < n; ++t)
                 k::native_qsa_indexer_append(raw + t * ID, steps + t * k::kStepCount + k::kStepPos, 0, iknorm, 1e-6f, ib,
@@ -129,7 +130,7 @@ int main(int argc, char** argv) {
             a.kcur = kc; a.vcur = vcur; a.pos_k = pos_k; a.k_norm = knorm; a.steps = steps;
             a.k_q = x.kq; a.v_q = x.vq; a.k_scale = x.ks; a.v_scale = x.vs; a.page_table = d_table; a.host = hp;
             a.idx_raw = raw; a.idx_k_norm = iknorm; a.tail = x.tail; a.dead = x.dead; a.pooled = x.pooled;
-            a.block_pos = x.bpos; a.tail_snap = x.snap; a.max_cells = max_cells; a.eps = 1e-6f;
+            a.block_pos = x.bpos; a.tail_snap = x.snap; a.max_cells = max_cells; a.eps = 1e-6f; a.noise = noise;
             if (split) {   // the indexer part, then the K/V part
                 a.part = 2;
                 k::qsa_dec_kv_post(a, n, s, sc, cs);
@@ -164,6 +165,7 @@ int main(int argc, char** argv) {
             rnd(raw, (size_t) n * ID, 2.0f);
             rnd(qfull, (size_t) n * NH * 2 * HD, 1.2f);
             rnd(qidx0, (size_t) n * IQ * ID, 1.2f);
+            noise = rep % 2 ? k::KvNoise{0.1f, 193u} : k::KvNoise{};
             for (int w = 0; w < 2; ++w) {
                 cpy(kcur[w], kcur0, (size_t) n * NKV * HD);
                 cpy(qidx[w], qidx0, (size_t) n * IQ * ID);

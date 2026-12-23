@@ -9,6 +9,8 @@
 // INT8 K/V without rotation only (qsa_dec_kv_post_supported).
 #pragma once
 
+#include "basalt/models/qwen4exp/kernels/kv_noise.hpp"
+
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/rope_scaling.hpp"
@@ -35,6 +37,7 @@ struct QsaDecKvPost {
     float* tail_snap = nullptr;         ///< non-null: the tail ((idx_block - 1) * idx_dim) copied here first
     int max_cells = 0;
     float eps = 1e-6f;
+    KvNoise noise{};
     int part = 0;                       ///< 0: K/V rows and indexer; 1: K/V rows only; 2: indexer only
 };
 
