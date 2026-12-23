@@ -58,7 +58,14 @@ encoder took 2.114 ms for 40 × 24 patches including transfers.
 ## Generation and verification
 
 The CPU can use the existing AVX2 Q8_K activation converter before Q4_K down projections with
-Q3_K or Q4_K gate weights. Packed weights stay unchanged. Staging or swapping a routed expert can
+Q3_K or Q4_K gate weights. Packed weights stay unchanged. With
+`--exp hy4_cpu=1` the clamped 1536-wide path reuses unpacked Q3_K gate/up weights across rows
+and shares Q4_K gate/up and down work on multiple rows. The single-row Q4_K path is unchanged.
+On a Ryzen 9 5950X (CPU only), `hy4_kq_test` matched the AVX2 dots and clamped results bitwise
+for groups of 1, 2, 3, 4, 8 and 9. With four rows the Q3_K gate/up time fell from 637 to 398 µs
+and Q4_K from 508 to 428 µs. These are isolated kernel measurements.
+
+Staging or swapping a routed expert can
 change activation rounding. A seed freezes these decisions for that request. It preserves the
 placement left by earlier requests. Compare fresh starts with the same slot count and cache history.
 

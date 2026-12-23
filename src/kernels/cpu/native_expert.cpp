@@ -22,6 +22,13 @@ namespace {
 
 const ggml_type_traits_cpu* traits(int type) { return ggml_get_type_traits_cpu((ggml_type) type); }
 
+bool hy4_kq_enabled(const NativeFmt& f) {
+    static const bool enabled = cpu_avx2_ok() && basalt::core::exp_flag("hy4_cpu") == 1;
+    return enabled && f.n_embd == 1536 && f.n_ff == 1536 && f.swiglu_limit > 0.f &&
+        f.gu_type == f.up_type && (f.gu_type == GGML_TYPE_Q3_K || f.gu_type == GGML_TYPE_Q4_K) &&
+        f.d_type == GGML_TYPE_Q4_K;
+}
+
 // The gate/up rows through ggml's single-token dot; LIMITED applies the SwiGLU limit (gate capped, up clamped).
 template<bool LIMITED>
 void gu_rows_ggml(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff, int r0,
@@ -172,6 +179,10 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
 
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1) {
+    if (hy4_kq_enabled(f) && (f.gu_type == GGML_TYPE_Q3_K || nt > 1)) {
+        kq256_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1, f.swiglu_limit);
+        return;
+    }
     // The multi-token kernels decode the weights once for all tokens; the single-token ggml dot below serves the
     // formats without one.  A token's rows round the same alone as in a group, so greedy output does not depend on
     // the number of drafts in a window.  A format with only an AVX-2 kernel (IQ4_XS) takes it on AVX-2 CPUs
@@ -194,7 +205,7 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         else gu_rows_ggml<false>(f, blob, act, nt, ff, r0, r1, 1.f, 1.f);
         return;
     }
-    // the multi-token kernels have the plain SwiGLU built in: a limited layer takes the ggml dot below
+    // the i-quant multi-token kernels have the plain SwiGLU built in
     if (f.swiglu_limit <= 0.f && (iq512_supported(f.gu_type) || (!cpu512 && iq256_supported(f.gu_type)))) {
         if (avx512 && iq512_supported(f.gu_type)) {
             iq512_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
@@ -239,6 +250,11 @@ void native_gu_dot_rows(const NativeFmt& f, const uint8_t* blob, const void* con
     static const bool avx512 = cpu_avx512_ok(), avx2 = cpu_avx2_ok();
     const int n = (int) f.n_embd;
     const uint8_t* u = blob + f.up_off;
+    if (hy4_kq_enabled(f) && (f.gu_type == GGML_TYPE_Q3_K || nt > 1)) {
+        kq256_rows(f.gu_type, blob, f.gu_row, n, act, nt, gate, r0, r1);
+        kq256_rows(f.up_type, u, f.up_row, n, act, nt, up, r0, r1);
+        return;
+    }
     if (f.up_act_off == 0 && f.swiglu_limit <= 0.f && !f.tail) {
         if (avx512 && iq512_supported(f.gu_type) && iq512_supported(f.up_type)) {
             iq512_rows(f.gu_type, blob, f.gu_row, n, act, nt, gate, r0, r1);
@@ -273,6 +289,10 @@ void native_gu_dot_rows(const NativeFmt& f, const uint8_t* blob, const void* con
 
 void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out,
                       int r0, int r1) {
+    if (nt > 1 && hy4_kq_enabled(f)) {
+        kq256_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
+        return;
+    }
     // IQ4_NL down rows: the AVX-2 multi-token kernel decodes the nibbles once per block instead of once per token;
     // the ggml dot is single-token.
     if (cpu_avx2_ok() && f.d_type == 20 && iq4nl256_fits((int) f.n_ff)) {   // the same rule as the gate/up rows

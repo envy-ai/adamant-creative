@@ -1625,6 +1625,11 @@ if(BUILD_TESTING)
   add_executable(avx_bench tests/kernels/cpu/avx_bench.cpp)
   target_link_libraries(avx_bench PRIVATE kernels_cpu)
 
+  add_executable(hy4_kq_test tests/kernels/cpu/hy4_kq_test.cpp)
+  target_link_libraries(hy4_kq_test PRIVATE kernels_cpu)
+  basalt_cpu_test(NAME hy4_kq_test COMMAND hy4_kq_test)
+  set_tests_properties(hy4_kq_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "cpu;avx2")
+
   # needs the AVX-512 VNNI and VBMI instruction sets, which not every host has
 
   add_executable(nvfp4_cpu_rows_test tests/kernels/cpu/nvfp4_cpu_rows_test.cpp)

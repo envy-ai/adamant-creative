@@ -1,9 +1,7 @@
-// src/kernels/cpu/kq_avx2.cpp - Unsloth UD-Q4_K_XL's expert rows (Q4_K gate/up, Q5_1 and Q8_0 down) for several
-// tokens at once, BIT-EXACT against ggml-cpu's own dot products.
+// Native Q3_K, Q4_K, Q5_1 and Q8_0 expert dot products sharing weight-side work across tokens.
 //
 // ggml-cpu is built for AVX2 here (PORTABLE: GGML_AVX2=ON, GGML_AVX512=OFF), so its vec_dot for these formats
-// is the __AVX2__ branch of ggml-cpu/arch/x86/quants.c: ggml_vec_dot_q4_K_q8_K, ggml_vec_dot_q5_1_q8_1,
-// ggml_vec_dot_q8_0_q8_0.  The functions below are those branches with the loop over tokens moved inside the loop
+// is the __AVX2__ branch of ggml-cpu/arch/x86/quants.c.  The functions below have the loop over tokens moved inside the loop
 // over blocks: everything that depends only on the weights (the 4-bit unpacking, the 6-bit scales and mins, the
 // fifth bits, the absolute values of the Q8_0 weights, the fp16 scales) is done once per block, and every token then
 // runs exactly ggml's integer chain and ggml's float operations in ggml's order - so each token's result is ggml's
@@ -12,6 +10,7 @@
 //
 // The gain is the weight-side work and the weight bytes, read once per verify window instead of once per token.
 #include "basalt/kernels/cpu/kq_avx2.hpp"
+#include "basalt/kernels/cpu/native_expert.hpp"
 
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP
@@ -80,6 +79,88 @@ alignas(32) const uint8_t k_shuffle[256] = {
     12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,
     14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15};
 inline __m256i get_scale_shuffle_k4(int i) { return _mm256_loadu_si256((const __m256i*) k_shuffle + i); }
+
+alignas(32) const uint8_t k_shuffle_q3[128] = {
+     0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,     2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3,
+     4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5,     6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7,
+     8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9,    10,11,10,11,10,11,10,11,10,11,10,11,10,11,10,11,
+    12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,    14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15};
+
+struct Q3PairBias {
+    __m256i group[8];
+};
+
+// A Q3 code is the unsigned packed value minus four. Precompute four times each Q8 pair sum
+// for reuse across output rows, retaining the signed dot's exact integer lanes even for Q8 code -128.
+const Q3PairBias* q3_pair_bias(const void* const* act, int nt, int nb) {
+    constexpr int MAX_BLOCKS = kNativeActBytes / sizeof(block_q8_K);
+    static thread_local Q3PairBias bias[MAXT * MAX_BLOCKS];
+    if (nb > MAX_BLOCKS) return nullptr;
+    const __m256i four = _mm256_set1_epi8(4);
+    for (int t = 0; t < nt; ++t) {
+        const auto* y = static_cast<const block_q8_K*>(act[t]);
+        for (int i = 0; i < nb; ++i)
+            for (int j = 0; j < 8; ++j) {
+                const __m256i q8 = _mm256_loadu_si256((const __m256i*) (y[i].qs + 32*j));
+                bias[(size_t) t*nb+i].group[j] = _mm256_maddubs_epi16(four, q8);
+            }
+    }
+    return bias;
+}
+
+// Q3_K x Q8_K: share the unpacked codes and scales over tokens, preserving ggml's vector reduction.
+template<int FIXED_T, bool PRECOMPUTED = true>
+void q3k_dot(const block_q3_K* x, int nb, const void* const* act, int count, const Q3PairBias* bias, float* res) {
+    const int nt = FIXED_T ? FIXED_T : count;
+    const __m256i m3 = _mm256_set1_epi8(3), mone = _mm256_set1_epi8(1);
+    constexpr uint32_t kmask1 = 0x03030303, kmask2 = 0x0f0f0f0f;
+    __m256 acc[FIXED_T ? FIXED_T : MAXT];
+    for (int t = 0; t < nt; ++t) acc[t] = _mm256_setzero_ps();
+    for (int i = 0; i < nb; ++i) {
+        uint32_t aux[3];
+        std::memcpy(aux, x[i].scales, 12);
+        __m128i scales128 = _mm_set_epi32(
+            ((aux[1] >> 4) & kmask2) | (((aux[2] >> 6) & kmask1) << 4),
+            ((aux[0] >> 4) & kmask2) | (((aux[2] >> 4) & kmask1) << 4),
+            (aux[1] & kmask2) | (((aux[2] >> 2) & kmask1) << 4),
+            (aux[0] & kmask2) | ((aux[2] & kmask1) << 4));
+        const __m256i all_scales = _mm256_cvtepi8_epi16(_mm_sub_epi8(scales128, _mm_set1_epi8(32)));
+        const __m128i lo = _mm256_extracti128_si256(all_scales, 0), hi = _mm256_extracti128_si256(all_scales, 1);
+        const __m256i scales[2] = {
+            _mm256_inserti128_si256(_mm256_castsi128_si256(lo), lo, 1),
+            _mm256_inserti128_si256(_mm256_castsi128_si256(hi), hi, 1)};
+        __m256i hbits = _mm256_loadu_si256((const __m256i*) x[i].hmask);
+        __m256i sumi[FIXED_T ? FIXED_T : MAXT];
+        for (int t = 0; t < nt; ++t) sumi[t] = _mm256_setzero_si256();
+        for (int j = 0; j < 2; ++j) {
+            __m256i qbits = _mm256_loadu_si256((const __m256i*) (x[i].qs + 32*j));
+            for (int k = 0; k < 4; ++k) {
+                const int group = 4*j+k;
+                const __m256i scale = _mm256_shuffle_epi8(scales[j],
+                    _mm256_loadu_si256((const __m256i*) k_shuffle_q3 + k));
+                const __m256i q3 = _mm256_or_si256(_mm256_and_si256(qbits, m3),
+                    _mm256_slli_epi16(_mm256_and_si256(hbits, mone), 2));
+                for (int t = 0; t < nt; ++t) {
+                    const auto* y = static_cast<const block_q8_K*>(act[t]) + i;
+                    const __m256i q8 = _mm256_loadu_si256((const __m256i*) (y->qs + 32*group));
+                    const __m256i prod = _mm256_maddubs_epi16(q3, q8);
+                    const __m256i offset = PRECOMPUTED ? bias[(size_t) t*nb+i].group[group] :
+                        _mm256_maddubs_epi16(_mm256_set1_epi8(4), q8);
+                    const __m256i signed_prod = _mm256_sub_epi16(prod, offset);
+                    sumi[t] = _mm256_add_epi32(sumi[t], _mm256_madd_epi16(scale, signed_prod));
+                }
+                qbits = _mm256_srli_epi16(qbits, 2);
+                hbits = _mm256_srli_epi16(hbits, 1);
+            }
+        }
+        const float xd = h2f(x[i].d);
+        for (int t = 0; t < nt; ++t) {
+            const float d = static_cast<const block_q8_K*>(act[t])[i].d * xd;
+            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi[t]), acc[t]);
+        }
+    }
+    for (int t = 0; t < nt; ++t) res[t] = hsum_float_8(acc[t]);
+}
 
 // ---- Q4_K x Q8_K (ggml_vec_dot_q4_K_q8_K, __AVX2__)
 void q4k_dot(const block_q4_K* x, int nb, const void* const* act, int nt, float* res) {
@@ -188,8 +269,21 @@ void q8_0_dot(const block_q8_0* x, int nb, const void* const* act, int nt, float
     for (int t = 0; t < nt; ++t) res[t] = hsum_float_8(acc[t]);
 }
 
-void dot_rows(int type, const uint8_t* row, int n, const void* const* act, int nt, float* res) {
+void dot_rows(int type, const uint8_t* row, int n, const void* const* act, int nt, const Q3PairBias* bias, float* res) {
     switch (type) {
+        case 11:
+            if (!bias) {
+                q3k_dot<0, false>((const block_q3_K*) row, n / QK_K, act, nt, bias, res);
+                break;
+            }
+            switch (nt) {
+                case 1: q3k_dot<1>((const block_q3_K*) row, n / QK_K, act, nt, bias, res); break;
+                case 2: q3k_dot<2>((const block_q3_K*) row, n / QK_K, act, nt, bias, res); break;
+                case 3: q3k_dot<3>((const block_q3_K*) row, n / QK_K, act, nt, bias, res); break;
+                case 4: q3k_dot<4>((const block_q3_K*) row, n / QK_K, act, nt, bias, res); break;
+                default: q3k_dot<0>((const block_q3_K*) row, n / QK_K, act, nt, bias, res); break;
+            }
+            break;
         case 12: q4k_dot((const block_q4_K*) row, n / QK_K, act, nt, res); break;
         case 7: q5_1_dot((const block_q5_1*) row, n / QK5_1, act, nt, res); break;
         case 8: q8_0_dot((const block_q8_0*) row, n / QK8_0, act, nt, res); break;
@@ -199,7 +293,7 @@ void dot_rows(int type, const uint8_t* row, int n, const void* const* act, int n
 
 }  // namespace
 
-bool kq256_supported(int type) noexcept { return type == 12 || type == 7 || type == 8; }
+bool kq256_supported(int type) noexcept { return type == 11 || type == 12 || type == 7 || type == 8; }
 
 void bf16_rows_dot_multi(const uint16_t* w, int rows, int cols, const float* x, int nt, float* out) {
     // each row is read once for all `nt` (<= 8) tokens: the router (2.6 MB per layer) streams once per prediction
@@ -217,15 +311,22 @@ void bf16_rows_dot_multi(const uint16_t* w, int rows, int cols, const float* x, 
 }
 
 void kq256_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
-                   float* const* ff, int r0, int r1) {
+                   float* const* ff, int r0, int r1, float swiglu_limit) {
     for (int t0 = 0; t0 < nt; t0 += MAXT) {
         const int m = nt - t0 < MAXT ? nt - t0 : MAXT;
+        const Q3PairBias* bias = type == 11 ? q3_pair_bias(act+t0, m, n / QK_K) : nullptr;
         float g[MAXT], u[MAXT];
         for (int r = r0; r < r1; ++r) {
-            dot_rows(type, blob + (size_t) r * gu_row, n, act + t0, m, g);
-            dot_rows(type, blob + up_off + (size_t) r * gu_row, n, act + t0, m, u);
+            dot_rows(type, blob + (size_t) r * gu_row, n, act + t0, m, bias, g);
+            dot_rows(type, blob + up_off + (size_t) r * gu_row, n, act + t0, m, bias, u);
             // native_gu_rows' own SwiGLU expression: the same bits as the per-token ggml path
-            for (int t = 0; t < m; ++t) ff[t0 + t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];
+            for (int t = 0; t < m; ++t) {
+                if (swiglu_limit > 0.f) {
+                    g[t] = std::fmin(g[t], swiglu_limit);
+                    u[t] = std::fmax(std::fmin(u[t], swiglu_limit), -swiglu_limit);
+                }
+                ff[t0 + t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];
+            }
         }
     }
 }
@@ -234,9 +335,10 @@ void kq256_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void*
                 int r0, int r1) {
     for (int t0 = 0; t0 < nt; t0 += MAXT) {
         const int m = nt - t0 < MAXT ? nt - t0 : MAXT;
+        const Q3PairBias* bias = type == 11 ? q3_pair_bias(act+t0, m, n / QK_K) : nullptr;
         float s[MAXT];
         for (int r = r0; r < r1; ++r) {
-            dot_rows(type, w + (size_t) r * row_bytes, n, act + t0, m, s);
+            dot_rows(type, w + (size_t) r * row_bytes, n, act + t0, m, bias, s);
             for (int t = 0; t < m; ++t) out[t0 + t][r] = s[t];
         }
     }
