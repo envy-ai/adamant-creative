@@ -32,8 +32,13 @@ Flash-Next 在哪里舍入、每种舍入要付出多少代价。方法与参考
 | Token embedding | GGUF 类型；每个 token 有一行反量化到 fp32 | fp32 |
 | 输出头 | Q8_0（NVFP4 pack）或 Q6_K（IQ3_S pack） | verify 中分两阶段，见[输出头](#两阶段验证头) |
 | 草稿器 | Q8_0 与 BF16 稠密；专家 Q2_0 常驻 VRAM | 只提出候选；由 verify 决定 |
-| KV cache | fp16（默认）、int8（每 64 个值一个 fp16 缩放因子）、q4_0、k8v4 | K/V 反量化到 fp32；分数与 softmax 为 fp32 |
+| KV cache | int8-convrot（单会话默认）、int8（批处理默认）、fp16、q4_0、k8v4 | K/V 反量化到 fp32；分数与 softmax 为 fp32 |
 | GDN 状态与卷积历史 | fp32 | fp32 |
+
+两种 INT8 模式均为每 64 个值保存一个 FP16 缩放因子。ConvRot 在位置编码后对每个 256 维的
+Q、K、V 做旋转，并在门控前对注意力输出做逆旋转。这会改变舍入结果，可能改变生成文本。
+两种格式使用不同的快照标识。合成离群值误差和吞吐量见 [Ada 对比](ada.md#qwen38-flash-iq3_s-的-8-位缓存对比)。
+下方的上游测量未覆盖 ConvRot。
 
 decode 的激活在每个量化 matmul 中都取 int8（q8_1）。hc 读取保持 fp32（llama.cpp 把它量化到 Q8_0）。
 

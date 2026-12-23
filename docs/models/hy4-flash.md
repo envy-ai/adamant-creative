@@ -29,7 +29,7 @@ from the first shard. The standalone tokenizer has different special-token suffi
 
 ```sh
 basalt serve --model Hy4-flash-Uncensored-Q3_K.basalt --gpu 0 --spec 0 \
-  --vision dynamic --max-context 32768 --kv fp16 --vram-reserve-mib 2048 --ram-reserve-mib 10240
+  --vision dynamic --max-context 32768 --kv int8-convrot --vram-reserve-mib 2048 --ram-reserve-mib 10240
 ```
 
 The engine places the highest-ranked experts in available VRAM after allocating the context.
@@ -97,14 +97,14 @@ This example uses one GPU context. Use the path to your own pack.
 
 ```sh
 basalt serve --model Hy4-flash-Uncensored-Q3_K.basalt --gpu 0 --spec 0 --vision off \
-  --max-context 131072 --kv fp16 --vram-reserve-mib 2048 --ram-reserve-mib 10240 \
+  --max-context 131072 --kv int8-convrot --vram-reserve-mib 2048 --ram-reserve-mib 10240 \
   --conversation-cache-mib 8192 --expert-retention \
   --exp hy4_compact=1,hy4_cpu=1,hy4_graph=1,hy4_l2=1
 ```
 
 `hy4_compact=1` uses 5.72 GiB of pinned history at this length, separate from the conversation
-cache. Keep `--kv fp16` for the default precision. Use `--kv f32` for full-width cells or replace
-the KV option in the example with one of these reduced-precision choices.
+cache. The default is `--kv int8-convrot`. Use `--kv fp16` for FP16 in both attention types
+or `--kv f32` for full-width cells. The table lists the compressed formats.
 
 | Option | Indexed cache row | Sliding window | Indexed bytes per row |
 | --- | --- | --- | ---: |

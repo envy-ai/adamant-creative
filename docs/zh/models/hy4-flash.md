@@ -28,7 +28,7 @@ GGUF 包含原始权重。使用 `--ablation` 打包后，每次加载都会启�
 
 ```sh
 basalt serve --model Hy4-flash-Uncensored-Q3_K.basalt --gpu 0 --spec 0 \
-  --vision dynamic --max-context 32768 --kv fp16 --vram-reserve-mib 2048 --ram-reserve-mib 10240
+  --vision dynamic --max-context 32768 --kv int8-convrot --vram-reserve-mib 2048 --ram-reserve-mib 10240
 ```
 
 引擎分配上下文后，将排名最高的专家放入剩余显存。其余专家尽量载入内存，超出部分从模型包读取。
@@ -87,14 +87,14 @@ CPU 处理未命中的专家，GPU 同时处理常驻专家。以下选项均保
 
 ```sh
 basalt serve --model Hy4-flash-Uncensored-Q3_K.basalt --gpu 0 --spec 0 --vision off \
-  --max-context 131072 --kv fp16 --vram-reserve-mib 2048 --ram-reserve-mib 10240 \
+  --max-context 131072 --kv int8-convrot --vram-reserve-mib 2048 --ram-reserve-mib 10240 \
   --conversation-cache-mib 8192 --expert-retention \
   --exp hy4_compact=1,hy4_cpu=1,hy4_graph=1,hy4_l2=1
 ```
 
 在此长度下，`hy4_compact=1` 使用 5.72 GiB 锁页历史内存，与对话缓存分开计算。
-保留 `--kv fp16` 使用默认精度。使用 `--kv f32` 存储全精度单元，也可将示例中的 KV 选项替换为
-以下低精度选项之一。
+默认使用 `--kv int8-convrot`。使用 `--kv fp16` 可让两种注意力均采用 FP16，
+使用 `--kv f32` 可存储全精度单元。下表列出压缩格式。
 
 | 选项 | 索引缓存行 | 滑动窗口 | 每个索引行的字节数 |
 | --- | --- | --- | ---: |

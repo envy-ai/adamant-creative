@@ -17,8 +17,8 @@ Sizes are on the card. The layout, and how to build a pack: [model file](../mode
 
 ## Memory
 
-- **Context:** `--max-context`, default 8,192. The KV cache grows with it. `--kv fp16` (default), `int8` (half the VRAM), `q4_0`
-  and `k8v4` trade precision for VRAM ([precision](../precision/qwen38-flash-next.md#measured-costs)).
+- **Context:** `--max-context`, default 8,192. The KV cache grows with it. Single sessions default to `--kv int8-convrot`, with the same VRAM cost as plain `int8`.
+  Multi-slot batches, including tandem editing, use unrotated `int8`. Single sessions can also select `int8`, `fp16`, `q4_0` or `k8v4` ([precision](../precision/qwen38-flash-next.md#measured-costs)).
 - **Experts:** the main card's cache holds the most routed ones, system RAM the rest, and an adaptive tier moves them as the
   conversation changes ([adaptive tier](../configuration/adaptive.md)).
 - **RAM:** before the RAM copy, the checkpoint blocks of every slot are allocated and the RAM of the page-locked prompt buffers

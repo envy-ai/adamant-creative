@@ -69,6 +69,51 @@ __global__ void fwht256_kernel(const float* __restrict__ src, float* __restrict_
     for (int i = 0; i < el_w; ++i) row_dst[i * warp_size + lane] = reg[i];
 }
 
+// Orthonormal (J - 2I)/2 tensor power, one warp per 256-value row.
+__global__ void convrot256_kernel(float* data, int64_t n_rows) {
+    constexpr int N = 256, W = 32, R = N / W;
+    const int64_t row = (int64_t) blockIdx.x * blockDim.y + threadIdx.y;
+    if (row >= n_rows) return;
+    const int lane = threadIdx.x;
+    float* values = data + row * N;
+    float reg[R];
+#pragma unroll
+    for (int i = 0; i < R; ++i) reg[i] = values[i * W + lane];
+
+    // Two factors use warp shuffles (index bit pairs 0/1 and 2/3).
+#pragma unroll
+    for (int shift = 0; shift < 4; shift += 2) {
+#pragma unroll
+        for (int i = 0; i < R; ++i) {
+            const float v = reg[i];
+            const float p = __shfl_xor_sync(0xffffffffu, v, 1 << shift);
+            const float s = __shfl_xor_sync(0xffffffffu, v + p, 2 << shift);
+            reg[i] = ((p - v) + s) * 0.5f;
+        }
+    }
+    // Factor spanning the top lane bit and the lowest register bit (index bits 4/5).
+#pragma unroll
+    for (int i = 0; i < R; i += 2) {
+        const float x = reg[i], y = reg[i + 1];
+        const float px = __shfl_xor_sync(0xffffffffu, x, 16);
+        const float py = __shfl_xor_sync(0xffffffffu, y, 16);
+        reg[i] = ((px - x) + (y + py)) * 0.5f;
+        reg[i + 1] = ((py - y) + (x + px)) * 0.5f;
+    }
+    // Last factor, entirely in registers (index bits 6/7).
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const float a = reg[i], b = reg[i + 2], c = reg[i + 4], d = reg[i + 6];
+        const float ab = a + b, cd = c + d;
+        reg[i] = ((b - a) + cd) * 0.5f;
+        reg[i + 2] = ((a - b) + cd) * 0.5f;
+        reg[i + 4] = ((d - c) + ab) * 0.5f;
+        reg[i + 6] = ((c - d) + ab) * 0.5f;
+    }
+#pragma unroll
+    for (int i = 0; i < R; ++i) values[i * W + lane] = reg[i];
+}
+
 // One 32-value group in one warp (lane = element), ggml's q4_0: d = (the value of largest |x|) / -8,
 // q = clamp(trunc(x / d + 8.5), 0, 15). Returns the scale bits; `byte` is lane t's packed byte for t < 16
 // (element t in the low nibble, t + 16 in the high one). Ties in |x| resolve to the larger value in EVERY lane,
@@ -189,6 +234,14 @@ void fwht256_cuda(const float* src, float* dst, int64_t n_rows, void* stream) {
     fwht256_kernel<<<dim3((unsigned) num_blocks), dim3(32, rows_per_block), 0, (cudaStream_t) stream>>>(
         src, dst, n_rows, 1.0f / 16.0f);
     check("fwht256 launch");
+}
+
+void convrot256_inplace_cuda(float* data, int64_t n_rows, void* stream) {
+    if (n_rows <= 0) return;
+    constexpr int rows_per_block = 4;
+    const unsigned blocks = (unsigned) ((n_rows + rows_per_block - 1) / rows_per_block);
+    convrot256_kernel<<<blocks, dim3(32, rows_per_block), 0, (cudaStream_t) stream>>>(data, n_rows);
+    check("convrot256 launch");
 }
 
 void kv_append_q4_step(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, const int32_t* step,

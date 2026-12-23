@@ -40,6 +40,15 @@ inline uint64_t kv_q4_bytes_per_cell(const QsaShapes& s) {
 void fwht256_cuda(const float* src, float* dst, int64_t n_rows, void* stream);
 inline void fwht256_inplace_cuda(float* data, int64_t n_rows, void* stream) { fwht256_cuda(data, data, n_rows, stream); }
 
+/// ConvRot: the fourth tensor power of (J - 2I)/2, an orthonormal self-inverse transform of 256 floats.
+void convrot256_inplace_cuda(float* data, int64_t n_rows, void* stream);
+
+/// Select the transform for a rotated KV format (INT8 ConvRot or Q4_0 Walsh-Hadamard).
+inline void kv_rotate256_inplace_cuda(bool int8, float* data, int64_t n_rows, void* stream) {
+    if (int8) convrot256_inplace_cuda(data, n_rows, stream);
+    else fwht256_inplace_cuda(data, n_rows, stream);
+}
+
 /// Append the (already rotated) cell at step[kStepPos]. With a host copy (KV streaming) it is written there too,
 /// and to VRAM only if its block is resident.
 void kv_append_q4_step(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, const int32_t* step,

@@ -51,7 +51,7 @@ public:
     ImageEncoder& encoder() { return encoder_; }
 private:
     bool prepare_ram(const std::vector<std::pair<int32_t,int32_t>>& rank, std::string& err, uint64_t draft_bytes);
-    KvFormat kv_ = KvFormat::Fp16;
+    KvFormat kv_ = KvFormat::Rot8;
     Pack pack_;
     ImageEncoder encoder_;
     model::ModelDesc desc_;

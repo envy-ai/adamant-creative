@@ -1,10 +1,44 @@
 #include "basalt/models/qwen4exp/options.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
 #include "models/qwen4exp/cli/options.hpp"
 
 using basalt::models::qwen4exp::Options;
 namespace cli = basalt::models::qwen4exp::cli;
 
 int main() {
+    namespace qw = basalt::models::qwen4exp;
+    struct ShapeRestore {
+        int saved = qw::shape_index();
+        ~ShapeRestore() { qw::active_shape_index_ref() = saved; }
+    } restore;
+    qw::active_shape_index_ref() = qw::kFlashShape;
+    {
+        Options o;
+        o.serve = true;
+        o.batch = 2;
+        if (cli::prepare_input_options(o) || o.kv != "int8") return 14;
+    }
+    {
+        Options o;
+        o.serve = true;
+        o.batch = 2;
+        o.kv = "int8-convrot";
+        if (!cli::prepare_input_options(o)) return 15;
+    }
+    for (int shape : {qw::kMoeShape, qw::kA3bShape}) {
+        qw::active_shape_index_ref() = shape;
+        Options o;
+        o.serve = true;
+        if (cli::prepare_input_options(o) || o.kv != "fp16") return 16;
+    }
+    qw::active_shape_index_ref() = qw::kFlashShape;
+    for (const char* kv : {"", "int8-convrot", "int8", "fp16", "q4_0", "k8v4"}) {
+        Options o;
+        o.serve = true;
+        o.kv = kv;
+        if (cli::prepare_input_options(o)) return 12;
+        if (o.kv != (std::string(kv).empty() ? "int8-convrot" : kv)) return 13;
+    }
     Options options;
     if (options.pipeline_cpu || options.pair_prefill || options.lend_head || options.exclusive_merged) return 7;
     options.pair_prefill = options.lend_head = true;

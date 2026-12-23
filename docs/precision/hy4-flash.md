@@ -19,7 +19,7 @@ before attention, and once before the output mixing step. This changes the predi
 
 ## Rotated integer caches
 
-`--kv int8-convrot` and `--kv int4-convrot` change indexed attention in the trunk and the
+The default `--kv int8-convrot` and optional `--kv int4-convrot` change indexed attention in the trunk and the
 prediction block. Local windows retain FP16. These switches work on the KV cache during inference.
 They leave model weights and expert routing logic unchanged.
 

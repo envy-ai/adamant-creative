@@ -86,10 +86,10 @@ void validate_weights(const Pack& pack) {
 
 }
 KvFormat parse_kv(const std::string& name) {
-    if (name.empty() || name=="fp16") return KvFormat::Fp16;
+    if (name=="fp16") return KvFormat::Fp16;
     if (name=="fp8") return KvFormat::Fp8;
     if (name=="f32") return KvFormat::F32;
-    if (name=="int8-convrot") return KvFormat::Rot8;
+    if (name.empty() || name=="int8-convrot") return KvFormat::Rot8;
     if (name=="int4-convrot") return KvFormat::Rot4;
     return KvFormat::Invalid;
 }

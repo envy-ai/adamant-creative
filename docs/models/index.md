@@ -15,7 +15,7 @@ switch. Several entries can share one address ([router](../configuration/models.
 | Chat, tools, thinking | yes; `<tool_call>` tools |
 | Reasoning effort | `none`, `low`, `medium`, `high`, `max` (`high` = `max`); a number is refused |
 | Images | `--vision dynamic`, a GPU number or `cpu` |
-| `--kv` | fp16 (default), int8, q4_0, k8v4 |
+| `--kv` | int8-convrot (single-session default), int8 (batch default), fp16, q4_0, k8v4 |
 | Cards | main card plus up to three expert-tier cards |
 | Layer split | yes, matched cards, priced at start |
 | Parallel slots | yes; each slot drafts |

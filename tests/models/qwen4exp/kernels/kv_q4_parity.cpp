@@ -94,6 +94,62 @@ int main() {
     std::mt19937 rng(42);
     std::normal_distribution<float> nd(0.0f, 1.0f);
 
+    // Compare the tensor-product H4 rotation with an independent CPU reference.
+    {
+        constexpr int rows = 6, dim = 256;
+        std::vector<float> input(rows * dim), reference, result(rows * dim);
+        for (float& x : input) x = nd(rng);
+        reference = input;
+        for (int row = 0; row < rows; ++row) {
+            for (int shift = 0; shift < 8; shift += 2) {
+                for (int base = 0; base < dim; ++base) {
+                    if (base & (3 << shift)) continue;
+                    float sum = 0, v[4];
+                    for (int j = 0; j < 4; ++j) {
+                        v[j] = reference[row * dim + base + (j << shift)];
+                        sum += v[j];
+                    }
+                    for (int j = 0; j < 4; ++j)
+                        reference[row * dim + base + (j << shift)] = sum * 0.5f - v[j];
+                }
+            }
+        }
+        float* device = dalloc<float>(input.size());
+        ck(cudaMemcpy(device, input.data(), input.size() * sizeof(float), cudaMemcpyHostToDevice), "H4 input");
+        k::convrot256_inplace_cuda(device, rows, nullptr);
+        ck(cudaMemcpy(result.data(), device, result.size() * sizeof(float), cudaMemcpyDeviceToHost), "H4 result");
+        float max_error = 0;
+        for (size_t i = 0; i < result.size(); ++i) {
+            if (!std::isfinite(result[i])) ++g_fail;
+            else max_error = std::max(max_error, std::fabs(result[i] - reference[i]));
+        }
+        std::printf("H4 CPU max error %.9g\n", max_error);
+        if (!(max_error <= 2e-6f)) ++g_fail;
+        k::convrot256_inplace_cuda(device, rows, nullptr);
+        ck(cudaMemcpy(result.data(), device, result.size() * sizeof(float), cudaMemcpyDeviceToHost), "H4 inverse");
+        max_error = 0;
+        for (size_t i = 0; i < result.size(); ++i) {
+            if (!std::isfinite(result[i])) ++g_fail;
+            else max_error = std::max(max_error, std::fabs(result[i] - input[i]));
+        }
+        std::printf("H4 inverse max error %.9g\n", max_error);
+        if (!(max_error <= 2e-6f)) ++g_fail;
+        cudaEvent_t start, end;
+        ck(cudaEventCreate(&start), "H4 event start");
+        ck(cudaEventCreate(&end), "H4 event end");
+        for (int i = 0; i < 30; ++i) k::convrot256_inplace_cuda(device, 2, nullptr);
+        ck(cudaEventRecord(start), "H4 benchmark start");
+        for (int i = 0; i < 1000; ++i) k::convrot256_inplace_cuda(device, 2, nullptr);
+        ck(cudaEventRecord(end), "H4 benchmark end");
+        ck(cudaEventSynchronize(end), "H4 benchmark sync");
+        float ms = 0;
+        ck(cudaEventElapsedTime(&ms, start, end), "H4 benchmark elapsed");
+        std::printf("H4 two heads: %.3f us/launch\n", ms);
+        ck(cudaEventDestroy(start), "H4 event destroy");
+        ck(cudaEventDestroy(end), "H4 event destroy");
+        ck(cudaFree(device), "H4 free");
+    }
+
     // -------------------------------------------------------------
     // Test 1: Orthonormal Fast Walsh-Hadamard Transform (D=256)
     // -------------------------------------------------------------

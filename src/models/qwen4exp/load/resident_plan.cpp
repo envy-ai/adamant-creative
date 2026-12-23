@@ -85,7 +85,8 @@ int resident_plan(Context& context) {
         setup.single_sequence = o.serve && o.batch <= 0 && *context.no_spec && !o.vision && !o.no_pool;
         setup.standard_routing = o.route_prior == 0 && o.route_tail_skip == 0;
         setup.layout = g.n_layers == 48 && g.n_expert == 512 && g.n_expert_used == 10 &&
-                       g.n_embd == 2560 && g.n_ff == 640 && o.kv == "int8" && o.kv_resident == 0 &&
+                       g.n_embd == 2560 && g.n_ff == 640 && (o.kv == "int8" || o.kv == "int8-convrot") &&
+                       o.kv_resident == 0 &&
                        iq3::matches_formats(basalt::kernels::cpu::expert_layout().fmt);
         setup.quota = quota;
         int ordinal = -1;

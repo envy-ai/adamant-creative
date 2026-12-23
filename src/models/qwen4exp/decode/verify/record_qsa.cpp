@@ -170,9 +170,9 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     } else {
         if (qb) norm_rope(v_.kcur_, wkn, (int) (n * NKV), (int) HD, pos_k);
         else for (int t = 0; t < T; ++t) norm_rope(v_.kcur_ + t * NKV * HD, wkn, (int) NKV, (int) HD, v_.pos_ + t * NH);
-        if (st.kv_rot) {   // K and V rotated before they are stored (kv_q4.hpp)
-            fwht256_inplace_cuda(v_.kcur_, (int64_t) n * NKV, cs);
-            fwht256_inplace_cuda(v_.vcur_, (int64_t) n * NKV, cs);
+        if (st.kv_rot) {   // rotate K and V before quantization
+            kv_rotate256_inplace_cuda(st.kv_int8, v_.kcur_, (int64_t) n * NKV, cs);
+            kv_rotate256_inplace_cuda(st.kv_int8, v_.vcur_, (int64_t) n * NKV, cs);
         } else if (st.kv_hybrid) {   // K8V4: only V is rotated
             fwht256_inplace_cuda(v_.vcur_, (int64_t) n * NKV, cs);
         }
@@ -225,7 +225,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
             return false;
         }
         norm_rope(v_.qcur_, wqn, (int) (n * NH), (int) HD, v_.pos_);
-        if (st.kv_rot) fwht256_inplace_cuda(v_.qcur_, (int64_t) n * NH, cs);   // <Hq, Hk> = <q, k>
+        if (st.kv_rot) kv_rotate256_inplace_cuda(st.kv_int8, v_.qcur_, (int64_t) n * NH, cs);   // rotate the query into the stored K basis
         bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wiq->data, v_.qidx_, IQ * ID,
                                   N, IQ * ID, n, cs);
         norm_rope(v_.qidx_, wiqn, (int) (n * IQ), (int) ID, pos_i);
@@ -238,7 +238,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
             return false;
         }
         norm_rope(qc, wqn, (int) NH, (int) HD, v_.pos_ + t * NH);
-        if (st.kv_rot) fwht256_inplace_cuda(qc, NH, cs);   // <Hq, Hk> = <q, k>
+        if (st.kv_rot) kv_rotate256_inplace_cuda(st.kv_int8, qc, NH, cs);   // rotate the query into the stored K basis
     }
     for (int t = 0; t < T; ++t) {
         float* qx = v_.qidx_ + t * IQ * ID;
@@ -277,21 +277,24 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     qsa_kv_resolve(st, *v_.g_, v_.sel_, v_.step_, n, v_.cap_, cs);
     stamp(l, 12);
     const QsaAttnPools pools = qsa_attn_pools(st);
-    // staged chunks and the gate in the merge, the same bits
-    fused_gate = !st.kv_rot && !st.kv_hybrid &&
-                 qsa_dec_attn_supported(pools, s);
-    attn_q8 = !qfn_lora::active() && fused_gate && !st.kv_rot && !st.kv_hybrid;
+    // Stage the attention chunks, and fuse the gate only when its input is in the original basis.
+    const bool staged_attn = !st.kv_hybrid && qsa_dec_attn_supported(pools, s);
+    fused_gate = !st.kv_rot && staged_attn;
+    attn_q8 = !qfn_lora::active() && fused_gate;
     PdlScope pa(pdl);   // the chunks after the top-k, the merge after them
     if (fused_gate)
         qsa_dec_attn(v_.qcur_, pools, v_.sel_, v_.step_, v_.cap_, s,
                      v_.attn_scratch_, v_.attn_, n, cs,
                      v_.qfull_, v_.attn32_, attn_q8 ? v_.xq_ : nullptr, qhalf ? (void*) v_.qev_[1] : nullptr);
+    else if (staged_attn)
+        qsa_dec_attn(v_.qcur_, pools, v_.sel_, v_.step_, v_.cap_, s,
+                     v_.attn_scratch_, v_.attn_, n, cs);
     else
     qsa_decode_attn_batch(v_.qcur_, pools, v_.sel_, v_.step_, v_.cap_,
                           s, v_.attn_scratch_, v_.attn_, n, cs);
     }
     stamp(l, 13);
-    if (st.kv_rot || st.kv_hybrid) fwht256_inplace_cuda(v_.attn_, (int64_t) n * NH, cs);   // back: H^-1 = H
+    if (st.kv_rot || st.kv_hybrid) kv_rotate256_inplace_cuda(st.kv_int8, v_.attn_, (int64_t) n * NH, cs);   // both rotations are self-inverse
     if (qhalf && !fused_gate) cudaStreamWaitEvent(cs, v_.qev_[1], 0);
     if (fused_gate) {}   // the merge wrote attn32_
     else if (qb) native_qsa_gate_apply(v_.attn_, v_.qfull_, v_.attn32_,

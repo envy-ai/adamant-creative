@@ -32,6 +32,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                 const basalt::GgufFile pack_meta(o.native_shards.front());
                 if (const std::string refused = geometry_from_meta(pack_meta, gm); !refused.empty())
                     return fatal_start_error(o.model + ": " + refused);
+                select_shape(gm);
             } catch (const std::exception& e) {
                 return fatal_start_error(o.model + ": " + e.what());
             }
@@ -237,7 +238,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                      split_devs.size() + 1, devs.c_str(), o.layer_split.c_str());
     }
     if (const auto code = cli::prepare_input_options(o)) return *code;
-    basalt::core::qsa_set_kv_int8(o.kv == "int8");
+    basalt::core::qsa_set_kv_int8(o.kv == "int8" || o.kv == "int8-convrot", o.kv == "int8-convrot");
     basalt::core::qsa_set_kv_q4(o.kv == "q4_0");   // 4-bit codes after a Hadamard rotation (kv_q4.hpp)
     basalt::core::qsa_set_kv_hybrid(o.kv == "k8v4");   // K8V4: INT8 K + rotated Q4_0 V, 816 B/cell
     if (const auto code = cli::validate_kv_streaming(o)) return *code;

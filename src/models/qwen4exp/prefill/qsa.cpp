@@ -59,9 +59,9 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         basalt::kernels::kv_append_q4(st.v_q4, st.v_q4, st.page_table, p0, T, m.Vc, m.Vc, s, m.cs,
                                       nullptr, staged ? &m.stage : nullptr);
     } else {
-        if (st.kv_rot) {   // rotated K and V (kv_q4.hpp), the queries below too, the output back
-            basalt::kernels::fwht256_inplace_cuda(m.Kc, T * 2, m.cs);
-            basalt::kernels::fwht256_inplace_cuda(m.Vc, T * 2, m.cs);
+        if (st.kv_rot) {   // rotate K/V and Q, then inverse-rotate the attention output
+            basalt::kernels::kv_rotate256_inplace_cuda(st.kv_int8, m.Kc, T * 2, m.cs);
+            basalt::kernels::kv_rotate256_inplace_cuda(st.kv_int8, m.Vc, T * 2, m.cs);
         }
         if (st.kv_q4)
             basalt::kernels::kv_append_q4(st.k_q4, st.v_q4, st.page_table, p0, T, m.Kc, m.Vc, s, m.cs,
@@ -74,7 +74,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     split_q(m.Qf, m.q, T, m.cs);
     rms_rows(m.q, (const float*) wqn->data, T * NH, 256, 256, EPS, m.cs);
     rope(m.q, T, NH, 256, ZV, p0, basalt::kernels::rope_scaling(), m.cs);
-    if (st.kv_rot) basalt::kernels::fwht256_inplace_cuda(m.q, T * NH, m.cs);
+    if (st.kv_rot) basalt::kernels::kv_rotate256_inplace_cuda(st.kv_int8, m.q, T * NH, m.cs);
     rms_rows(m.q_idx, (const float*) wiqn->data, T * 4, IDXD, IDXD, EPS, m.cs);
     rope(m.q_idx, T, 4, IDXD, IDXQ, p0, basalt::kernels::rope_scaling(), m.cs);
     // the indexer appends, token by token; then scores + selection for many queries at once:
@@ -116,7 +116,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                                                    m.steps_dev + t0 * basalt::kernels::kStepCount, m.cap,
                                                    s, m.attn_scratch, m.attn + t0 * ZV, nb, m.cs);
         }
-    if (st.kv_rot || st.kv_hybrid) basalt::kernels::fwht256_inplace_cuda(m.attn, T * NH, m.cs);
+    if (st.kv_rot || st.kv_hybrid) basalt::kernels::kv_rotate256_inplace_cuda(st.kv_int8, m.attn, T * NH, m.cs);
     if (qfn_lora::active()) lora_gate_attn(m.attn, m.Qf, m.attn_h, T, ZV, m.cs);
     else gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs);
     if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err)) return false;

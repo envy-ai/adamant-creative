@@ -120,6 +120,7 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
     // only, whatever ring shape it takes (a window, or -1: fully resident).
     const bool kv_hybrid_was = qsa_kv_hybrid();
     const bool kv_int8_was = qsa_kv_int8();
+    const bool kv_int8_convrot_was = qsa_kv_int8_convrot();
     qsa_set_kv_hybrid(false);
     if (kv_hybrid_was) qsa_set_kv_int8(true);   // the drafter under --kv k8v4: plain INT8
     // the draft K/V is elastic like the layers' (its arena grows and shrinks with the session's), except where a
@@ -139,7 +140,7 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
         if (cudaMalloc(&state_arena_, sb) != cudaSuccess) { err = "mtp: the K/V state does not fit"; return false; }
         if (qsa_state_init(g, max_cells, state_arena_, st_, &ss.qsa_states[ss.qsa_primary()], ring) == 0) { err = "mtp: state init failed"; return false; }
     }
-    qsa_set_kv_int8(kv_int8_was);
+    qsa_set_kv_int8(kv_int8_was, kv_int8_convrot_was);
     qsa_set_kv_hybrid(kv_hybrid_was);
     qsa_set_kv_elastic(kv_elastic_was);
     if (st_.kv_arena != nullptr) ss.kv_extra.push_back(st_.kv_arena);
