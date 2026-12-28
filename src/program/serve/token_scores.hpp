@@ -9,7 +9,7 @@
 namespace basalt::program::serve {
 
 inline void emit_token_logprobs(int slot, const basalt::kernels::LogprobItem* row, int top,
-                                const float* raw_logit = nullptr) {
+                                bool entropy_bits, const float* raw_logit = nullptr) {
     std::string line = slot >= 0 ? "BTL " + std::to_string(slot) : "TL";
     char text[48];
     std::snprintf(text, sizeof text, " %d %.9g", (int) row[0].id, (double) row[0].logprob);
@@ -20,6 +20,10 @@ inline void emit_token_logprobs(int slot, const basalt::kernels::LogprobItem* ro
     }
     if (raw_logit != nullptr) {
         std::snprintf(text, sizeof text, " raw:%.9g", (double) *raw_logit);
+        line += text;
+    }
+    if (entropy_bits) {
+        std::snprintf(text, sizeof text, " entropy:%.9g", (double) row[0].entropy_bits);
         line += text;
     }
     basalt::protocol::emit_text(line + "\n");

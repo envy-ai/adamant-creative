@@ -33,6 +33,11 @@ JSON 和 SSE 均在 `choices[0].logprobs.content` 中返回可见记录，包含
 其中包含实际的 `sample` 和 `stop_token_ids`。EOS 的候选项保留原始字节，无法独立解码的字节使用空文本。
 最后一条助手文本消息会原样作为回答前缀，分数涵盖后续生成的内容。
 
+若工作进程声明 `INFO entropy_bits=1`，每条与采样 token 对齐的正文记录还会包含 `entropy_bits`，
+即该位置未经修改的完整 softmax 分布的香农熵 `-sum(p * log2(p))`。它衡量所有可能的下一个 token 的
+不确定性，与 `top_logprobs` 无关。通过生成防护检查的采样 token 保留熵值。强制替换的内容、无法对齐
+的文本、候选项和终止记录均不含此字段。服务器在流式响应中将此元数据与助手正文分开发送。
+
 在单 GPU 的 Qwen4 或 Flash-Next 工作进程中，普通解码（`--spec 0` 或 `1`）支持为所有并行槽位返回 log 概率。
 请求评分时会留在同一槽位直到完成。串行解码也支持推测解码评分。流水线分层和结构化 `response_format` 不受支持。
 
@@ -41,7 +46,11 @@ JSON 和 SSE 均在 `choices[0].logprobs.content` 中返回可见记录，包含
 `TL <id> <logprob> [<alternative_id>:<logprob> ...]`。每个带评分的槽位 token 使用
 `BTL <slot> <id> <logprob> [<alternative_id>:<logprob> ...]`。
 
-[可选的置信度日志](../slop-benchmark.md)可以内部请求评分。单槽工作进程若声明 `INFO raw_logit=1`，同时指定 `raw_logit=1` 和 `logprobs=K` 会在每条 `TL` 记录末尾附加 `raw:<value>`。HTTP 词元结构保持不变。
+若工作进程支持此功能，服务器会在需要评分的生成请求中添加 `entropy_bits=1`。工作进程在每条
+`TL` 或 `BTL` 记录末尾附加 `entropy:<bits>`，若有 `raw:<value>` 则排在其后。未指定此参数时，
+工作进程沿用原有记录格式。
+
+[可选的置信度日志](../slop-benchmark.md)可以内部请求评分。单槽工作进程若声明 `INFO raw_logit=1`，同时指定 `raw_logit=1` 和 `logprobs=K` 会在每条 `TL` 记录末尾附加 `raw:<value>`。原始 logit 仅供日志记录器使用。
 
 ## 思考
 

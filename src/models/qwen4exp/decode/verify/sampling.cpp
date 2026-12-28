@@ -161,9 +161,9 @@ bool Verifier::copy_logits(int t, float* host) const {
 }
 
 bool Verifier::logprobs(int first, int rows, const int32_t* chosen, int top_k, basalt::kernels::LogprobItem* out,
-                       std::string& err, float* selected_raw) {
+                       std::string& err, bool entropy_bits, float* selected_raw) {
     using namespace basalt::kernels;
-    if (next_ != nullptr) return next_->logprobs(first, rows, chosen, top_k, out, err, selected_raw);
+    if (next_ != nullptr) return next_->logprobs(first, rows, chosen, top_k, out, err, entropy_bits, selected_raw);
     if (!head_logits_ || !chosen || !out || first < 0 || rows < 1 || first >= last_t_ ||
         rows > last_t_ - first || top_k < 0 || top_k > kLogprobsMaxTop || top_k > n_vocab_) {
         err = "verify: invalid logprobs rows, top_k, or head state";
@@ -201,7 +201,7 @@ bool Verifier::logprobs(int first, int rows, const int32_t* chosen, int top_k, b
     cudaError_t rc = cudaMemcpyAsync(device_chosen, chosen, (size_t) rows * sizeof(int32_t), cudaMemcpyHostToDevice, cs_);
     if (rc != cudaSuccess) return failed("chosen-token upload", rc);
     const float* logits = head_logits_ + (size_t) first * vocab;
-    if (!logprobs_extract(logits, rows, vocab, device_chosen, top_k, logprobs_buffer_, device_out, cs_))
+    if (!logprobs_extract(logits, rows, vocab, device_chosen, top_k, logprobs_buffer_, device_out, cs_, entropy_bits))
         return failed("kernel launch", cudaGetLastError());
     const size_t count = (size_t) rows * (top_k + 1);
     rc = cudaMemcpyAsync(out, device_out, count * sizeof(LogprobItem), cudaMemcpyDeviceToHost, cs_);
@@ -219,6 +219,15 @@ bool Verifier::logprobs(int first, int rows, const int32_t* chosen, int top_k, b
         if (out[i].id < 0 || out[i].id >= vocab || !std::isfinite(out[i].logprob)) {
             err = "verify: logprobs returned a non-finite or invalid result";
             return false;
+        }
+    }
+    if (entropy_bits) {
+        for (int t = 0; t < rows; ++t) {
+            const float bits = out[(size_t) t * (top_k + 1)].entropy_bits;
+            if (!std::isfinite(bits) || bits < 0.0f) {
+                err = "verify: logprobs returned invalid entropy";
+                return false;
+            }
         }
     }
     if (selected_raw != nullptr) {

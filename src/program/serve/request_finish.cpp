@@ -100,6 +100,7 @@ Flow Request::complete() {
             sl.active = true;
             sl.pen_n = req_sp.penalty_last_n;
             sl.logprobs = req_logprobs;
+            sl.entropy_bits = req_entropy_bits;
             sl.score_ids = std::move(req_score_ids);
             sl.score_logprobs = req_score_logprobs;
             slot_init(sl);

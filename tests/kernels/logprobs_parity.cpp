@@ -28,12 +28,17 @@ struct Expected {
     double logprob;
 };
 
-std::vector<Expected> reference(const float* logits, int vocab, int chosen, int k) {
+std::vector<Expected> reference(const float* logits, int vocab, int chosen, int k, double& entropy_bits) {
     double max_logit = -std::numeric_limits<double>::infinity();
     for (int i = 0; i < vocab; ++i) max_logit = std::max(max_logit, (double) logits[i]);
     double sum = 0.0;
     for (int i = 0; i < vocab; ++i) sum += std::exp((double) logits[i] - max_logit);
     const double log_sum = std::log(sum);  // Keep the small normalization term separate from a large max logit.
+    entropy_bits = 0.0;
+    for (int i = 0; i < vocab; ++i) {
+        const double p = std::exp((double) logits[i] - max_logit) / sum;
+        if (p > 0.0) entropy_bits -= p * std::log2(p);
+    }
 
     std::vector<int> order((size_t) vocab);
     std::iota(order.begin(), order.end(), 0);
@@ -69,7 +74,7 @@ int run_case(const char* name, int rows, int vocab, int k, const std::vector<flo
     check(cudaMemcpy(d_chosen, chosen.data(), (size_t) rows * sizeof(int32_t), cudaMemcpyHostToDevice), "copy chosen");
     check(cudaMemset(d_out, 0xFF, out_count * sizeof(basalt::kernels::LogprobItem)), "initialize output");
 
-    if (!basalt::kernels::logprobs_extract(d_logits, rows, vocab, d_chosen, k, d_scratch, d_out, nullptr)) {
+    if (!basalt::kernels::logprobs_extract(d_logits, rows, vocab, d_chosen, k, d_scratch, d_out, nullptr, true)) {
         basalt::log::error("basalt logprobs parity", "%s: kernel launch rejected valid input\n", name);
         return 1;
     }
@@ -78,6 +83,17 @@ int run_case(const char* name, int rows, int vocab, int k, const std::vector<flo
           "copy result");
 
     int failures = 0;
+    if (!basalt::kernels::logprobs_extract(d_logits, rows, vocab, d_chosen, k, d_scratch, d_out, nullptr))
+        std::exit(1);
+    std::vector<basalt::kernels::LogprobItem> plain(out_count);
+    check(cudaMemcpy(plain.data(), d_out, out_count * sizeof(*d_out), cudaMemcpyDeviceToHost), "copy plain result");
+    for (size_t i = 0; i < out_count; ++i) {
+        if (actual[i].id != plain[i].id || std::memcmp(&actual[i].logprob, &plain[i].logprob, sizeof(float))) {
+            basalt::log::error("basalt logprobs parity", "%s item=%zu differs with entropy enabled\n", name, i);
+            ++failures;
+            break;
+        }
+    }
     // A row must give identical results when its window position and width change.
     if (rows > 1) {
         const size_t single_scratch_size = basalt::kernels::logprobs_scratch_bytes(1, vocab, k);
@@ -88,7 +104,7 @@ int run_case(const char* name, int rows, int vocab, int k, const std::vector<flo
         std::vector<basalt::kernels::LogprobItem> single((size_t)k + 1);
         for (int row = 0; row < rows; ++row) {
             if (!basalt::kernels::logprobs_extract(d_logits + (size_t)row * vocab, 1, vocab,
-                    d_chosen + row, k, single_scratch, single_out, nullptr)) {
+                    d_chosen + row, k, single_scratch, single_out, nullptr, true)) {
                 basalt::log::error("basalt logprobs parity", "single-row launch failed");
                 ++failures;
                 continue;
@@ -98,7 +114,8 @@ int run_case(const char* name, int rows, int vocab, int k, const std::vector<flo
             for (int i = 0; i <= k; ++i) {
                 const auto& a = actual[(size_t)row * (k + 1) + i];
                 const auto& b = single[(size_t)i];
-                if (a.id != b.id || std::memcmp(&a.logprob, &b.logprob, sizeof(float)) != 0) {
+                if (a.id != b.id || std::memcmp(&a.logprob, &b.logprob, sizeof(float)) != 0 ||
+                    (i == 0 && std::memcmp(&a.entropy_bits, &b.entropy_bits, sizeof(float)) != 0)) {
                     basalt::log::error("basalt logprobs parity", "%s row=%d item=%d differs by window", name, row, i);
                     ++failures;
                     break;
@@ -108,17 +125,17 @@ int run_case(const char* name, int rows, int vocab, int k, const std::vector<flo
         cudaFree(single_out);
         cudaFree(single_scratch);
     }
-    if (power_limit_w > 0) {
+    if (power_limit_w > 0) for (bool entropy : {false, true}) {
         cudaEvent_t start, end;
         check(cudaEventCreate(&start), "create start event");
         check(cudaEventCreate(&end), "create end event");
         for (int i = 0; i < 5; ++i)
-            if (!basalt::kernels::logprobs_extract(d_logits, rows, vocab, d_chosen, k, d_scratch, d_out, nullptr))
+            if (!basalt::kernels::logprobs_extract(d_logits, rows, vocab, d_chosen, k, d_scratch, d_out, nullptr, entropy))
                 std::exit(1);
         check(cudaEventRecord(start), "record start");
         constexpr int iterations = 100;
         for (int i = 0; i < iterations; ++i)
-            if (!basalt::kernels::logprobs_extract(d_logits, rows, vocab, d_chosen, k, d_scratch, d_out, nullptr))
+            if (!basalt::kernels::logprobs_extract(d_logits, rows, vocab, d_chosen, k, d_scratch, d_out, nullptr, entropy))
                 std::exit(1);
         check(cudaEventRecord(end), "record end");
         check(cudaEventSynchronize(end), "wait for end");
@@ -126,15 +143,27 @@ int run_case(const char* name, int rows, int vocab, int k, const std::vector<flo
         check(cudaEventElapsedTime(&ms, start, end), "elapsed time");
         const double us = ms * 1000.0 / iterations;
         const double gb_s = count * sizeof(float) / (us * 1000.0);
-        std::printf("%s rows=%d vocab=%d k=%d power_limit_w=%d %.2f us %.2f GB/s (logits only)\n",
-                    name, rows, vocab, k, power_limit_w, us, gb_s);
+        std::printf("%s rows=%d vocab=%d k=%d entropy=%d power_limit_w=%d %.2f us %.2f GB/s (logits only)\n",
+                    name, rows, vocab, k, entropy, power_limit_w, us, gb_s);
         cudaEventDestroy(start);
         cudaEventDestroy(end);
     }
     constexpr double tolerance = 3e-5;
     double max_abs = 0.0, max_rel = 0.0;
+    double entropy_abs = 0.0, entropy_rel = 0.0;
     for (int row = 0; row < rows; ++row) {
-        const auto expected = reference(logits.data() + (size_t) row * vocab, vocab, chosen[(size_t) row], k);
+        double bits;
+        const auto expected = reference(logits.data() + (size_t) row * vocab, vocab, chosen[(size_t) row], k, bits);
+        if (uniform_large_logits) bits = std::log2((double) vocab);
+        const double actual_bits = actual[(size_t) row * (k + 1)].entropy_bits;
+        const double diff = std::abs(actual_bits - bits);
+        entropy_abs = std::max(entropy_abs, diff);
+        entropy_rel = std::max(entropy_rel, diff / std::max(bits, 1e-30));
+        if (!std::isfinite(actual_bits) || actual_bits < 0 || diff > tolerance) {
+            basalt::log::error("basalt logprobs parity", "%s row=%d entropy_bits=%.9g, expected %.12g\n",
+                               name, row, actual_bits, bits);
+            ++failures;
+        }
         for (int i = 0; i <= k; ++i) {
             const auto& got = actual[(size_t) row * (k + 1) + i];
             const auto& want = expected[(size_t) i];
@@ -155,7 +184,8 @@ int run_case(const char* name, int rows, int vocab, int k, const std::vector<flo
     cudaFree(d_out);
     cudaFree(d_chosen);
     cudaFree(d_logits);
-    std::printf("%-30s %s max_abs=%.9g max_rel=%.9g\n", name, failures ? "FAIL" : "pass", max_abs, max_rel);
+    std::printf("%-30s %s max_abs=%.9g max_rel=%.9g entropy_max_abs=%.9g entropy_max_rel=%.9g\n",
+                name, failures ? "FAIL" : "pass", max_abs, max_rel, entropy_abs, entropy_rel);
     return failures;
 }
 
@@ -211,6 +241,13 @@ int main(int argc, char** argv) {
                          partial_logits, partial_chosen, false, power_limit_w);
     failures += run_case("partial blocks, top 0", partial_rows, partial_vocab, 0,
                          partial_logits, partial_chosen, false, power_limit_w);
+
+    // Zero mass in entire blocks, one deterministic row, and two unequal logits across blocks.
+    std::vector<float> sparse(2 * partial_vocab, -std::numeric_limits<float>::infinity());
+    sparse[17] = 0.0f;
+    sparse[partial_vocab] = -1.0f;
+    sparse.back() = 0.0f;
+    failures += run_case("masked blocks, top 0", 2, partial_vocab, 0, sparse, partial_chosen);
 
     // Exercise the full model vocabulary.
     constexpr int model_vocab = 248320;

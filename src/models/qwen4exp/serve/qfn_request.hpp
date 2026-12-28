@@ -74,7 +74,7 @@ public:
     bool copy_logits(int row, float* out) { return cv->copy_logits(row, out); }
     bool score_tokens(int first, int rows, const int32_t* chosen, basalt::kernels::LogprobItem* out,
                       std::string& e, float* selected_raw) {
-        return cv->logprobs(first, rows, chosen, req_logprobs, out, e, selected_raw);
+        return cv->logprobs(first, rows, chosen, req_logprobs, out, e, req_entropy_bits, selected_raw);
     }
     bool after_accept(int T, int& a, int e0, bool from_sfx, bool held_run, bool paired, bool& hold);
     void note_draft_probs(bool from_sfx);

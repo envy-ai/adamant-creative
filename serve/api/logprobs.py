@@ -32,13 +32,19 @@ def check_engine(engine) -> None:
         raise ValueError("token logprobs are unavailable in this engine configuration")
 
 
-def parse_sample(line: str, *, raw_expected: bool = False) -> dict:
+def parse_sample(line: str, *, raw_expected: bool = False, entropy_expected: bool = False) -> dict:
     """Read a scored token from a TL or slot-tagged BTL record."""
     fields = line.split()
     try:
         start = 2 if fields[0] == "BTL" else 1
         token_id, score = int(fields[start]), float(fields[start + 1])
         sample = {"id": token_id, "logprob": score, "top": []}
+        if entropy_expected:
+            key, value = fields.pop().split(":")
+            bits = float(value)
+            if key != "entropy" or not math.isfinite(bits) or bits < 0:
+                raise ValueError("missing or invalid entropy")
+            sample["entropy_bits"] = bits
         if raw_expected:
             key, value = fields.pop().split(":")
             raw_logit = float(value)
@@ -123,10 +129,12 @@ class VisibleLogprobs:
             record = (self._sample_record(sample) if sample is not None and (begin, finish) == (lo, hi)
                       else {"id": None, "token": text, "bytes": list(text.encode()), "logprob": None,
                             "top_logprobs": []})
-            if record["id"] is not None and "raw_logit" in sample:
-                record["raw_logit"] = sample["raw_logit"]
-            if record["id"] is not None and sample.get("guard_forced"):
-                record["guard_forced"] = True
+            if record["id"] is not None:
+                for key in ("raw_logit", "entropy_bits"):
+                    if key in sample:
+                        record[key] = sample[key]
+                if sample.get("guard_forced"):
+                    record["guard_forced"] = True
             yield replace(event, text=text, source_offset=begin, logprob=record)
             cursor = finish
         if cursor != end:

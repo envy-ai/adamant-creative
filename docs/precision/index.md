@@ -26,3 +26,5 @@ reprocessing can change subsequent rounding. Compare rewinds against an immediat
 replacement with the same expert placement. The kernels and arithmetic are unchanged.
 
 [Confidence logging](../slop-benchmark.md) reads the selected token’s FP32 logit from the same full output row as its log probability, before sampling adjustments. Only raw-logit thresholds request this extra transfer. Scoring uses the existing normalization and introduces no new sampling draws, rounding or kernel changes.
+
+[Token entropy](../configuration/sampling.md) uses FP64 sums of softmax weights and their log-weighted values, then reports bits in FP32. Log probabilities retain the FP32 rounding of each block's weight sum. Computing entropy does not change sampling or token selection.

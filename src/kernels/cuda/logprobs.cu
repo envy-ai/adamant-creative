@@ -40,9 +40,16 @@ __device__ __forceinline__ double warp_sum(double x) {
     return __shfl_sync(0xffffffffu, x, 0);
 }
 
+struct BlockSum {
+    float maximum;
+    double mass;
+    double moment;  // sum(exp(shift) * shift), relative to the block maximum
+};
+
 // Blocks share their loads between the stable log-sum-exp and top-K selection.
+template<bool Entropy>
 __device__ void logprobs_part(int row, int block, int tid, const float* __restrict__ logits, int vocab, int blocks,
-                              int k, float2* __restrict__ sums, int2* __restrict__ candidates) {
+                              int k, BlockSum* __restrict__ sums, int2* __restrict__ candidates) {
     const int base = block * kSpan + tid;
     float values[kPerThread];
     float local_max = -INFINITY;
@@ -54,7 +61,7 @@ __device__ void logprobs_part(int row, int block, int tid, const float* __restri
         local_max = fmaxf(local_max, v);
     }
     __shared__ float warp_mx[4];
-    __shared__ double warp_sm[4];
+    __shared__ double warp_sm[4], warp_moment[4];
     __shared__ float block_mx;
     __shared__ int chosen_id;
     __shared__ float warp_score[4];
@@ -69,16 +76,27 @@ __device__ void logprobs_part(int row, int block, int tid, const float* __restri
         block_mx = m;
     }
     __syncthreads();
-    double local_sum = 0.0;
+    double local_sum = 0.0, moment = 0.0;
 #pragma unroll
-    for (int j = 0; j < kPerThread; ++j)
-        if (values[j] != -INFINITY) local_sum += exp((double) values[j] - (double) block_mx);
+    for (int j = 0; j < kPerThread; ++j) {
+        if (values[j] == -INFINITY) continue;
+        const double shift = (double) values[j] - (double) block_mx;
+        const double weight = exp(shift);
+        local_sum += weight;
+        if constexpr (Entropy) moment += weight * shift;
+    }
     const double sm = warp_sum(local_sum);
     if (lane == 0) warp_sm[warp] = sm;
+    if constexpr (Entropy) {
+        const double m = warp_sum(moment);
+        if (lane == 0) warp_moment[warp] = m;
+    }
     __syncthreads();
     if (tid == 0) {
-        sums[(size_t) row * blocks + block] = make_float2(block_mx,
-            (float) (warp_sm[0] + warp_sm[1] + warp_sm[2] + warp_sm[3]));
+        auto& part = sums[(size_t) row * blocks + block];
+        part.maximum = block_mx;
+        part.mass = warp_sm[0] + warp_sm[1] + warp_sm[2] + warp_sm[3];
+        if constexpr (Entropy) part.moment = warp_moment[0] + warp_moment[1] + warp_moment[2] + warp_moment[3];
     }
     __syncthreads();
 
@@ -110,23 +128,38 @@ __device__ void logprobs_part(int row, int block, int tid, const float* __restri
 }
 
 // One warp combines the block sums and merges the sorted top-K lists.
+template<bool Entropy>
 __device__ void logprobs_finish(int row, int lane, const float* __restrict__ logits, int vocab, int blocks, int k,
-                                const int32_t* __restrict__ chosen, const float2* __restrict__ sums,
+                                const int32_t* __restrict__ chosen, const BlockSum* __restrict__ sums,
                                 const int2* __restrict__ candidates, LogprobItem* __restrict__ out) {
     float local_max = -INFINITY;
     for (int b = lane; b < blocks; b += 32)
-        local_max = fmaxf(local_max, sums[(size_t) row * blocks + b].x);
+        local_max = fmaxf(local_max, sums[(size_t) row * blocks + b].maximum);
     const float mx = warp_max(local_max);
-    double local_sum = 0.0;
+    double local_sum = 0.0, mass = 0.0, moment = 0.0;
     for (int b = lane; b < blocks; b += 32) {
-        const float2 part = sums[(size_t) row * blocks + b];
-        if (part.y != 0.0f) local_sum += (double) part.y * exp((double) part.x - (double) mx);
+        const auto& part = sums[(size_t) row * blocks + b];
+        if (part.mass == 0.0) continue;
+        const double shift = (double) part.maximum - (double) mx;
+        const double scale = exp(shift);
+        // Preserve the float block rounding used for log probabilities.
+        local_sum += (double) (float) part.mass * scale;
+        if constexpr (Entropy) {
+            mass += part.mass * scale;
+            moment += (part.moment + part.mass * shift) * scale;
+        }
     }
     const double log_sum = log(warp_sum(local_sum));
+    float bits = 0.0f;
+    if constexpr (Entropy) {
+        mass = warp_sum(mass);
+        moment = warp_sum(moment);
+        if (lane == 0) bits = (float) ((log(mass) - moment / mass) / log(2.0));
+    }
     const int picked = chosen[row];
     if (lane == 0) {
         const float score = picked >= 0 && picked < vocab ? logits[(size_t) row * vocab + picked] : NAN;
-        out[(size_t) row * (k + 1)] = {picked, (float) (((double) score - (double) mx) - log_sum)};
+        out[(size_t) row * (k + 1)] = {picked, (float) (((double) score - (double) mx) - log_sum), bits};
     }
 
     // Each lane owns up to two sorted block lists. The first K elements of a
@@ -147,7 +180,7 @@ __device__ void logprobs_finish(int row, int lane, const float* __restrict__ log
         int id = head_id[0];
         take_best(score, id, head_score[1], head_id[1]);
         warp_best(score, id);
-        if (lane == 0) out[(size_t) row * (k + 1) + rank + 1] = {id, (float) (((double) score - (double) mx) - log_sum)};
+        if (lane == 0) out[(size_t) row * (k + 1) + rank + 1] = {id, (float) (((double) score - (double) mx) - log_sum), 0.0f};
         for (int j = 0; j < 2; ++j) {
             const int b = lane + 32 * j;
             if (b >= blocks || head_id[j] != id) continue;
@@ -163,14 +196,16 @@ __device__ void logprobs_finish(int row, int lane, const float* __restrict__ log
     }
 }
 
-__global__ void logprobs_part_kernel(const float* logits, int vocab, int blocks, int k, float2* sums,
+template<bool Entropy>
+__global__ void logprobs_part_kernel(const float* logits, int vocab, int blocks, int k, BlockSum* sums,
                                       int2* candidates) {
-    logprobs_part(blockIdx.y, blockIdx.x, threadIdx.x, logits, vocab, blocks, k, sums, candidates);
+    logprobs_part<Entropy>(blockIdx.y, blockIdx.x, threadIdx.x, logits, vocab, blocks, k, sums, candidates);
 }
 
+template<bool Entropy>
 __global__ void logprobs_finish_kernel(const float* logits, int vocab, int blocks, int k, const int32_t* chosen,
-                                        const float2* sums, const int2* candidates, LogprobItem* out) {
-    logprobs_finish(blockIdx.x, threadIdx.x, logits, vocab, blocks, k, chosen, sums, candidates, out);
+                                        const BlockSum* sums, const int2* candidates, LogprobItem* out) {
+    logprobs_finish<Entropy>(blockIdx.x, threadIdx.x, logits, vocab, blocks, k, chosen, sums, candidates, out);
 }
 
 }  // namespace
@@ -179,21 +214,24 @@ size_t logprobs_scratch_bytes(int rows, int vocab, int top_k) {
     if (rows < 1 || rows > kMaxRows || vocab < 1 || vocab > kSpan * kMaxBlocks || top_k < 0 ||
         top_k > kLogprobsMaxTop || top_k > vocab) return 0;
     const size_t blocks = ((size_t) vocab + kSpan - 1) / kSpan;
-    return (size_t) rows * blocks * (sizeof(float2) + (size_t) top_k * sizeof(int2));
+    return (size_t) rows * blocks * (sizeof(BlockSum) + (size_t) top_k * sizeof(int2));
 }
 
 bool logprobs_extract(const float* logits, int rows, int vocab, const int32_t* chosen,
-                      int top_k, void* scratch, LogprobItem* out, void* stream) {
+                      int top_k, void* scratch, LogprobItem* out, void* stream, bool entropy) {
     if (!logits || !chosen || !scratch || !out || !logprobs_scratch_bytes(rows, vocab, top_k)) return false;
     const int blocks = (vocab + kSpan - 1) / kSpan;
-    auto* sums = static_cast<float2*>(scratch);
+    auto* sums = static_cast<BlockSum*>(scratch);
     auto* candidates = reinterpret_cast<int2*>(sums + (size_t) rows * blocks);
-    logprobs_part_kernel<<<dim3(blocks, rows), kThreads, 0, (cudaStream_t) stream>>>(
-        logits, vocab, blocks, top_k, sums, candidates);
-    if (cudaPeekAtLastError() != cudaSuccess) return false;
-    logprobs_finish_kernel<<<rows, 32, 0, (cudaStream_t) stream>>>(
-        logits, vocab, blocks, top_k, chosen, sums, candidates, out);
-    return cudaPeekAtLastError() == cudaSuccess;
+    auto launch = [&]<bool Entropy>() {
+        logprobs_part_kernel<Entropy><<<dim3(blocks, rows), kThreads, 0, (cudaStream_t) stream>>>(
+            logits, vocab, blocks, top_k, sums, candidates);
+        if (cudaPeekAtLastError() != cudaSuccess) return false;
+        logprobs_finish_kernel<Entropy><<<rows, 32, 0, (cudaStream_t) stream>>>(
+            logits, vocab, blocks, top_k, chosen, sums, candidates, out);
+        return cudaPeekAtLastError() == cudaSuccess;
+    };
+    return entropy ? launch.operator()<true>() : launch.operator()<false>();
 }
 
 }  // namespace basalt::kernels

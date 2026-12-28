@@ -11,6 +11,7 @@ namespace basalt::kernels {
 struct LogprobItem {
     int32_t id;
     float logprob;
+    float entropy_bits;  // Full-distribution entropy on the chosen item when requested.
 };
 
 constexpr int kLogprobsMaxTop = 20;
@@ -25,6 +26,6 @@ size_t logprobs_scratch_bytes(int rows, int vocab, int top_k);
 // Each chosen token ID must belong to the head vocabulary.
 // Returns false without launching for invalid dimensions.
 bool logprobs_extract(const float* logits, int rows, int vocab, const int32_t* chosen,
-                      int top_k, void* scratch, LogprobItem* out, void* stream);
+                      int top_k, void* scratch, LogprobItem* out, void* stream, bool entropy = false);
 
 }  // namespace basalt::kernels

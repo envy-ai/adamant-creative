@@ -9,13 +9,15 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
+from serve.api.logprobs import parse_sample
+from serve.engine.errors import EngineError
 from serve.engine.mock import MockEngine
-from serve.engine.guards import GUARD_PROGRESS
+from serve.engine.guards import GUARD_PROGRESS, GuardSession
 from serve.engine.process import ProcessEngine
 from serve.frontend import ChatTemplate
 from serve.handler import serve
@@ -27,7 +29,7 @@ from serve.util.text import ByteTokenizer
 class SampleEngine(MockEngine):
     def __init__(self, tok, script):
         super().__init__(tok, script, max_context=4096)
-        self.info = {"logprobs": 1}
+        self.info = {"logprobs": 1, "entropy_bits": 1}
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
         if isinstance(ids, PromptText):
@@ -39,7 +41,7 @@ class SampleEngine(MockEngine):
         for token in super().generate(ids, max_new, sampling, cancel, embeddings):
             if sampling.get("logprobs") is True:
                 top = [(ord("x"), -0.25), (255, -1.5)][:sampling.get("top_logprobs", 0)]
-                yield {"id": token, "logprob": -0.75, "top": top}
+                yield {"id": token, "logprob": -0.75, "top": top, "entropy_bits": token / 100}
             else:
                 yield token
 
@@ -106,6 +108,29 @@ class LogprobsHTTP(unittest.TestCase):
         samples = list(engine.generate([1, 2], 3, {"logprobs": True, "top_logprobs": 2}, threading.Event()))
         self.assertEqual(samples, [{"id": 65, "logprob": -0.75, "top": [(120, -0.25), (255, -1.5)]}])
         self.assertIn("logprobs=2", engine.proc.stdin.getvalue())
+        self.assertNotIn("entropy_bits=", engine.proc.stdin.getvalue())
+
+    def test_entropy_protocol(self):
+        self.assertEqual(parse_sample("BTL 7 65 -0.5 entropy:0", entropy_expected=True),
+                         {"id": 65, "logprob": -0.5, "top": [], "entropy_bits": 0.0})
+        self.assertEqual(parse_sample("TL 65 -0.5 66:-1 raw:3.25 entropy:1.5", raw_expected=True,
+                                      entropy_expected=True),
+                         {"id": 65, "logprob": -0.5, "top": [(66, -1.0)], "raw_logit": 3.25, "entropy_bits": 1.5})
+        for suffix in ("", "entropy:nan", "entropy:inf", "entropy:-1", "entropy:bad", "raw:1",
+                       "entropy:1 entropy:2"):
+            with self.subTest(suffix=suffix), self.assertRaises(EngineError):
+                parse_sample("TL 65 -0.5 " + suffix, entropy_expected=True)
+        with self.assertRaises(EngineError):
+            parse_sample("TL 65 -0.5 entropy:1.5")
+
+    def test_entropy_survives_guard_approval(self):
+        guard = GuardSession("unused", self.tok, {}, {257}, 20, False)
+        guard.ask = Mock(return_value={"release": 1})
+        sample = parse_sample("TL 65 -0.5 entropy:1.5", entropy_expected=True)
+        self.assertEqual(guard.step(sample, 19, False), ("GKEEP", [sample]))
+        self.assertEqual(sample["entropy_bits"], 1.5)
+        self.assertNotIn("entropy_bits", guard.ask.call_args.kwargs["sample"])
+        self.assertNotIn("entropy_bits", guard.replacement({"text": "B"})[0])
 
     def test_tool_call_does_not_appear_in_content_logprobs(self):
         script = ("</think>\n\nbefore<tool_call>\n<function=write>\n"
@@ -162,11 +187,17 @@ class LogprobsHTTP(unittest.TestCase):
                     self.assertEqual("".join(r["token"] for r in records), text)
                     split = next(r for r in records if r["token"] == "é")
                     self.assertIsNone(split["logprob"])
+                    self.assertNotIn("entropy_bits", split)
                 else:
                     self.assertTrue(all(r["token"] in text for r in records))
                 first = next(r for r in records if r["token"] == "A")
                 self.assertEqual((first["id"], first["logprob"], first["bytes"]), (65, -0.75, [65]))
                 self.assertEqual([x["id"] for x in first["top_logprobs"]], [ord("x")])
+                for record in records:
+                    if record["id"] is not None:
+                        self.assertEqual(record["entropy_bits"], record["id"] / 100)
+                        self.assertTrue(all("entropy_bits" not in alt for alt in record["top_logprobs"]))
+                self.assertNotIn("entropy_bits", terminal["sample"])
                 self.assertEqual(terminal["reason"], "eos_token")
                 self.assertIn(terminal["sample"]["id"], terminal["stop_token_ids"])
                 self.assertEqual(terminal["stop_token_ids"], sorted(self.svc.stop_ids))

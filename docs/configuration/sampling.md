@@ -36,6 +36,12 @@ Visible alternatives include only standalone UTF-8 text usable as a continuation
 bytes cannot be decoded on their own. A final assistant text message becomes the exact prefix of
 the answer, and the scores cover the generated continuation.
 
+On workers advertising `INFO entropy_bits=1`, each aligned sampled content record also includes
+`entropy_bits`, the Shannon entropy `-sum(p * log2(p))` of that position's full, unmodified softmax.
+This value is independent of `top_logprobs` and measures uncertainty across all possible next tokens.
+Guard-approved draws keep their entropy. Forced replacements, unaligned text, alternatives and
+terminal records omit it. The server streams this metadata separately from the assistant text.
+
 On a single-GPU Qwen4 or Flash-Next worker, plain decode (`--spec 0` or `1`) supports log probabilities
 in every parallel slot. A scored request stays in its slot through completion. Serial decoding also
 supports scores with speculative decoding. Pipelined layer splits and structured `response_format`
@@ -46,7 +52,11 @@ A solo token or the first token emitted during admission uses
 `TL <id> <logprob> [<alternative_id>:<logprob> ...]`. Each scored slot token uses
 `BTL <slot> <id> <logprob> [<alternative_id>:<logprob> ...]`.
 
-The [optional confidence logger](../slop-benchmark.md) can request scores privately. On a single-slot worker advertising `INFO raw_logit=1`, `raw_logit=1` with `logprobs=K` appends `raw:<value>` to each `TL` record. The HTTP token schema stays unchanged.
+When supported, the server adds `entropy_bits=1` to scored generation requests. This appends
+`entropy:<bits>` to each `TL` or `BTL` line, after any `raw:<value>`. Without the request key,
+the worker sends the original record format.
+
+The [optional confidence logger](../slop-benchmark.md) can request scores privately. On a single-slot worker advertising `INFO raw_logit=1`, `raw_logit=1` with `logprobs=K` appends `raw:<value>` to each `TL` record. The raw logit stays private to the logger.
 
 ## Thinking
 

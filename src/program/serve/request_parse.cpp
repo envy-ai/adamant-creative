@@ -32,6 +32,7 @@ Flow Request::parse() {
     req_top_k = 0;    // absent: no top-k limit (the whole vocabulary)
     req_logprobs = -1;
     req_raw_logit = false;
+    req_entropy_bits = false;
     bool score_ids_ok = true;
     req_seed = 0;
     req_seed_given = false;   // absent: a seed from the clock
@@ -83,6 +84,7 @@ Flow Request::parse() {
             else if (key == "top_k") req_top_k = std::atoi(tok.c_str() + eq + 1);
             else if (tok == "guard=1") req_guard = true;
             else if (tok == "raw_logit=1") req_raw_logit = true;
+            else if (tok == "entropy_bits=1") req_entropy_bits = true;
             else if (key == "logprobs") {
                 const char* value = tok.c_str() + eq + 1;
                 char* tail = nullptr;
@@ -140,6 +142,10 @@ Flow Request::parse() {
     }
     if (req_raw_logit && (req_logprobs < 0 || !runtime_.supports_raw_logit())) {
         std::printf("ERR logprobs: unsupported raw logit request\n");
+        return Flow::next;
+    }
+    if (req_entropy_bits && req_logprobs < 0) {
+        std::printf("ERR logprobs: entropy_bits requires logprobs\n");
         return Flow::next;
     }
     if (req_logprobs >= 0) {

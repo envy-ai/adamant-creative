@@ -316,10 +316,13 @@ bool QfnRuntime::batch_step() {
         if (top < 0) continue;
         const int first = r0s[begin];
         int count = n_keep[begin];
-        while (sg < S && r0s[sg] == first + count && bs[(size_t) rows[sg]].logprobs == top)
+        bool entropy_bits = bs[(size_t) rows[begin]].entropy_bits;
+        while (sg < S && r0s[sg] == first + count && bs[(size_t) rows[sg]].logprobs == top) {
+            entropy_bits |= bs[(size_t) rows[sg]].entropy_bits;
             count += n_keep[sg++];
+        }
         auto* dest = samples.data() + first * score_stride;
-        if (!ver.logprobs(first, count, outb + first, top, dest, err)) {
+        if (!ver.logprobs(first, count, outb + first, top, dest, err, entropy_bits)) {
             std::printf("ERR %s\n", err.c_str());
             return false;
         }
@@ -356,7 +359,7 @@ bool QfnRuntime::batch_step() {
         for (int e = 0; e < k; ++e) {
             sl.ids.push_back(tok[r0s[sg] + e]);    // the window fed it: the slot's sessions hold it now
             if (scored[sg] != nullptr)
-                emit_token_logprobs(b, scored[sg] + e * (sl.logprobs + 1), sl.logprobs);
+                emit_token_logprobs(b, scored[sg] + e * (sl.logprobs + 1), sl.logprobs, sl.entropy_bits);
             else
                 bt += " " + std::to_string((int) outb[r0s[sg] + e]);
         }

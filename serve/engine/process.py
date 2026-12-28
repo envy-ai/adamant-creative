@@ -730,6 +730,11 @@ class ProcessEngine:
         return keys + ProcessEngine.projection_key(sampling) + bias_key(sampling.get(BIAS_KEY)) \
             + grammar_key(sampling.get(GRAMMAR_KEY))
 
+    def _generation_keys(self, sampling: dict) -> tuple[str, bool]:
+        keys = self.sampling_keys(sampling)
+        entropy = sampling.get("logprobs") is True and getattr(self, "info", {}).get("entropy_bits") == 1
+        return (keys + " entropy_bits=1" if entropy else keys), entropy
+
     @staticmethod
     def projection_key(sampling: dict) -> str:
         """`cvec=0|1` key for the speed-projection control vector (ignored by engines without one)."""
@@ -744,7 +749,7 @@ class ProcessEngine:
         except (OSError, AttributeError):                # the pipe is gone
             raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
 
-    def _control(self, cancel, on_token, stop_when=None, idle=None):
+    def _control(self, cancel, on_token, stop_when=None, idle=None, *, entropy_expected=False):
         """Read the control lines of a GEN/BGEN, yielding None as heartbeat and False per token.
         on_token gets the token ID or the scored sample.
         Ends at DONE (solo) or BADM; `stop_when()` true sends STOP once. `idle()` runs whenever no line came for
@@ -769,7 +774,9 @@ class ProcessEngine:
             if line is None:
                 raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})")
             if line.startswith(("T ", "TL ")):
-                on_token(parse_sample(line) if line.startswith("TL ") else int(line[2:]))
+                if entropy_expected and not line.startswith("TL "):
+                    raise EngineError("expected entropy for scored token")
+                on_token(parse_sample(line, entropy_expected=entropy_expected) if line.startswith("TL ") else int(line[2:]))
                 if not stopped and (cancel.is_set() or (stop_when is not None and stop_when())):
                     self._send("STOP")
                     stopped = True
@@ -1099,7 +1106,7 @@ class ProcessEngine:
             raise ValueError("raw logits are unavailable in this engine configuration")
         self.progress = None
         self._reset_windows()
-        keys = self.sampling_keys(sampling or {})
+        keys, entropy_expected = self._generation_keys(sampling or {})
         scoring = SCORE_IDS in (sampling or {}) or SCORE_LOGPROBS in (sampling or {})
         token_logprobs = bool(sampling and sampling.get("logprobs") is True)
         out: list[int] = []
@@ -1163,7 +1170,7 @@ class ProcessEngine:
                     def others():       # a request waiting moves this one into a slot, if one can ever hold it
                         with self.slot_cv:
                             return self.waiting > 0
-                    for x in self._control(cancel, pending.append, stop_when=others):
+                    for x in self._control(cancel, pending.append, stop_when=others, entropy_expected=entropy_expected):
                         while pending:
                             yield remember(pending.pop(0))
                         if x is None:                       # heartbeat
@@ -1257,7 +1264,7 @@ class ProcessEngine:
                                 self._shorter_waiting(len(prompt))):
                             self._send(f"BYIELD {slot}")
                             asked = True
-                    for x in self._control(cancel, pending.append, idle=ask_yield):
+                    for x in self._control(cancel, pending.append, idle=ask_yield, entropy_expected=entropy_expected):
                         while pending:
                             yield remember(pending.pop(0))
                         if x is None:
@@ -1298,7 +1305,10 @@ class ProcessEngine:
                         phase = "none"
                         raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})")
                     if line.startswith(("BT ", "BTL ")):
-                        tokens = [parse_sample(line)] if line.startswith("BTL ") else [int(x) for x in line.split()[2:]]
+                        if entropy_expected and not line.startswith("BTL "):
+                            raise EngineError("expected entropy for scored slot token")
+                        tokens = ([parse_sample(line, entropy_expected=entropy_expected)] if line.startswith("BTL ")
+                                  else [int(x) for x in line.split()[2:]])
                         self._count_window(len(tokens))
                         for t in tokens:
                             remember(t)
@@ -1482,8 +1492,9 @@ class ProcessEngine:
         last_guard_output = time.monotonic()
         self.progress = None
         self.prefill_tok_s_mean = None
-        head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})} {embeddings}" if embeddings else \
-            f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}"
+        keys, entropy_expected = self._generation_keys(sampling or {})
+        head = f"GENI {int(max_new)}{keys} {embeddings}" if embeddings else \
+            f"GEN {int(max_new)}{keys}"
         try:
             prefix = f"BACKGROUND {ticket}\n" if gate else ""
             if text is not None:
@@ -1491,7 +1502,7 @@ class ProcessEngine:
                 spans = text.byte_spans()
                 plain = " plain=" + ",".join(f"{a}:{b}" for a, b in spans) if spans else ""
                 clip = " clip=1" if text.clip else ""
-                self.proc.stdin.write(f"{prefix}GENT {int(max_new)}{self.sampling_keys(sampling or {})}{clip} "
+                self.proc.stdin.write(f"{prefix}GENT {int(max_new)}{keys}{clip} "
                                       f"{len(body.encode('utf-8'))}{plain}\n{body}")
             else:
                 self.proc.stdin.write(f"{prefix}{head} {','.join(str(int(t)) for t in ids)}\n")
@@ -1559,16 +1570,20 @@ class ProcessEngine:
                         return
                     if raw_expected and not line.startswith("TL "):
                         raise EngineError("expected raw logit for scored token")
+                    if entropy_expected and not line.startswith("TL "):
+                        raise EngineError("expected entropy for scored token")
                     if progress and progress.completed < progress.total:
                         yield from progress.decode()
                         if cancel.is_set():
                             return
+                    token = (parse_sample(line, raw_expected=raw_expected, entropy_expected=entropy_expected)
+                             if line.startswith("TL ") else int(line[2:]))
                     if guard is None:
-                        yield parse_sample(line, raw_expected=raw_expected) if line.startswith("TL ") else int(line[2:])
-                    elif pending is not None or not line.startswith("TL "):
+                        yield token
+                    elif pending is not None or not isinstance(token, dict):
                         raise EngineError("expected a single scored guard token")
                     else:
-                        pending = parse_sample(line, raw_expected=raw_expected)
+                        pending = token
                 elif line.startswith("GUARD "):
                     if guard is None or pending is None:
                         raise EngineError("unexpected generation guard checkpoint")
@@ -1586,7 +1601,9 @@ class ProcessEngine:
                         yield GUARD_PROGRESS
                     for item in approved:
                         if sampling.get("logprobs") is True or raw_expected:
-                            yield {**item, "top": item["top"][:sampling.get("top_logprobs", 0)]}
+                            released = {**item, "top": item["top"][:sampling.get("top_logprobs", 0)]}
+                            item.pop("entropy_bits", None)  # The guard journal retains released tokens.
+                            yield released
                         else:
                             yield item["id"]
                 elif line.startswith("SCORE "):

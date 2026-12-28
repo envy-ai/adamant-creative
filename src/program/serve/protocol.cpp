@@ -268,6 +268,7 @@ int Runtime::announce() {
     print_info();
     if (supports_generation_guards()) std::printf("INFO generation_guards=1\nINFO guard_token_prefix=1\n");
     std::printf("INFO logprobs=%d\n", supports_logprobs() ? 1 : 0);
+    std::printf("INFO entropy_bits=%d\n", supports_logprobs() ? 1 : 0);
     std::printf("INFO raw_logit=%d\n", supports_raw_logit() ? 1 : 0);
     std::printf("INFO decision_scores=%d\n", supports_decision_scores() ? 1 : 0);
     std::printf("INFO decision_prefix_pin=%d\n", supports_decision_prefix_pin() ? 1 : 0);

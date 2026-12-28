@@ -162,7 +162,7 @@ public:
     bool copy_logits(int t, float* host) const;
     /// Score the chosen IDs in contiguous rows of the last serial window, before the next verifier run.
     bool logprobs(int first, int rows, const int32_t* chosen, int top_k, basalt::kernels::LogprobItem* out,
-                  std::string& err, float* selected_raw = nullptr);
+                  std::string& err, bool entropy_bits, float* selected_raw = nullptr);
     int64_t vocab() const { return next_ ? next_->vocab() : n_vocab_; }
     /// The sampling the verify window's head applies (temperature / top_p / top_k / seed).  Set per
     /// request; greedy by default.  The sampling itself runs OUTSIDE the captured graph - its

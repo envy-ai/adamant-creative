@@ -23,6 +23,7 @@ protected:
     int req_top_k{};
     int req_logprobs{};
     bool req_raw_logit{};
+    bool req_entropy_bits{};
     bool req_guard{};
     bool guard_draw_masked{};
     std::vector<int32_t> guard_pending;   // reversed, next forced head last

@@ -215,6 +215,7 @@ public:
         int64_t p = 0;                 ///< its position
         int64_t produced = 0, max_new = 0;
         int logprobs = -1;
+        bool entropy_bits = false;
         std::vector<int64_t> score_ids;
         bool score_logprobs = false;
         Clock::time_point t0;

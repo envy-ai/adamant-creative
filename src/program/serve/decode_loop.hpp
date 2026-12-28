@@ -191,7 +191,8 @@ Flow Request::decode_loop(B& b) {
                 }
                 if (score_reply) {
                     const auto* row = scores.data() + (size_t) (i - e0) * (req_logprobs + 1);
-                    emit_token_logprobs(-1, row, req_logprobs, req_raw_logit ? &raw_logits[i - e0] : nullptr);
+                    emit_token_logprobs(-1, row, req_logprobs, req_entropy_bits,
+                                        req_raw_logit ? &raw_logits[i - e0] : nullptr);
                 } else {
                     std::printf("T %d\n", (int) outv[(size_t) i]);
                 }

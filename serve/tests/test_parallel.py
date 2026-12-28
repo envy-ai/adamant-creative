@@ -56,7 +56,7 @@ def reader():
     lines.put(None)
 threading.Thread(target=reader, daemon=True).start()
 print("INFO engine=0.0.1 decision_scores=1 decision_prefix_pin=1" + (f" batch_slots={fit}" if fit >= 2 else "") +
-      (" logprobs=1" if "--token-logprobs" in args else "") +
+      (" logprobs=1 entropy_bits=1" if "--token-logprobs" in args else "") +
       (" slot_cache=1" if "--slotcache" in args else "") + (" slot0_solo=1" if s0 else "") +
       (" solo_any_slot=1" if s0 and "--soloany" in args else ""), flush=True)
 print(f"READY {ready} stop", flush=True)
@@ -74,6 +74,7 @@ stopped = set()      # BSTOPped slots: they end "cancel"
 def scored_token(head, token, top, owner):
     items = [f"{head} {token} {-0.5 - owner}"]
     items.extend(f"{65 + i}:{-1.25 - i}" for i in range(top))
+    items.append(f"entropy:{0.75 + owner}")
     print(" ".join(items), flush=True)
 
 def window():        # one batch window: every active slot one token
@@ -199,6 +200,8 @@ while True:
                 scoring[slot] = scores
             continue
         top = next((int(key.split("=")[1]) for key in f[:-1] if key.startswith("logprobs=")), None)
+        if "--token-logprobs" in args:
+            assert ("entropy_bits=1" in f) == (top is not None)
         later = top is not None and bslot is not None and s0 and bslot > 0
         n = (0 if later else 1) if bslot is not None else max_new
         out = 0
@@ -353,6 +356,7 @@ class ParallelService(unittest.TestCase):
             self.assertEqual(terminal["sample"]["id"], 257)
             score = terminal["sample"]["logprob"]
             self.assertTrue(all(sample["logprob"] == score for sample in samples))
+            self.assertTrue(all(sample["entropy_bits"] == 0.25 - score for sample in samples))
             return score
 
         with ThreadPoolExecutor(max_workers=8) as pool:
