@@ -26,6 +26,7 @@ from serve.util.text import Detokenizer, StopMatcher, control_literals, stop_str
 from serve.engine.image_source import USAGE as IMAGE_USAGE, ImageRefused, ImageSources
 from serve.engine.vision import IMAGE_WAITING_BYTES, Vision
 from serve.api.grammar import grammar_spec, unenforced
+from serve.engine.slop_filter import SlopFilter
 from serve.engine.guards import GUARD_KEY, GUARD_PROGRESS, GuardSession
 from serve.slop import SLOP_KEY
 from serve.api.logprobs import VisibleLogprobs
@@ -1211,10 +1212,13 @@ class Service:
                         if guarded:
                             if emb:
                                 raise ValueError("generation_guards does not support image embeddings")
-                            policy = GuardSession(self.guard_worker, self.tok, sampling["generation_guards"],
-                                                  stop_ids, self.engine.max_context, parser.state == "reasoning",
-                                                  report=sampling.get(SLOP_KEY),
-                                                  banned_ids=(i for i, b in sampling.get(BIAS_KEY, {}).items() if b == -100))
+                            banned = (i for i, b in sampling.get(BIAS_KEY, {}).items() if b == -100)
+                            if getattr(self, "slop_filter", False):
+                                policy = SlopFilter(self.tok, stop_ids, parser.state == "reasoning", banned)
+                            else:
+                                policy = GuardSession(self.guard_worker, self.tok, sampling["generation_guards"],
+                                                      stop_ids, self.engine.max_context, parser.state == "reasoning",
+                                                      report=sampling.get(SLOP_KEY), banned_ids=banned)
                             sampling = {**sampling, GUARD_KEY: policy}
                         gen = self.engine.generate(prompt, max_new - n, sampling, cancel, embeddings=emb) if emb \
                             else self.engine.generate(prompt, max_new - n, sampling, cancel)

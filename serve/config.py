@@ -540,6 +540,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="maximum retained chat transcripts across models")
     ap.add_argument("--session-idle-seconds", type=positive_count, default=600,
                     help="expire inactive chat transcripts after this interval")
+    ap.add_argument("--slop-filter", action="store_true",
+                    help="block stock English phrases during text Chat Completions")
     ap.add_argument("--generation-guard-worker", metavar="FILE",
                     help="trusted local Node.js generation guard worker for Chat Completions")
     ap.add_argument("--slop-log-dir", metavar="DIR",

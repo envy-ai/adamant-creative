@@ -1,6 +1,6 @@
 # 实时生成约束
 
-[English](../generation-guards.md)
+[English](../generation-guards.md) · [SillyTavern 内置过滤](sillytavern.md)
 
 [Adamant 套话基准](slop-benchmark.md)介绍可选的服务器报告，包括单词、正则、N 元词组、替换和连续置信度记录。[创意解码说明](creative-decoding.md)介绍用于构思的词首掩码与拟议的软性短语限制。
 

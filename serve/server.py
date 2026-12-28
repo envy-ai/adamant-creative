@@ -246,6 +246,9 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
                   model_name=cfg.get("model_name", "basalt"), vision=vision,
                   sampling_defaults=sampling_defaults, fit_max_tokens=a.fit_max_tokens, grammar=a.grammar,
                   grammar_engine=bool(a.mock_engine or has_grammar), dialect=dialect)
+    svc.slop_filter = a.slop_filter
+    if a.slop_filter and (a.generation_guard_worker or (a.parallel or 1) > 1 or a.mock_engine):
+        fail("--slop-filter requires a single engine slot without --generation-guard-worker or --mock-engine")
     svc.guard_worker = None
     if a.slop_log_dir or a.slop_log_rules:
         from serve.slop import configure

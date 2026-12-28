@@ -1,6 +1,10 @@
-# Adamant
+# Adamant Creative
 
 [简体中文](README.zh-CN.md)
+
+**[Set up SillyTavern with server-side slop filtering](docs/sillytavern.md)** · [Download adamant-creative](https://github.com/envy-ai/adamant-creative/releases/latest)
+
+This edition of [Adamant](https://github.com/nixcat-dev/adamant) adds an optional English phrase filter. Start the server with `--spec 0 --slop-filter` to filter text Chat Completions before streaming.
 
 Adamant is a fork of
 [Basalt](https://github.com/jesdga95/basalt), the local inference engine for the
@@ -36,7 +40,7 @@ A large MoE model runs on one workstation, behind an OpenAI- and Anthropic-compa
 ## Quick start
 
 ```sh
-git clone <adamant remote> && cd adamant
+git clone https://github.com/envy-ai/adamant-creative.git && cd adamant-creative
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j                  # bin/basalt, bin/basalt-bench, bin/basalt-probe, bin/basalt-vision
 pip install -r requirements.txt

@@ -21,6 +21,7 @@ from serve.api.anthropic import anthropic_collect, anthropic_events
 from serve.engine.errors import ClientGone, EngineDied, EngineError, EngineStarting, EngineStuck, GpuBusy, ModelBusy
 from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, checked as checked_bias
+from serve.engine.slop_filter import available as filter_available
 from serve.engine.guards import available as guards_available, creative_available, GUARD_KEY, GUARD_PROGRESS
 from serve.api.logprobs import check_engine as check_logprobs_engine, requested as requested_logprobs
 from serve.api.prefix import REQUEST_KEY as PREFIX_KEY, checked as checked_prefix, supported as prefix_supported
@@ -349,6 +350,7 @@ def make_handler(target: Service | Router):
                                  "background_progress": int(getattr(shown.engine, "info", {}).get("priority") == 1),
                                  "background_hold": int(getattr(shown.engine, "info", {}).get("priority") == 1),
                                  "generation_guards": int(guards_available(shown)),
+                                 "slop_filter": int(filter_available(shown)),
                                  "creative_decoding": int(creative_available(shown)),
                                  "token_prefix": int(creative_available(shown)),
                                  "slop_log": int(bool(getattr(shown, "slop_log_dir", None))),
@@ -818,8 +820,14 @@ def make_handler(target: Service | Router):
                 raise ValueError("adamant_session only supports text conversations")
             tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)   # a bad choice is a 400 before streaming
             want_logprobs = requested_logprobs(req)
+            filtered = getattr(self.svc, "slop_filter", False)
             guarded = "generation_guards" in req
-            if guarded:
+            if filtered:
+                if (guarded or req.get("slop_log") or tools or force or req.get("stop")
+                        or check_format(req.get("response_format")) or images_of(messages)):
+                    raise ValueError("--slop-filter requires text without tools, stop strings, response_format, "
+                                     "generation_guards or slop_log")
+            elif guarded:
                 if not isinstance(req["generation_guards"], dict):
                     raise ValueError("generation_guards must be an object")
                 guards = req["generation_guards"]
@@ -834,7 +842,7 @@ def make_handler(target: Service | Router):
             checked_sampling(req)                             # a sampling value out of range is a 400 likewise
             # A queued SSE heartbeat commits the status before worker capability can be checked.
             if session is None:
-                self._take_turn(bool(req.get("stream")) and not want_logprobs and not guarded
+                self._take_turn(bool(req.get("stream")) and not want_logprobs and not guarded and not filtered
                                 and req.get("slop_log", False) is False and not background)
                 self.svc.load()
             if background:
@@ -843,7 +851,11 @@ def make_handler(target: Service | Router):
                 req[BACKGROUND] = self.svc.priority
                 if progress:
                     req[BACKGROUND_PROGRESS] = BackgroundProgress()
-            if guarded:
+            if filtered:
+                if not filter_available(self.svc):
+                    raise ValueError("--slop-filter requires a single-slot non-speculative generation guard engine")
+                req[GUARD_KEY] = True
+            elif guarded:
                 if not guards_available(self.svc):
                     raise ValueError("generation_guards requires a configured worker and single-slot non-speculative engine")
                 if "creative_decoding" in guards and not creative_available(self.svc):

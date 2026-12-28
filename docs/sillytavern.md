@@ -1,0 +1,47 @@
+# SillyTavern with Adamant Creative
+
+[简体中文](zh/sillytavern.md)
+
+Adamant can filter stock English phrases as it generates a reply. SillyTavern sends a normal text chat request. No extension, external guard worker or extra service is needed.
+
+## 1. Start Adamant
+
+Extract the [release archive](https://github.com/envy-ai/adamant-creative/releases/latest) for your platform. You'll need [CUDA 13, a supported GPU and Python 3.10+](platforms.md#release-archives). Download a [Qwen3.8-Flash-Next pack](models/qwen38-flash-next.md) separately. Run these commands from the extracted folder, replacing the model path with your own.
+
+**Linux**
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+bin/basalt serve "/path/to/model.basalt" --alias creative --gpu 0 --spec 0 --slop-filter
+```
+
+**Windows**
+
+```powershell
+py -3 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\bin\basalt.exe serve "C:\models\model.basalt" --alias creative --gpu 0 --spec 0 --slop-filter
+```
+
+Only the last command is needed on later starts. Keep the terminal open. After the model loads, open [the health page](http://127.0.0.1:8080/health) and check for `"slop_filter": 1`. The separate `generation_guards` and `slop_log` fields can both be zero.
+
+## 2. Connect SillyTavern
+
+On the same computer, open **API Connections** and use these [custom endpoint settings](https://docs.sillytavern.app/usage/api-connections/openai/).
+
+| Setting | Value |
+| --- | --- |
+| API | Chat Completion |
+| Chat Completion Source | Custom (OpenAI-compatible) |
+| Custom Endpoint (Base URL) | `http://127.0.0.1:8080/v1` |
+| Custom API Key | Leave blank for the command above |
+| Model ID | `creative` |
+
+Click **Connect**, then **Test Message**. Streaming works. Leave custom stop strings, tools, images and structured output off. If short replies use up their budget on reasoning, add `enable_thinking: false` under **Additional Parameters → Include Body Parameters**.
+
+## What gets filtered
+
+The [built-in list](../serve/engine/slop_filter.py) targets phrases such as “the air was thick with” and “with practiced ease”. Matching ignores ASCII case and repeated whitespace. Adamant replaces the token that would complete a match before sending it. If no safe alternative fits the remaining token budget, the reply can end early.
+
+This applies to text Chat Completions on one Qwen4 or Flash-Next slot with speculation off. Leave room in VRAM for rewind checkpoints. Restart without `--slop-filter` to turn it off. [Slop logging](slop-benchmark.md) is a separate reporting feature.

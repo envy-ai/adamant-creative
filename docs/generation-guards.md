@@ -1,6 +1,6 @@
 # Live generation guards
 
-[简体中文](zh/generation-guards.md)
+[简体中文](zh/generation-guards.md) · [Built-in SillyTavern filter](sillytavern.md)
 
 The [Adamant slop benchmark](slop-benchmark.md) documents optional server reports for words, regexes, n-grams, replacements and confidence runs. The [creative decoding notes](creative-decoding.md) cover word beginnings for brainstorming and proposed soft phrase limits.
 
