@@ -70,7 +70,9 @@ bin/basalt serve MODEL.basalt [--python PY] [options]
 | `min-free-vram-mib` | 条目 | 整数 | 关闭 | 只有空闲 VRAM 达到这个量才加载未加载的模型；否则 503。 |
 | `grammar` | 条目 | 开关（`--no-grammar`） | 开启 | 在引擎内把工具调用和 JSON 格式（`json_object`、`json_schema`）约束到 schema。关闭时其他 JSON 格式以 400 拒绝。 |
 | `max-payload-mib` | server | MiB | `256` | 服务器读取的最大请求体；更大的得到 413。 |
-| `slop-filter` | server | 开关 | 关闭 | 在文本聊天补全中过滤[英文套话](../sillytavern.md)。请使用单槽位 Qwen4 或 Flash-Next，并设置 `--spec 0`。 |
+| `slop-filter` | server | 开关 | 关闭 | 使用 `default_slop_filter.yaml` 启用[文本聊天过滤](../sillytavern.md#选择过滤规则)。请使用单槽位 Qwen4 或 Flash-Next，并设置 `--spec 0`。 |
+| `slop-filter-file` | server | YAML 文件 | 未设置 | 启用过滤，并使用此文件替换随附的规则。 |
+| `slop-filter-add` | server | YAML 文件，可重复 | 无 | 启用过滤，并在基础规则之后按顺序合并其他文件。在 JSON 中使用列表。 |
 | `slop-log-dir` | server | 目录 | 关闭 | 允许按请求在此目录下生成[套话报告](../slop-benchmark.md)。 |
 | `slop-log-rules` | server | JSON 文件 | 未设置 | 默认观察规则。需要 `slop-log-dir`。 |
 | `debug` | server | 开关 | 关闭 | 每个请求一行日志，并输出模型的原始文本。 |

@@ -40,6 +40,15 @@ class ServeLauncher(unittest.TestCase):
     def test_option_values_pass_through(self):
         self.assertEqual(self.served("--config", "c.json", "--parallel", "4"), ["--config", str(self.dir / "c.json"), "--parallel", "4"])
 
+    def test_slop_rule_paths_are_resolved(self):
+        for name in ("base.yaml", "a.yaml", "b.yaml"):
+            (self.dir / name).write_text("")
+        self.assertEqual(self.served("--slop-filter-file=base.yaml", "--slop-filter-add", "a.yaml",
+                                     "--slop-filter-add=b.yaml"),
+                         ["--slop-filter-file", str(self.dir / "base.yaml"),
+                          "--slop-filter-add", str(self.dir / "a.yaml"),
+                          "--slop-filter-add", str(self.dir / "b.yaml")])
+
     def test_first_bare_argument_is_the_model(self):
         self.assertEqual(self.served("m.basalt", "--parallel", "4"), ["--model", str(self.dir / "m.basalt"), "--parallel", "4"])
 

@@ -72,7 +72,9 @@ Command line `--name`; the Where column says which config block takes it.
 | `min-free-vram-mib` | entry | integer | off | Load an unloaded model only when this much VRAM is free; else 503. |
 | `grammar` | entry | switch (`--no-grammar`) | on | Hold tool calls and JSON formats (`json_object`, `json_schema`) to their schema inside the engine. Without it, other JSON formats are refused with 400. |
 | `max-payload-mib` | server | MiB | `256` | Largest request body the server reads; a bigger one gets a 413. |
-| `slop-filter` | server | switch | off | Filter [stock English phrases](../sillytavern.md) in text Chat Completions. Use one Qwen4 or Flash-Next slot and `--spec 0`. |
+| `slop-filter` | server | switch | off | Enable [text chat filtering](../sillytavern.md#choose-the-rules) with `default_slop_filter.yaml`. Use one Qwen4 or Flash-Next slot and `--spec 0`. |
+| `slop-filter-file` | server | YAML file | unset | Enable filtering and replace the bundled rules with this file. |
+| `slop-filter-add` | server | YAML file, repeatable | none | Enable filtering and merge extra files after the base in order. Use a list in JSON. |
 | `slop-log-dir` | server | directory | off | Allow [per-request slop reports](../slop-benchmark.md) under this directory. |
 | `slop-log-rules` | server | JSON file | unset | Default observation rules. Requires `slop-log-dir`. |
 | `debug` | server | switch | off | One log line per request, and the raw model text. |

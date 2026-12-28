@@ -20,7 +20,7 @@ from pathlib import Path
 
 EXECUTABLES = ("basalt", "basalt-bench", "basalt-probe", "basalt-vision")
 TOOLS = ("tools/tokenizer.py", "tools/model_file.py", "tools/migrations/config_v1_to_v2.py")
-FILES = ("requirements.txt", "LICENSE", "THIRD_PARTY_LICENSES", "README.md", "README.zh-CN.md")
+FILES = ("requirements.txt", "default_slop_filter.yaml", "LICENSE", "THIRD_PARTY_LICENSES", "README.md", "README.zh-CN.md")
 TREES = ("serve", "data/profiles", "data/bench", "docs")
 SKIP_DIRS = {"__pycache__", "tests", "img", "community", "assets"}   # docs/img, docs/community, docs/assets are web-only
 SKIP_SUFFIXES = (".pyc",)

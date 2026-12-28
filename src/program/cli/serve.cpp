@@ -35,7 +35,12 @@ int serve_subcommand(int argc, char** argv) {
         };
         if (a == "--python") python = value();
         else if (a == "--model") { extra.insert(extra.end(), {a, absolute(value())}); have_model = true; }
-        else if (a == "--config") extra.insert(extra.end(), {a, absolute(value())});
+        else if (a == "--config" || a == "--slop-filter-file" || a == "--slop-filter-add")
+            extra.insert(extra.end(), {a, absolute(value())});
+        else if (a.starts_with("--slop-filter-file=") || a.starts_with("--slop-filter-add=")) {
+            const auto eq = a.find('=');
+            extra.insert(extra.end(), {a.substr(0, eq), absolute(a.substr(eq + 1))});
+        }
         // only the first argument can be MODEL.basalt; a later bare word is the value of the option before it
         else if (i == 2 && !have_model && !a.empty() && a[0] != '-') { extra.insert(extra.end(), {"--model", absolute(a)}); have_model = true; }
         else extra.push_back(a);

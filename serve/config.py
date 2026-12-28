@@ -19,7 +19,8 @@ from serve.util.console import tagged
 MIN_SLOT_CONTEXT = 256          # the least context a slot is given when --max-context is shared
 CONFIG_VERSION = 2                          # the config file's "version"; a file without one is this format's first
 PARALLEL_MAX = 8                            # the engine's batch slots
-CONFIG_PATHS = ("model", "tokenizer", "image-dir", "slop-log-dir", "slop-log-rules")
+CONFIG_PATHS = ("model", "tokenizer", "image-dir", "slop-log-dir", "slop-log-rules",
+                "slop-filter-file", "slop-filter-add")
 # a model entry's own, and what it may also inherit from the top-level "engine"; other server options are the server's
 ENTRY_OPTIONS = frozenset({"model", "alias"})
 MODEL_OPTIONS = frozenset({
@@ -541,7 +542,11 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--session-idle-seconds", type=positive_count, default=600,
                     help="expire inactive chat transcripts after this interval")
     ap.add_argument("--slop-filter", action="store_true",
-                    help="block stock English phrases during text Chat Completions")
+                    help="filter text Chat Completions using default_slop_filter.yaml")
+    ap.add_argument("--slop-filter-file", metavar="FILE",
+                    help="enable filtering with this YAML file in place of default_slop_filter.yaml")
+    ap.add_argument("--slop-filter-add", action="append", default=[], metavar="FILE",
+                    help="enable filtering and merge this YAML file after the base rules (repeatable)")
     ap.add_argument("--generation-guard-worker", metavar="FILE",
                     help="trusted local Node.js generation guard worker for Chat Completions")
     ap.add_argument("--slop-log-dir", metavar="DIR",

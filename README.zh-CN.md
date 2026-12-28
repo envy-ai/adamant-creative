@@ -4,7 +4,7 @@
 
 **[配置 SillyTavern 和服务端套话过滤](docs/zh/sillytavern.md)** · [下载 adamant-creative](https://github.com/envy-ai/adamant-creative/releases/latest)
 
-本版 [Adamant](https://github.com/nixcat-dev/adamant) 新增了可选的英文短语过滤功能。启动服务器时添加 `--spec 0 --slop-filter --vram-reserve-mib 2048`，即可在流式发送文本聊天补全内容之前进行过滤。
+本版 [Adamant](https://github.com/nixcat-dev/adamant) 可使用[随附的 ai_rpg 规则](default_slop_filter.yaml)或自定义 YAML 文件过滤文本。启动服务器时添加 `--spec 0 --slop-filter --vram-reserve-mib 2048`，即可在流式发送文本聊天补全内容之前进行过滤。
 
 Adamant 是 [Basalt](https://github.com/jesdga95/basalt) 的分支；Basalt 是 **Qwen3.8-Flash-Next** 混合专家模型的本地推理引擎，其本身基于 Strata。Adamant 面向 NVIDIA Ada Lovelace（RTX 40 系列，sm_89）与 Ampere（RTX 30 系列，sm_86）GPU；Ampere 移植可构建，但尚未经过验证。
 

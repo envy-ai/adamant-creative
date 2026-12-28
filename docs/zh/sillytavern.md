@@ -40,8 +40,34 @@ py -3 -m venv .venv
 
 点击 **Connect**，再点击 **Test Message**。支持流式输出。请关闭自定义停止字符串、工具、图像和结构化输出。如果短回复的词元预算被思考过程耗尽，可在 **Additional Parameters → Include Body Parameters** 中添加 `enable_thinking: false`。
 
+## 选择过滤规则
+
+在上面的启动命令中任选一种方式即可启用服务端过滤。
+
+| 选项 | 启动时加载的规则 |
+| --- | --- |
+| `--slop-filter` | 安装目录中的 [default_slop_filter.yaml](../../default_slop_filter.yaml)，复制自 ai_rpg 的 `defs/slopwords.yaml` |
+| `--slop-filter-file mine.yaml` | 仅使用自己的文件 |
+| `--slop-filter-add story.yaml --slop-filter-add names.yaml` | 先加载随附规则，再依次合并两个文件 |
+| `--slop-filter-file mine.yaml --slop-filter-add story.yaml` | 先加载自己的基础文件，再合并补充文件 |
+
+例如，将以下内容保存为 `story.yaml`，并在命令中加上 `--slop-filter-add story.yaml`。
+
+```yaml
+slopwords:
+  shimmer: 0
+ngrams:
+  "velvet shadow": 0
+regexes:
+  - pattern: '/a silent testament/i'
+```
+
+后加载的文件会覆盖相同的单词、归一化后的 N 元词组和同名正则表达式。未命名的正则表达式以模式本身为名称。各文件的 `ngram_whitelist` 列表会与 N 元词组匹配时跳过的常用词合并。文件可通过 `default` 设置单词默认阈值，通过 `ngram_default` 设置 N 元词组默认阈值。值为 `default` 的条目使用本文件中的默认值，未指定时继承上一个默认值。先前条目的阈值保持不变。修改后请重启。
+
 ## 过滤范围
 
-[内置列表](../../serve/engine/slop_filter.py)包含“the air was thick with”和“with practiced ease”等英文短语。匹配时忽略 ASCII 字母大小写和连续空白的差异。Adamant 在发送前替换即将构成套话的最后一个词元。这可能缩短句子或丢失细节，即使是引文也会受到影响。如果剩余词元预算内没有合适的替代项，回复可能提前结束。
+Adamant 在流式生成时检查可见文本。当匹配项在当前回复中的出现频率超过每百万词允许的次数时，Adamant 会进行替换。阈值为零时，首次匹配就会触发过滤。省略 `ppm` 的正则表达式使用零。回复较短时，正阈值也可能在第一次匹配时触发过滤。过滤可能缩短回复或丢失细节，即使引文也会受到影响。
 
-此功能适用于关闭推测解码的单槽位 Qwen4 或 Flash-Next 文本聊天补全。上述命令为回退检查点及其他临时分配预留 2,048 MiB 显存。如果遇到 `decode rollback: out of memory`，请增大预留值或释放显存。重启时去掉 `--slop-filter` 即可关闭过滤。[套话日志](slop-benchmark.md)是独立的报告功能。
+随附的规则包括英文单词、角色名和一条会屏蔽汉字的正则表达式。中文聊天请使用自己的基础文件。正则表达式采用 `/pattern/flags` 语法，使用 Python 的 `regex` 包，匹配时忽略文本中的星号，并在待发送文本之前最多回看 512 个字符。`forbidden_tropes` 在 ai_rpg 中提供提示词素材，不参与这里的匹配。
+
+此功能适用于关闭推测解码的单槽位 Qwen4 或 Flash-Next 文本聊天补全。上述命令为回退检查点及其他临时分配预留 2,048 MiB 显存。如果遇到 `decode rollback: out of memory`，请增大预留值或释放显存。移除上述所有过滤选项并重启即可关闭过滤。[套话日志](slop-benchmark.md)是独立的报告功能。

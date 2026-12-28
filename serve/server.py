@@ -246,9 +246,6 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
                   model_name=cfg.get("model_name", "basalt"), vision=vision,
                   sampling_defaults=sampling_defaults, fit_max_tokens=a.fit_max_tokens, grammar=a.grammar,
                   grammar_engine=bool(a.mock_engine or has_grammar), dialect=dialect)
-    svc.slop_filter = a.slop_filter
-    if a.slop_filter and (a.generation_guard_worker or (a.parallel or 1) > 1 or a.mock_engine):
-        fail("--slop-filter requires a single engine slot without --generation-guard-worker or --mock-engine")
     svc.guard_worker = None
     if a.slop_log_dir or a.slop_log_rules:
         from serve.slop import configure
@@ -301,12 +298,24 @@ def main() -> int:
     except ValueError as e:
         fail(f"--config: {e}")
     a = settings[0][0]                                  # the options every model shares read the same in each
+    slop_rules = None
+    if a.slop_filter or a.slop_filter_file is not None or a.slop_filter_add:
+        if a.generation_guard_worker or a.mock_engine or any((m.parallel or 1) > 1 for m, *_ in settings):
+            fail("--slop-filter requires a single engine slot without --generation-guard-worker or --mock-engine")
+        from serve.engine.slop_rules import load_rules
+        try:
+            slop_rules = load_rules(a.slop_filter_file, a.slop_filter_add)
+        except ValueError as e:
+            fail(str(e))
     multi = len(settings) > 1
     service.DEBUG, engine_process.REQUEST_LINES = a.debug, a.request_lines
     logs = LogBuffer()                                  # this process's and the engine's output
     sys.stdout, sys.stderr = (TeeStream(ColorStream.wrap(sys.stdout), logs, "srv"),
                               TeeStream(ColorStream.wrap(sys.stderr), logs, "srv"))
     print(tagged("legend", LEGEND), flush=True)          # first line, so the key precedes every value
+    if slop_rules is not None:
+        print(tagged("filter", f"words={len(slop_rules.words)} ngrams={len(slop_rules.ngrams)} "
+                               f"regexes={len(slop_rules.regexes)}"), flush=True)
     known = engine_flags_of(a.engine_bin) if a.engine_bin else None
     cfgs = [check_model(m, file_engine, cli_engine, used_argv, known)
             for m, used_argv, file_engine, cli_engine in settings]
@@ -328,6 +337,8 @@ def main() -> int:
     for c in cfgs:
         c["shared_items"], c["name_width"] = shared, width
     services = [build_model(m[0], cfg, logs, multi, known) for m, cfg in zip(settings, cfgs)]
+    for model in services:
+        model.slop_filter = slop_rules
     check_models(services)
     if a.session_cache_mib:
         registry = Registry(max_bytes=a.session_cache_mib << 20, max_sessions=a.session_cache_count,

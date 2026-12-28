@@ -151,6 +151,7 @@ class Service:
         self.min_free_vram_mib = 0
         self.before_load = None
         self.vram_reserve = None                         # last POST /v1/vram reserve (None: the start's)
+        self.slop_filter = None
         self.reasoning_budget_tokens = 0                 # default thinking budget (0: none)
         self.answer_room = True                          # reserve output space when thinking
         self.thinking_loop_tokens = 256                  # one token repeated this often in the thinking ends it (0: off)
@@ -1213,8 +1214,9 @@ class Service:
                             if emb:
                                 raise ValueError("generation_guards does not support image embeddings")
                             banned = (i for i, b in sampling.get(BIAS_KEY, {}).items() if b == -100)
-                            if getattr(self, "slop_filter", False):
-                                policy = SlopFilter(self.tok, stop_ids, parser.state == "reasoning", banned)
+                            if self.slop_filter is not None:
+                                policy = SlopFilter(self.tok, stop_ids, parser.state == "reasoning", banned,
+                                                    rules=self.slop_filter)
                             else:
                                 policy = GuardSession(self.guard_worker, self.tok, sampling["generation_guards"],
                                                       stop_ids, self.engine.max_context, parser.state == "reasoning",

@@ -820,7 +820,7 @@ def make_handler(target: Service | Router):
                 raise ValueError("adamant_session only supports text conversations")
             tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)   # a bad choice is a 400 before streaming
             want_logprobs = requested_logprobs(req)
-            filtered = getattr(self.svc, "slop_filter", False)
+            filtered = self.svc.slop_filter is not None
             guarded = "generation_guards" in req
             if filtered:
                 if (guarded or req.get("slop_log") or tools or force or req.get("stop")

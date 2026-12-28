@@ -40,8 +40,34 @@ On the same computer, open **API Connections** and use these [custom endpoint se
 
 Click **Connect**, then **Test Message**. Streaming works. Leave custom stop strings, tools, images and structured output off. If short replies use up their budget on reasoning, add `enable_thinking: false` under **Additional Parameters → Include Body Parameters**.
 
+## Choose the rules
+
+Use one of these options in the launch command above. Each enables server-side filtering.
+
+| Option | Rules loaded at startup |
+| --- | --- |
+| `--slop-filter` | [default_slop_filter.yaml](../default_slop_filter.yaml) from the installation folder, copied from ai_rpg’s `defs/slopwords.yaml` |
+| `--slop-filter-file mine.yaml` | Only your file |
+| `--slop-filter-add story.yaml --slop-filter-add names.yaml` | Bundled rules, then both additions |
+| `--slop-filter-file mine.yaml --slop-filter-add story.yaml` | Your base, then the addition |
+
+For example, save this as `story.yaml` and add `--slop-filter-add story.yaml` to the command.
+
+```yaml
+slopwords:
+  shimmer: 0
+ngrams:
+  "velvet shadow": 0
+regexes:
+  - pattern: '/a silent testament/i'
+```
+
+Later files replace matching words, normalized n-grams and regex names. Unnamed regexes use the pattern as their name. The `ngram_whitelist` lists combine with the common words skipped during n-gram matching. A file can set `default` for word thresholds and `ngram_default` for n-grams. An entry set to `default` uses the value in that file or inherits the preceding value. Earlier entries keep their thresholds. Restart after editing.
+
 ## What gets filtered
 
-The [built-in list](../serve/engine/slop_filter.py) targets phrases such as “the air was thick with” and “with practiced ease”. Matching ignores ASCII case and repeated whitespace. Adamant replaces the token that would complete a match before sending it. This can shorten a sentence or drop details, even in a quotation. If no safe alternative fits the remaining token budget, the reply can end early.
+Adamant checks visible text as it streams. It replaces a match when its frequency in the current reply exceeds the allowed occurrences per million words. Zero blocks the first match. A regex without `ppm` uses zero. A positive threshold can also block the first match in a short reply. Filtering can shorten replies or omit details, even in quotations.
 
-This applies to text Chat Completions on one Qwen4 or Flash-Next slot with speculation off. The command reserves 2,048 MiB of VRAM for checkpoints and other temporary allocations. If you see `decode rollback: out of memory`, increase the reserve or free GPU memory. Restart without `--slop-filter` to turn it off. [Slop logging](slop-benchmark.md) is a separate reporting feature.
+The bundled rules include English words, character names and a regex that blocks Han characters. Use your own base for Chinese chat. Regexes use `/pattern/flags` syntax with Python’s `regex` package, ignore asterisks in the text and look back up to 512 characters before the pending text. The `forbidden_tropes` section supplies prompt ideas in ai_rpg and has no effect on matching here.
+
+This applies to text Chat Completions on one Qwen4 or Flash-Next slot with speculation off. The command reserves 2,048 MiB of VRAM for checkpoints and other temporary allocations. If you see `decode rollback: out of memory`, increase the reserve or free GPU memory. Remove all three filter options to turn filtering off. [Slop logging](slop-benchmark.md) is a separate reporting feature.
