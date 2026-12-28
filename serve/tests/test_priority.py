@@ -205,3 +205,62 @@ class Priority(unittest.TestCase):
         self.assertTrue(self.gate.background)
         release()
         self.assertFalse(self.fifo.locked())
+
+    def test_nested_background_holds_block_admission_until_last_release(self):
+        cancel = threading.Event()
+        with self.gate.background_hold():
+            with self.gate.background_hold():
+                background = self.gate.turn(self.fifo, True, cancel, .01)
+                self.assertEqual(next(background)[0], "ping")
+            self.assertEqual(next(background)[0], "ping")
+        with self.assertRaises(StopIteration) as stopped:
+            next(background)
+        release = stopped.exception.value
+        self.assertTrue(callable(release))
+        release()
+        self.assertFalse(self.fifo.locked())
+
+    def test_background_hold_parks_across_foreground_gaps(self):
+        release = self.turn(True)
+        bg = self.stream()
+        next(bg)
+        try:
+            with ThreadPoolExecutor(1) as pool:
+                with self.gate.background_hold():
+                    self.assertTrue(self.gate.interrupt.wait(2))
+                    pending = pool.submit(next, bg)
+                    with self.gate.cv:
+                        self.assertTrue(self.gate.cv.wait_for(lambda: self.gate.paused, 2))
+                    self.assertFalse(pending.done())
+                    foreground = self.turn(False)
+                    foreground()
+                    self.assertFalse(pending.done())
+                    self.assertTrue(self.gate.paused)
+                self.assertIsNotNone(pending.result(2))
+                self.peer.send("DONE 1 1024 1 1 stop 0 0 0")
+                self.assertEqual(list(bg), [])
+        finally:
+            bg.close()
+            release()
+
+    def test_cancel_parked_background_during_hold_abandons_without_resuming(self):
+        release = self.turn(True)
+        bg = self.stream()
+        next(bg)
+        try:
+            with ThreadPoolExecutor(1) as pool:
+                with self.gate.background_hold():
+                    pending = pool.submit(list, bg)
+                    with self.gate.cv:
+                        self.assertTrue(self.gate.cv.wait_for(lambda: self.gate.paused, 2))
+                    self.cancel.set()
+                    with self.gate.cv:
+                        self.gate.cv.notify_all()
+                    self.assertEqual(pending.result(3), [])
+                    self.assertEqual(self.gate.holds, 1)
+                    self.assertIn("ABANDON", self.peer.commands)
+                    self.assertNotIn("CONTINUE", self.peer.commands)
+                    self.assertEqual(sum(c.startswith("INTERRUPT") for c in self.peer.commands), 1)
+        finally:
+            bg.close()
+            release()

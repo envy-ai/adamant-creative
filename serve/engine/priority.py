@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 import itertools
 import threading
+import time
 from typing import NamedTuple
 
 
@@ -52,6 +53,7 @@ class PriorityGate:
     def __init__(self):
         self.cv = threading.Condition()
         self.foreground = 0
+        self.holds = 0
         self.running = False
         self.background = False
         self.paused = False
@@ -68,7 +70,7 @@ class PriorityGate:
             while not cancel.is_set():
                 with self.cv:
                     if background:
-                        ready = not (self.foreground or self.background)
+                        ready = not (self.foreground or self.holds or self.background)
                     else:
                         ready = not self.running and (not self.background or self.paused)
                     if ready:
@@ -129,12 +131,28 @@ class PriorityGate:
         finally:
             release()
 
+    @contextmanager
+    def background_hold(self):
+        """Interrupt and bar background work without taking an engine turn."""
+        with self.cv:
+            self.holds += 1
+            self.interrupt.set()
+            self.cv.notify_all()
+        try:
+            yield
+        finally:
+            with self.cv:
+                self.holds -= 1
+                if not (self.foreground or self.holds):
+                    self.interrupt.clear()
+                self.cv.notify_all()
+
     def _depart(self):
         self.foreground -= 1
-        if not self.foreground:
+        if not (self.foreground or self.holds):
             self.interrupt.clear()
 
-    def park(self, paused=None):
+    def park(self, paused=None, *, cancel=None):
         """On generator close still wait for the foreground reader before sending cancellation."""
         with self.cv:
             self.paused = True
@@ -142,12 +160,17 @@ class PriorityGate:
         try:
             if paused is not None:
                 yield paused
+            beat = time.monotonic()
             while True:
                 with self.cv:
-                    if self.cv.wait_for(lambda: not self.foreground, 5):
+                    # A disconnected background client may discard its state even during a hold.
+                    if self.cv.wait_for(lambda: not self.foreground and
+                                        (not self.holds or (cancel is not None and cancel.is_set())), 0.5):
                         self.paused = False
                         return
-                yield None
+                if time.monotonic() - beat >= 5:
+                    beat = time.monotonic()
+                    yield None
         finally:
             with self.cv:
                 self.paused = False

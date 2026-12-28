@@ -22,6 +22,14 @@ Omit `priority` or use `"foreground"` for player actions. Use independent HTTP c
 The same request resumes automatically after queued foreground requests finish. Allow for long pauses and SSE keep-alives.
 Closing the stream cancels the task. A second background task waits. Nonstreaming requests use the same scheduling.
 
+When `/health` reports `background_hold: 1`, a client can send `POST /v1/adamant/background/hold` with body `{}`
+for the currently shown model. Use a separate HTTP connection and keep the response open until the entire player
+turn ends. The HTTP 200 SSE headers confirm the hold is registered, and the server sends keep-alive comments.
+New background requests wait and a running background request parks at its next safe boundary. Foreground requests
+proceed normally, and a parked request stays parked between them. Each open hold counts independently, and closing
+its response releases only that hold. Background work resumes when all holds and foreground requests have ended.
+The hold never takes an engine turn. Closing a background generation stream still cancels that generation during a hold.
+
 Use one GPU and one Flash-Next session, without batch slots or a peer. Background tasks accept text.
 Keep `strata_prefix` on foreground requests. Their pinned checkpoints and prompt cache remain separate.
 Background work can still change the shared expert placement. Unsupported priorities, engines, image prompts and pin

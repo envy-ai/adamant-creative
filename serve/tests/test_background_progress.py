@@ -72,7 +72,8 @@ class BackgroundStream(unittest.TestCase):
             engine = ProcessEngine("basalt", [])
         cls.addClassCleanup(engine.close)
         template = ChatTemplate.from_file(ROOT / "serve/chat_template.jinja")
-        http = serve(Service(engine, ByteTokenizer(), template), port=0)
+        cls.service = Service(engine, ByteTokenizer(), template)
+        http = serve(cls.service, port=0)
         cls.addClassCleanup(http.server_close)
         cls.addClassCleanup(http.shutdown)
         cls.url = f"http://127.0.0.1:{http.server_address[1]}"
@@ -140,7 +141,9 @@ class BackgroundStream(unittest.TestCase):
 
     def test_opt_in(self):
         with urllib.request.urlopen(self.url + "/health", timeout=5) as reply:
-            self.assertEqual(json.load(reply)["background_progress"], 1)
+            health = json.load(reply)
+            self.assertEqual(health["background_progress"], 1)
+            self.assertEqual(health["background_hold"], 1)
         for options in (None, {"include_usage": True}, {"include_progress": False}):
             self.assertEqual(self.stream("cold", stream_options=options), [])
         for fields in ({"stream": False}, {"priority": "foreground"}, {"stream_options": {"include_progress": 1}}):
@@ -149,3 +152,26 @@ class BackgroundStream(unittest.TestCase):
             with exc.exception as error:
                 self.assertEqual(error.code, 400)
                 self.assertIn("include_progress", error.read().decode())
+
+    def test_hold_acknowledges_before_disconnect_and_releases_gate(self):
+        request = urllib.request.Request(self.url + "/v1/adamant/background/hold", data=b"{}",
+                                         headers={"Content-Type": "application/json"})
+        response = urllib.request.urlopen(request, timeout=5)
+        gate = self.service.priority
+        try:
+            self.assertEqual(response.status, 200)
+            self.assertIn("text/event-stream", response.headers["Content-Type"])
+            with gate.cv:
+                self.assertEqual(gate.holds, 1)
+        finally:
+            response.close()
+        with gate.cv:
+            self.assertTrue(gate.cv.wait_for(lambda: gate.holds == 0, 6), "disconnect must release hold")
+
+    def test_hold_rejects_nonempty_request(self):
+        request = urllib.request.Request(self.url + "/v1/adamant/background/hold", data=b'{"unexpected":true}',
+                                         headers={"Content-Type": "application/json"})
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            urllib.request.urlopen(request, timeout=5)
+        with caught.exception as error:
+            self.assertEqual(error.code, 400)

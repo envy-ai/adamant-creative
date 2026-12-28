@@ -347,6 +347,7 @@ def make_handler(target: Service | Router):
                                  "tandem": int(getattr(shown.engine, "info", {}).get("tandem") == 1),
                                  "background_priority": int(getattr(shown.engine, "info", {}).get("priority") == 1),
                                  "background_progress": int(getattr(shown.engine, "info", {}).get("priority") == 1),
+                                 "background_hold": int(getattr(shown.engine, "info", {}).get("priority") == 1),
                                  "generation_guards": int(guards_available(shown)),
                                  "creative_decoding": int(creative_available(shown)),
                                  "token_prefix": int(creative_available(shown)),
@@ -426,6 +427,10 @@ def make_handler(target: Service | Router):
                     raise ValueError("tandem requires Chat Completions")
                 if "adamant_session" in req and path not in ("/v1/chat/completions", "/v1/adamant/sessions/continue"):
                     raise ValueError("adamant_session requires a chat session endpoint")
+                if path == "/v1/adamant/background/hold":
+                    if req:
+                        raise ValueError("background hold requires an empty object")
+                    return self._background_hold()
                 if path == "/v1/adamant/sessions/release":
                     if set(req) != {"id"} or not isinstance(req["id"], str) or not req["id"]:
                         raise ValueError("session release requires a nonempty id")
@@ -655,6 +660,21 @@ def make_handler(target: Service | Router):
                     self.connection.settimeout(STREAM_WRITE_TIMEOUT_S)
                 except OSError:
                     pass
+
+        def _background_hold(self):
+            self.svc = router.shown()
+            if getattr(self.svc.engine, "info", {}).get("priority") != 1:
+                raise ValueError("background hold requires a supported single-session engine")
+            cancel = self._client_cancel()
+            with self.svc.priority.background_hold():
+                try:
+                    # The headers acknowledge the hold. The background request parks at its next safe boundary.
+                    self._sse()
+                    while not cancel.wait(QUEUE_BEAT_S) and not self.svc.stopping.is_set():
+                        self.wfile.write(b": keep-alive\n\n")
+                        self.wfile.flush()
+                except OSError:
+                    cancel.set()
 
         def _unknown_model(self, path, name):
             """404 for a missing or unserved model, in the shape of the API called."""

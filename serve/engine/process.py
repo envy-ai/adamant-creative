@@ -1539,7 +1539,7 @@ class ProcessEngine:
                     try:
                         if not cancel.is_set():
                             paused = progress.event("paused") if progress and progress.total else None
-                            yield from gate.park(paused)
+                            yield from gate.park(paused, cancel=cancel)
                         resumed = not cancel.is_set()
                     finally:
                         if self.proc is not stream or not self.alive():
@@ -1549,7 +1549,7 @@ class ProcessEngine:
                         self.proc.stdin.write("CONTINUE\n" if resumed else "ABANDON\n")
                         self.proc.stdin.flush()
                     heard = beat = time.monotonic()
-                    interrupted = False
+                    interrupted = not resumed
                     if resumed and progress and progress.total:
                         yield progress.event("resumed")
                     continue
