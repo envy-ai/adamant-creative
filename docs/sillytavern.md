@@ -13,7 +13,7 @@ Extract the [release archive](https://github.com/envy-ai/adamant-creative/releas
 ```sh
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
-bin/basalt serve "/path/to/model.basalt" --alias creative --gpu 0 --spec 0 --slop-filter
+bin/basalt serve "/path/to/model.basalt" --alias creative --gpu 0 --spec 0 --slop-filter --vram-reserve-mib 2048
 ```
 
 **Windows**
@@ -21,7 +21,7 @@ bin/basalt serve "/path/to/model.basalt" --alias creative --gpu 0 --spec 0 --slo
 ```powershell
 py -3 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\bin\basalt.exe serve "C:\models\model.basalt" --alias creative --gpu 0 --spec 0 --slop-filter
+.\bin\basalt.exe serve "C:\models\model.basalt" --alias creative --gpu 0 --spec 0 --slop-filter --vram-reserve-mib 2048
 ```
 
 Only the last command is needed on later starts. Keep the terminal open. After the model loads, open [the health page](http://127.0.0.1:8080/health) and check for `"slop_filter": 1`. The separate `generation_guards` and `slop_log` fields can both be zero.
@@ -42,6 +42,6 @@ Click **Connect**, then **Test Message**. Streaming works. Leave custom stop str
 
 ## What gets filtered
 
-The [built-in list](../serve/engine/slop_filter.py) targets phrases such as “the air was thick with” and “with practiced ease”. Matching ignores ASCII case and repeated whitespace. Adamant replaces the token that would complete a match before sending it. If no safe alternative fits the remaining token budget, the reply can end early.
+The [built-in list](../serve/engine/slop_filter.py) targets phrases such as “the air was thick with” and “with practiced ease”. Matching ignores ASCII case and repeated whitespace. Adamant replaces the token that would complete a match before sending it. This can shorten a sentence or drop details, even in a quotation. If no safe alternative fits the remaining token budget, the reply can end early.
 
-This applies to text Chat Completions on one Qwen4 or Flash-Next slot with speculation off. Leave room in VRAM for rewind checkpoints. Restart without `--slop-filter` to turn it off. [Slop logging](slop-benchmark.md) is a separate reporting feature.
+This applies to text Chat Completions on one Qwen4 or Flash-Next slot with speculation off. The command reserves 2,048 MiB of VRAM for checkpoints and other temporary allocations. If you see `decode rollback: out of memory`, increase the reserve or free GPU memory. Restart without `--slop-filter` to turn it off. [Slop logging](slop-benchmark.md) is a separate reporting feature.

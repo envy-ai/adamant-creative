@@ -13,7 +13,7 @@ Adamant 可在生成回复时过滤常见的英文套话。SillyTavern 只需发
 ```sh
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
-bin/basalt serve "/path/to/model.basalt" --alias creative --gpu 0 --spec 0 --slop-filter
+bin/basalt serve "/path/to/model.basalt" --alias creative --gpu 0 --spec 0 --slop-filter --vram-reserve-mib 2048
 ```
 
 **Windows**
@@ -21,7 +21,7 @@ bin/basalt serve "/path/to/model.basalt" --alias creative --gpu 0 --spec 0 --slo
 ```powershell
 py -3 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\bin\basalt.exe serve "C:\models\model.basalt" --alias creative --gpu 0 --spec 0 --slop-filter
+.\bin\basalt.exe serve "C:\models\model.basalt" --alias creative --gpu 0 --spec 0 --slop-filter --vram-reserve-mib 2048
 ```
 
 以后启动只需运行最后一条命令。保持终端开启。模型加载完毕后，打开[健康检查页面](http://127.0.0.1:8080/health)，确认显示 `"slop_filter": 1`。独立的 `generation_guards` 和 `slop_log` 两个字段都可以为零。
@@ -42,6 +42,6 @@ py -3 -m venv .venv
 
 ## 过滤范围
 
-[内置列表](../../serve/engine/slop_filter.py)包含“the air was thick with”和“with practiced ease”等英文短语。匹配时忽略 ASCII 字母大小写和连续空白的差异。Adamant 在发送前替换即将构成套话的最后一个词元。如果剩余词元预算内没有合适的替代项，回复可能提前结束。
+[内置列表](../../serve/engine/slop_filter.py)包含“the air was thick with”和“with practiced ease”等英文短语。匹配时忽略 ASCII 字母大小写和连续空白的差异。Adamant 在发送前替换即将构成套话的最后一个词元。这可能缩短句子或丢失细节，即使是引文也会受到影响。如果剩余词元预算内没有合适的替代项，回复可能提前结束。
 
-此功能适用于关闭推测解码的单槽位 Qwen4 或 Flash-Next 文本聊天补全。请为回退检查点预留显存。重启时去掉 `--slop-filter` 即可关闭过滤。[套话日志](slop-benchmark.md)是独立的报告功能。
+此功能适用于关闭推测解码的单槽位 Qwen4 或 Flash-Next 文本聊天补全。上述命令为回退检查点及其他临时分配预留 2,048 MiB 显存。如果遇到 `decode rollback: out of memory`，请增大预留值或释放显存。重启时去掉 `--slop-filter` 即可关闭过滤。[套话日志](slop-benchmark.md)是独立的报告功能。

@@ -4,7 +4,7 @@
 
 **[Set up SillyTavern with server-side slop filtering](docs/sillytavern.md)** · [Download adamant-creative](https://github.com/envy-ai/adamant-creative/releases/latest)
 
-This edition of [Adamant](https://github.com/nixcat-dev/adamant) adds an optional English phrase filter. Start the server with `--spec 0 --slop-filter` to filter text Chat Completions before streaming.
+This edition of [Adamant](https://github.com/nixcat-dev/adamant) adds an optional English phrase filter. Start the server with `--spec 0 --slop-filter --vram-reserve-mib 2048` to filter text Chat Completions before streaming.
 
 Adamant is a fork of
 [Basalt](https://github.com/jesdga95/basalt), the local inference engine for the
